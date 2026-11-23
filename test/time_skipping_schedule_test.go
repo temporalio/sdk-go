@@ -485,3 +485,59 @@ func (s *TimeSkippingScheduleTestSuite) TestNilConfigClearsActiveFastForward() {
 	s.NoError(err, "stopping without completing is an outcome, not a call failure")
 	s.False(res.Completed, "the cleared fast-forward must not complete")
 }
+
+func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleRejectsAReplacedFastForward() {
+	// Longer timeout because of the poll.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tq := "tq-" + uuid.NewString()
+	w := s.startScheduleWorker(tq)
+	defer w.Stop()
+
+	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	defer func() { _ = handle.Delete(ctx) }()
+
+	// Paused so the clock cannot advance and complete the first fast-forward
+	// before the replacement lands.
+	s.NoError(handle.Pause(ctx, client.SchedulePauseOptions{Note: "hold for replacement test"}))
+
+	type result struct {
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+
+	// Start the first fast-forward.
+	go func() {
+		ok, err := timeskipping.FastForwardSchedule(ctx, handle,
+			timeskipping.ScheduleFastForwardOptions{Duration: 3 * time.Hour})
+		done <- result{ok, err}
+	}()
+
+	// Wait for the fast-forward under test to reach the server before replacing it.
+	s.waitForScheduleActions(ctx, handle, "expected the fast-forward to be recorded",
+		func(d *client.ScheduleDescription) bool {
+			return d.Info.TimeSkippingInfo != nil && d.Info.TimeSkippingInfo.FastForwardInfo != nil
+		})
+	replacementID := uuid.NewString()
+	s.NoError(timeskipping.SetScheduleTimeSkippingConfig(ctx, handle, timeskipping.ScheduleSetTimeSkippingConfigOptions{
+		Config: &client.TimeSkippingConfig{
+			Enabled:           true,
+			FastForwardConfig: &client.FastForwardConfig{ID: replacementID, Duration: 9 * time.Hour},
+		},
+	}))
+
+	res := <-done
+	s.Error(res.err)
+	s.False(res.ok)
+	s.Contains(res.err.Error(), "was replaced by")
+	s.Contains(res.err.Error(), replacementID,
+		"the error must name the replacement, not the fast-forward it replaced")
+
+	tsi, err := timeskipping.GetScheduleTimeSkippingInfo(ctx, handle)
+	s.NoError(err)
+	s.NotNil(tsi)
+	s.NotNil(tsi.FastForwardInfo)
+	s.Equal(replacementID, tsi.FastForwardInfo.ID,
+		"the replacement should be the schedule's current fast-forward")
+}
