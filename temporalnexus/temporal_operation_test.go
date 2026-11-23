@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -317,7 +318,7 @@ func TestStartUpdateWithStartWorkflowGuards(t *testing.T) {
 // TestDynamicTemporalOperationValidation checks constructor errors and the cancellation defaults on a valid unnamed handler.
 func TestDynamicTemporalOperationValidation(t *testing.T) {
 	valid := DynamicTemporalOperationOptions{
-		Start: func(context.Context, NexusClient, *nexus.LazyValue, StartTemporalOperationOptions) (TemporalOperationResult[any], error) {
+		Start: func(context.Context, NexusClient, converter.RawValue, StartTemporalOperationOptions) (TemporalOperationResult[any], error) {
 			return NewSyncResult[any]("value"), nil
 		},
 	}
