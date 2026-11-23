@@ -223,6 +223,7 @@ func (h *nexusTaskHandler) handleStartOperation(
 		converter: dataConverter,
 		payload:   req.GetPayload(),
 	}
+	nctx.inputSerializer = serializer
 	// Create a fake lazy value, Temporal server already converts Nexus content into payloads.
 	input := nexus.NewLazyValue(
 		serializer,
@@ -677,6 +678,7 @@ func (h *nexusTaskHandler) nexusHandlerErrorToProto(
 type payloadSerializer struct {
 	converter converter.DataConverter
 	payload   *common.Payload
+	decoded   bool
 }
 
 // systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
@@ -707,7 +709,21 @@ func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
 	if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {
 		dc = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dc)
 	}
-	err := dc.FromPayload(p.payload, v)
+	payload := p.payload
+	var err error
+	if p.decoded {
+		// Temporal dynamic callbacks consume RawValue after codecs have already run.
+		if raw, ok := v.(*converter.RawValue); ok {
+			*raw = converter.NewRawValue(payload)
+			return nil
+		}
+		// Other Nexus handlers may request a concrete type. Restore the encoded form
+		// before invoking their full data converter so custom codecs still work.
+		payload, err = dc.ToPayload(converter.NewRawValue(payload))
+	}
+	if err == nil {
+		err = dc.FromPayload(payload, v)
+	}
 	if err == nil {
 		return nil
 	}
