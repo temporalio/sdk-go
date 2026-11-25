@@ -1,49 +1,23 @@
 package internal
 
-// Picking which execution a time skipping call acts on.
+// A fast-forward configuration is attached to a chain of runs, not a workflow
+// ID. Since workflows can reuse workflow IDs, an ID alone is not enough to
+// specify the chain.
 //
-// # What identifies an execution
+// A (workflowID, firstExecutionRunID) specifies a chain of runs, and so does a
+// (workflowID, runID), since firstExecutionRunID can be obtained from runID.
 //
-// A workflow ID does not. It is chosen by the caller and becomes free again
-// once the execution using it ends, so the same ID can name a series of
-// unrelated workflows over time.
+// All time-skipping functions require a workflow handle that fixes a chain. A
+// handle obtained from ExecuteWorkflow already does this.
 //
-// A run ID does not either, on its own: continue-as-new, cron and retry each
-// close the current run and open a successor, so the run a caller named may be
-// one link in a chain that has since moved on.
+// A handle obtained with just a workflowID, such as through GetWorkflow(ctx,
+// id, ""), lazily fetches and memoizes a runID, and this fetch can fail (such
+// as through a stale context). If the caller attempts to use a handle that has
+// no runID, time-skipping functions will return an error.
 //
-// What does identify an execution is the chain's first-execution run ID. Every
-// run in a chain carries it, continue-as-new preserves it, and a new workflow
-// reusing the ID gets a different one. That is the value these helpers resolve
-// and compare, and a run ID matters here only as a key for looking it up.
+// A caller can obtain a handle that fixes the chain via FixWorkflowRun.
 //
-// # A handle has to name a run
-//
-// Time skipping needs to know which execution a call is about, and the handle
-// is the only thing that can say. One from ExecuteWorkflow carries its chain
-// outright. One from GetWorkflow with a run ID names a run whose chain can be
-// read back. One built from a workflow ID alone names nothing yet: it resolves
-// a run the first time anything asks for one and keeps that answer, so the
-// first time skipping call pins it and every later call is confined to what it
-// pinned.
-//
-// That first resolve is the one step nothing can verify. The question it
-// answers — which of the executions that have used this workflow ID did you
-// mean? — cannot be put to the server, because the ID is all there is to go
-// on. So it is answered by taking whichever execution holds the ID at that
-// moment, and whether that is the right one depends on when the moment is.
-// FixWorkflowRun exists so the caller can choose it, rather than leave it to
-// whenever the first time skipping call happens.
-//
-// If the resolve yields nothing — the handle was built on a context that has
-// since expired, or on an ID with no execution — the handle keeps that empty
-// answer for good, and is refused with an error saying how to build a usable
-// one.
-//
-// # The two describes
-//
-// Verifying a call involves two lookups against different runs, which is easy
-// to conflate:
+// Verifying a call involves two lookups against different runs:
 //
 //   - executionChainOf describes the run the caller's handle names, to learn
 //     which chain the caller meant. That run may be long closed; a run records
@@ -64,7 +38,7 @@ import (
 type liveRun struct {
 	// runID is the run that was current when the snapshot was taken.
 	runID string
-	// firstExecutionRunID names the execution chain runID belongs to.
+	// firstExecutionRunID specifies the execution chain runID belongs to.
 	firstExecutionRunID string
 	// info is the run's time skipping state, nil if it has never had any.
 	info *TimeSkippingInfo
@@ -100,10 +74,8 @@ func executionChainOf(ctx context.Context, c Client, run WorkflowRun) (string, e
 	if firstExecutionRunID := run.GetFirstExecutionRunID(); firstExecutionRunID != "" {
 		return firstExecutionRunID, nil
 	}
-	// GetRunID is the handle's own record of which run it names, and reading it
-	// here is what pins the handle: one built without a run ID resolves one on
-	// first use and keeps it, so every later call targets that same run. Empty
-	// means it had nothing to resolve, or resolved nothing, and never will.
+	// GetRunID() either returns the existing runID if it already has it, or
+	// fetches one and memoizes it if it doesn't.
 	runID := run.GetRunID()
 	if runID == "" {
 		return "", fmt.Errorf(
@@ -129,8 +101,8 @@ func executionChainOf(ctx context.Context, c Client, run WorkflowRun) (string, e
 	return firstExecutionRunID, nil
 }
 
-// verifyLiveRun refuses a live run that belongs to a different chain than the
-// caller's handle, so a reused workflow ID cannot be mistaken for the original.
+// verifyLiveRun ensures that liveRun specifies the same chain as the caller's
+// handle (passed as (workflowID, firstExecutionRunID)).
 func verifyLiveRun(live liveRun, workflowID, firstExecutionRunID string) error {
 	if live.firstExecutionRunID == "" {
 		return fmt.Errorf(
@@ -147,7 +119,7 @@ func verifyLiveRun(live liveRun, workflowID, firstExecutionRunID string) error {
 }
 
 // targetLiveRun resolves the handle's chain, snapshots the run currently
-// holding its workflow ID, and refuses the two if they disagree.
+// using its workflow ID, and errors the two if they disagree.
 //
 // Callers that work in a loop resolve the chain once with executionChainOf and
 // then call describeLiveRun and verifyLiveRun per attempt, so the chain lookup
@@ -167,20 +139,11 @@ func targetLiveRun(ctx context.Context, c Client, run WorkflowRun) (liveRun, err
 	return live, nil
 }
 
-// FixWorkflowRun returns a handle pinned to a run, for use in place of one
-// built from a workflow ID alone.
+// FixWorkflowRun returns the handle unchanged if it specifies a chain of runs.
+// If not, it returns a new handle that specifies the current run.
 //
-// A handle that already names a run, or that carries its execution chain, is
-// returned unchanged, so this is free to call on any handle.
-//
-// Otherwise it pins the handle to whichever execution holds the workflow ID
-// now. A handle built from an ID alone would do that by itself on its first
-// use; what this changes is when, and on whose context. Call it right after
-// building the handle, while the execution you mean is the one running, and
-// every later call is confined to that execution. Call it after an unrelated
-// workflow has taken the ID over and it pins that one instead, silently and
-// for good — picking the moment is the caller's job, because the workflow ID
-// alone does not say which execution was meant and the server cannot be asked.
+// Call this right after creating or obtaining handle, if you have any reason to
+// suspect the handle does not specify the chain accurately.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.FixWorkflowRun]
 //

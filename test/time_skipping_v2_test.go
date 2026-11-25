@@ -1316,10 +1316,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardRefusesReusedWorkflowIDFromGetW
 	s.assertTimeWasNotSkipped(ctx, second)
 }
 
-// TestFastForwardPinsHandleNamingNoRun covers a handle built from a bare
-// workflow ID. It names no execution until something asks it to, which the
-// first time skipping call does: the handle pins itself to whichever execution
-// holds the ID then, and stays pinned for every later call.
+// Confirm that a handle without a runID can lazily load the correct runID.
 func (s *TimeSkippingV2TestSuite) TestFastForwardPinsHandleNamingNoRun() {
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -1336,6 +1333,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardPinsHandleNamingNoRun() {
 	s.NoError(err)
 	defer func() { _ = cl.CancelWorkflow(ctx, wfID, "") }()
 
+	// Create another handle that doesn't specify runID.
 	bare := cl.GetWorkflow(ctx, wfID, "")
 	s.Empty(bare.GetFirstExecutionRunID(), "a GetWorkflow handle carries no chain ID")
 
@@ -1348,9 +1346,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardPinsHandleNamingNoRun() {
 		"the call must leave the handle pinned to the run it acted on")
 }
 
-// TestFastForwardRejectsHandleThatResolvesNoRun covers a handle for a workflow
-// ID with no execution: it has nothing to pin itself to, keeps that empty
-// answer for good, and so can never say which execution a call means.
+// Attempt to fast forward a workflow that has no runs and thus no runID>
 func (s *TimeSkippingV2TestSuite) TestFastForwardRejectsHandleThatResolvesNoRun() {
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -1498,10 +1494,8 @@ func (s *TimeSkippingV2TestSuite) TestDisablingTimeSkippingIsNotAReplacement() {
 			"told apart from a replaced one")
 }
 
-// TestReadAndPollRefuseReusedWorkflowID covers the read and poll paths with the
-// same hazard the write path already guarded: the execution a handle refers to
-// has closed and an unrelated workflow has taken its ID. Reading was the worse
-// of the two, because it answered silently with the stranger's state.
+// Attempt to use a handle for a workflow instance that has already finixhed,
+// and its ID has been reused in another workflow.
 func (s *TimeSkippingV2TestSuite) TestReadAndPollRefuseReusedWorkflowID() {
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()

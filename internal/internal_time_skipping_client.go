@@ -335,17 +335,14 @@ func PollWorkflowFastForward(
 	if err != nil {
 		return FastForwardPollResult{}, err
 	}
-	// Arguments first: a bad one should not cost a server round trip.
 	if run.GetID() == "" {
 		return FastForwardPollResult{}, errors.New("missing workflow id argument")
 	}
 	if options.FastForwardID == "" {
 		return FastForwardPollResult{}, errors.New("missing fast forward id argument")
 	}
-	// The poll is keyed on the workflow ID, because a fast-forward can complete
-	// on a later run of the chain and pinning it to one run would break
-	// continue-as-new. So verify the ID is held by the handle's chain before
-	// waiting on it.
+	// Verify that the execution chain specified by the handle matches the
+	// currently running chain.
 	firstExecutionRunID, err := executionChainOf(ctx, c, run)
 	if err != nil {
 		return FastForwardPollResult{}, err
@@ -363,13 +360,8 @@ func PollWorkflowFastForward(
 	return res, nil
 }
 
-// verifyPollOutcome re-checks the chain behind a poll that did not complete.
-//
-// The server answers for whichever execution holds the workflow ID when the
-// poll lands, and it answers promptly: an execution with no fast-forward under
-// that ID is reported as the fast-forward having failed, not waited on. So a
-// workflow ID taken over mid-wait comes back looking like this fast-forward
-// was replaced, and only a second look at the chain tells the two apart.
+// Verify that the poll result specifies an execution chain that matches
+// firstExecutionRunID.
 func verifyPollOutcome(
 	ctx context.Context, c Client, workflowID, firstExecutionRunID string,
 	res FastForwardPollResult,

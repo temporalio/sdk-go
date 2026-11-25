@@ -14,12 +14,15 @@
 // The server must have time skipping enabled; [StartDevServer] starts a dev
 // server with the dynamic config it needs.
 //
-// The workflow calls here act on one execution, and take the handle's word for
-// which. A handle from ExecuteWorkflow, or from GetWorkflow with a run ID, says
-// so outright. One built from a workflow ID alone pins itself to whichever
-// execution holds that ID when it is first used, which is only the right one if
-// the ID has not been reused by then; [FixWorkflowRun] lets you choose that
-// moment instead.
+// All time-skipping functions require a workflow handle that fixes a chain. A
+// handle obtained from ExecuteWorkflow already does this.
+//
+// A handle obtained with just a workflowID, such as through GetWorkflow(ctx,
+// id, ""), lazily fetches and memoizes a runID, and this fetch can fail (such
+// as through a stale context). If the caller attempts to use a handle that has
+// no runID, time-skipping functions will return an error.
+//
+// A caller can obtain a handle that fixes the chain via FixWorkflowRun.
 package timeskipping
 
 import (
