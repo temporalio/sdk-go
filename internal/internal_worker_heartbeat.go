@@ -74,22 +74,22 @@ func (m *heartbeatManager) sharedNamespaceWorkerForLocked(namespace string) *sha
 		metricsHandler = metrics.NopHandler
 	}
 	hw = &sharedNamespaceWorker{
-		client:                             m.client,
-		namespace:                          namespace,
-		interval:                           m.interval,
-		workerCtx:                          workerCtx,
-		workerCtxCancel:                    workerCtxCancel,
-		callbacks:                          make(map[string]func() *workerpb.WorkerHeartbeat),
-		heartbeatSuccessCallbacks:          make(map[string]func()),
-		activityCancellationCallbacks:      newActivityCancellationCallbacks(),
-		workerControlTaskQueue:             controlTaskQueue,
-		workerInstanceKey:                  uuid.NewString(),
-		metricsHandler:                     metricsHandler,
-		stopC:                              make(chan struct{}),
-		stoppedC:                           make(chan struct{}),
-		logger:                             m.logger,
-		pollerGroups:                       newPollerGroupManager(newPollerGroupSnapshotStore()),
-		workflowTaskHeartbeatNotifications: &workflowTaskHeartbeatNotifications{},
+		client:                         m.client,
+		namespace:                      namespace,
+		interval:                       m.interval,
+		workerCtx:                      workerCtx,
+		workerCtxCancel:                workerCtxCancel,
+		callbacks:                      make(map[string]func() *workerpb.WorkerHeartbeat),
+		heartbeatSuccessCallbacks:      make(map[string]func()),
+		activityCancellationCallbacks:  newActivityCancellationCallbacks(),
+		workerControlTaskQueue:         controlTaskQueue,
+		workerInstanceKey:              uuid.NewString(),
+		metricsHandler:                 metricsHandler,
+		stopC:                          make(chan struct{}),
+		stoppedC:                       make(chan struct{}),
+		logger:                         m.logger,
+		pollerGroups:                   newPollerGroupManager(newPollerGroupSnapshotStore()),
+		workflowHeartbeatNotifications: &workflowHeartbeatNotificationRegistry{},
 	}
 	m.workers[namespace] = hw
 	return hw
@@ -125,9 +125,6 @@ func (m *heartbeatManager) registerWorker(
 	if hw.started.CompareAndSwap(false, true) {
 		hw.workerCommandsSupported = nsData.capabilities.GetWorkerCommands()
 		hw.workerPollCompleteOnShutdown = nsData.capabilities.GetWorkerPollCompleteOnShutdown()
-		if hw.workflowTaskHeartbeatNotifications != nil {
-			hw.workflowTaskHeartbeatNotifications.commandWorkerEnabled.Store(hw.workerCommandsSupported)
-		}
 		go hw.run()
 	}
 
@@ -190,9 +187,9 @@ type sharedNamespaceWorker struct {
 	stopC chan struct{}
 	// stoppedC is created with stopC and closed by sharedNamespaceWorker.run()
 	// after the heartbeat loop exits. stop() waits on it before returning.
-	stoppedC                           chan struct{}
-	started                            atomic.Bool
-	workflowTaskHeartbeatNotifications *workflowTaskHeartbeatNotifications
+	stoppedC                       chan struct{}
+	started                        atomic.Bool
+	workflowHeartbeatNotifications *workflowHeartbeatNotificationRegistry
 }
 
 // Only advertise the queue while its command poller is running.
@@ -205,10 +202,6 @@ func (hw *sharedNamespaceWorker) controlTaskQueue() string {
 
 func (hw *sharedNamespaceWorker) run() {
 	defer close(hw.stoppedC)
-	if hw.workflowTaskHeartbeatNotifications != nil {
-		// Stop advertising WHN if this worker exits on Unimplemented while workflow workers keep polling.
-		defer hw.workflowTaskHeartbeatNotifications.commandWorkerEnabled.Store(false)
-	}
 
 	if hw.workerCommandsSupported {
 		// Use a separate poll context so the server can finish in-flight polls after heartbeats stop.
@@ -424,11 +417,11 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	results := make([]*workerpb.WorkerCommandResult, 0, len(execReq.GetCommands()))
 	for _, command := range execReq.GetCommands() {
 		switch cmd := command.GetType().(type) {
-		case *workerpb.WorkerCommand_WorkflowTaskHeartbeatNotification:
-			outcome := hw.workflowTaskHeartbeatNotifications.notify(cmd.WorkflowTaskHeartbeatNotification.GetTaskToken())
+		case *workerpb.WorkerCommand_WorkflowHeartbeatNotification:
+			result := hw.workflowHeartbeatNotifications.notify(cmd.WorkflowHeartbeatNotification.GetTaskToken(), cmd.WorkflowHeartbeatNotification.GetExecution())
 			results = append(results, &workerpb.WorkerCommandResult{
-				Type: &workerpb.WorkerCommandResult_WorkflowTaskHeartbeatNotification{
-					WorkflowTaskHeartbeatNotification: &workerpb.WorkflowTaskHeartbeatNotificationResult{Outcome: outcome},
+				Type: &workerpb.WorkerCommandResult_WorkflowHeartbeatNotification{
+					WorkflowHeartbeatNotification: result,
 				},
 			})
 		case *workerpb.WorkerCommand_CancelActivity:
