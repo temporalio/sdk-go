@@ -13,6 +13,13 @@
 //
 // The server must have time skipping enabled; [StartDevServer] starts a dev
 // server with the dynamic config it needs.
+//
+// The workflow calls here act on one execution, and take the handle's word for
+// which. A handle from ExecuteWorkflow, or from GetWorkflow with a run ID, says
+// so outright. One built from a workflow ID alone pins itself to whichever
+// execution holds that ID when it is first used, which is only the right one if
+// the ID has not been reused by then; [FixWorkflowRun] lets you choose that
+// moment instead.
 package timeskipping
 
 import (
@@ -59,6 +66,28 @@ type (
 	// NOTE: Experimental
 	FastForwardPollResult = internal.FastForwardPollResult
 )
+
+// FixWorkflowRun returns a handle pinned to a run, for use in place of one
+// built from a workflow ID alone.
+//
+// A handle that already names a run, or that carries its execution chain, is
+// returned unchanged, so this is free to call on any handle.
+//
+// Otherwise it pins the handle to whichever execution holds the workflow ID
+// now. A handle built from an ID alone would do that by itself on its first
+// use; what this changes is when, and on whose context. Call it right after
+// building the handle, while the execution you mean is the one running, and
+// every later call is confined to that execution. Call it after an unrelated
+// workflow has taken the ID over and it pins that one instead, silently and
+// for good — picking the moment is the caller's job, because the workflow ID
+// alone does not say which execution was meant and the server cannot be asked.
+//
+// NOTE: Experimental
+func FixWorkflowRun(
+	ctx context.Context, c client.Client, run client.WorkflowRun,
+) (client.WorkflowRun, error) {
+	return internal.FixWorkflowRun(ctx, c, run)
+}
 
 // FastForwardWorkflow advances a running workflow's virtual clock and waits
 // for the result.

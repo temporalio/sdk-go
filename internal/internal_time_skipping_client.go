@@ -134,7 +134,7 @@ func FastForwardWorkflow(
 func GetWorkflowTimeSkippingInfo(
 	ctx context.Context, c Client, run WorkflowRun,
 ) (*TimeSkippingInfo, error) {
-	live, err := describeLiveRun(ctx, c, run.GetID())
+	live, err := targetLiveRun(ctx, c, run)
 	if err != nil {
 		return nil, err
 	}
@@ -188,65 +188,6 @@ func carryOverFrom(current *TimeSkippingConfig, tsc *TimeSkippingConfig) {
 	tsc.MaxSessionSkipCount = current.MaxSessionSkipCount
 }
 
-// liveRun is a time-skipping snapshot of the current run of a workflow.
-type liveRun struct {
-	// runID is the run that was current when the snapshot was taken.
-	runID string
-	// firstExecutionRunID names the execution chain runID belongs to.
-	firstExecutionRunID string
-	// info is the run's time skipping state, nil if it has never had any.
-	info *TimeSkippingInfo
-	// status is the run's execution status. Anything but running means the
-	// chain has ended, since a run that continued-as-new is not the latest.
-	status enumspb.WorkflowExecutionStatus
-}
-
-// describeLiveRun snapshots the currently running run of a workflow ID.
-func describeLiveRun(ctx context.Context, c Client, workflowID string) (liveRun, error) {
-	desc, err := c.DescribeWorkflow(ctx, workflowID, "")
-	if err != nil {
-		return liveRun{}, err
-	}
-	execInfo := desc.RawResponse.GetWorkflowExecutionInfo()
-	return liveRun{
-		runID:               execInfo.GetExecution().GetRunId(),
-		firstExecutionRunID: execInfo.GetFirstRunId(),
-		info: timeSkippingInfoFromProto(
-			desc.RawResponse.GetWorkflowExtendedInfo().GetTimeSkippingInfo()),
-		status: execInfo.GetStatus(),
-	}, nil
-}
-
-// firstExecutionRunIDFor resolves the first-execution run ID naming an
-// execution chain.
-func firstExecutionRunIDFor(ctx context.Context, c Client, run WorkflowRun) (string, error) {
-	if firstExecutionRunID := run.GetFirstExecutionRunID(); firstExecutionRunID != "" {
-		return firstExecutionRunID, nil
-	}
-	// GetRunID resolves and memoizes the current run for a handle that doesn't have one.
-	runID := run.GetRunID()
-	if runID == "" {
-		return "", fmt.Errorf(
-			"cannot tell which execution of workflow %q to fast-forward: the handle carries "+
-				"neither a first-execution run ID nor a run ID. Use the handle returned by "+
-				"ExecuteWorkflow, or give GetWorkflow an explicit run ID",
-			run.GetID())
-	}
-	desc, err := c.DescribeWorkflow(ctx, run.GetID(), runID)
-	if err != nil {
-		return "", fmt.Errorf(
-			"cannot tell which execution chain run %q of workflow %q belongs to: %w",
-			runID, run.GetID(), err)
-	}
-	firstExecutionRunID := desc.RawResponse.GetWorkflowExecutionInfo().GetFirstRunId()
-	if firstExecutionRunID == "" {
-		return "", fmt.Errorf(
-			"server reported no first-execution run ID for run %q of workflow %q",
-			runID, run.GetID())
-	}
-	return firstExecutionRunID, nil
-}
-
 // applyTimeSkippingConfigAttempts bounds its compare-and-swap retries.
 // Each retry costs one describe and one update, and only a run that closes
 // between the two causes one, so a chain would have to be turning over
@@ -267,17 +208,8 @@ func applyTimeSkippingConfig(
 		if err != nil {
 			return err
 		}
-		if live.firstExecutionRunID == "" {
-			return fmt.Errorf(
-				"server reported no first-execution run ID for the current run of workflow %q, so "+
-					"the fast-forward cannot be confined to the execution this handle refers to",
-				workflowID)
-		}
-		if live.firstExecutionRunID != firstExecutionRunID {
-			return fmt.Errorf(
-				"workflow %q is no longer running the execution this handle refers to: the handle's "+
-					"chain starts at run %q, but the workflow ID now holds a chain starting at run %q",
-				workflowID, firstExecutionRunID, live.firstExecutionRunID)
+		if err := verifyLiveRun(live, workflowID, firstExecutionRunID); err != nil {
+			return err
 		}
 		// The chain is the right one but has finished, so there is nothing left
 		// to skip. Checked before writing, because otherwise the write would be
@@ -403,13 +335,55 @@ func PollWorkflowFastForward(
 	if err != nil {
 		return FastForwardPollResult{}, err
 	}
-	return wc.pollWorkflowTimeSkipping(ctx, run.GetID(), options.FastForwardID)
+	// Arguments first: a bad one should not cost a server round trip.
+	if run.GetID() == "" {
+		return FastForwardPollResult{}, errors.New("missing workflow id argument")
+	}
+	if options.FastForwardID == "" {
+		return FastForwardPollResult{}, errors.New("missing fast forward id argument")
+	}
+	// The poll is keyed on the workflow ID, because a fast-forward can complete
+	// on a later run of the chain and pinning it to one run would break
+	// continue-as-new. So verify the ID is held by the handle's chain before
+	// waiting on it.
+	firstExecutionRunID, err := executionChainOf(ctx, c, run)
+	if err != nil {
+		return FastForwardPollResult{}, err
+	}
+	if err := verifyChainStillHolds(ctx, c, run.GetID(), firstExecutionRunID); err != nil {
+		return FastForwardPollResult{}, err
+	}
+	res, err := wc.pollWorkflowTimeSkipping(ctx, run.GetID(), options.FastForwardID)
+	if err != nil {
+		return FastForwardPollResult{}, err
+	}
+	if err := verifyPollOutcome(ctx, c, run.GetID(), firstExecutionRunID, res); err != nil {
+		return FastForwardPollResult{}, err
+	}
+	return res, nil
+}
+
+// verifyPollOutcome re-checks the chain behind a poll that did not complete.
+//
+// The server answers for whichever execution holds the workflow ID when the
+// poll lands, and it answers promptly: an execution with no fast-forward under
+// that ID is reported as the fast-forward having failed, not waited on. So a
+// workflow ID taken over mid-wait comes back looking like this fast-forward
+// was replaced, and only a second look at the chain tells the two apart.
+func verifyPollOutcome(
+	ctx context.Context, c Client, workflowID, firstExecutionRunID string,
+	res FastForwardPollResult,
+) error {
+	if res.Completed {
+		return nil
+	}
+	return verifyChainStillHolds(ctx, c, workflowID, firstExecutionRunID)
 }
 
 func doBoundedFastForward(
 	ctx context.Context, wc *WorkflowClient, run WorkflowRun, d time.Duration,
 ) (bool, error) {
-	firstExecutionRunID, err := firstExecutionRunIDFor(ctx, wc, run)
+	firstExecutionRunID, err := executionChainOf(ctx, wc, run)
 	if err != nil {
 		return false, err
 	}
@@ -419,6 +393,9 @@ func doBoundedFastForward(
 	}
 	res, err := wc.pollWorkflowTimeSkipping(ctx, run.GetID(), ffID)
 	if err != nil {
+		return false, err
+	}
+	if err := verifyPollOutcome(ctx, wc, run.GetID(), firstExecutionRunID, res); err != nil {
 		return false, err
 	}
 	// Use the current fast-forward ID to tell a replaced fast-forward from one
@@ -434,7 +411,7 @@ func doBoundedFastForward(
 func enableUnboundedAndWait(
 	ctx context.Context, wc *WorkflowClient, run WorkflowRun,
 ) (bool, error) {
-	firstExecutionRunID, err := firstExecutionRunIDFor(ctx, wc, run)
+	firstExecutionRunID, err := executionChainOf(ctx, wc, run)
 	if err != nil {
 		return false, err
 	}
