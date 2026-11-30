@@ -166,9 +166,9 @@ func FixWorkflowRun(ctx context.Context, c Client, run WorkflowRun) (WorkflowRun
 	return c.GetWorkflow(ctx, workflowID, live.runID), nil
 }
 
-// verifyChainStillHolds re-checks that the workflow ID is still held by the
+// chainIsRunning re-checks that the workflow ID is still held by the
 // chain the caller's handle named.
-func verifyChainStillHolds(
+func chainIsRunning(
 	ctx context.Context, c Client, workflowID, firstExecutionRunID string,
 ) error {
 	live, err := describeLiveRun(ctx, c, workflowID)
