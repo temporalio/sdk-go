@@ -20,33 +20,23 @@ func ExampleFastForwardWorkflow() {
 		Namespace: "my-namespace",
 	})
 
-	// Start the workflow with a bounded fast forward.
-	cfg := client.TimeSkippingConfig{
-		Enabled: true,
-		FastForwardConfig: &client.FastForwardConfig{
-			ID:       "initial-skip",
-			Duration: 30 * time.Minute,
-		},
-	}
 	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:                 "my-workflow-id",
-		TaskQueue:          "my-task-queue",
-		TimeSkippingConfig: &cfg,
+		ID:        "my-workflow-id",
+		TaskQueue: "my-task-queue",
 	}, MyWorkflow)
 	if err != nil {
 		return
 	}
 
-	// Advance another hour of virtual time. The workflow is now ninety minutes
-	// into its two-hour sleep, having waited no real time.
+	// Advance ninety minutes of virtual time.
 	completed, err := timeskipping.FastForwardWorkflow(ctx, c, run,
-		timeskipping.FastForwardWorkflowOptions{Duration: time.Hour})
+		timeskipping.FastForwardWorkflowOptions{Duration: 90 * time.Minute})
 	if err != nil {
 		return
 	}
 	if completed {
-		// The fast-forward reached its own target, ninety minutes of virtual
-		// time, and time skipping switched itself off there. The workflow is
-		// still sleeping.
+		// Virtual time reached the target and time skipping switched itself off
+		// there. The workflow is ninety minutes into its two-hour sleep, having
+		// waited no real time.
 	}
 }
