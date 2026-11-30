@@ -346,7 +346,7 @@ func PollWorkflowFastForward(
 	if err != nil {
 		return FastForwardPollResult{}, err
 	}
-	if err := chainIsRunning(ctx, c, run.GetID(), firstExecutionRunID); err != nil {
+	if err := verifyChainIsRunning(ctx, c, run.GetID(), firstExecutionRunID); err != nil {
 		return FastForwardPollResult{}, err
 	}
 	res, err := wc.pollWorkflowTimeSkipping(ctx, run.GetID(), options.FastForwardID)
@@ -368,7 +368,7 @@ func verifyPollOutcome(
 	if res.Completed {
 		return nil
 	}
-	return chainIsRunning(ctx, c, workflowID, firstExecutionRunID)
+	return verifyChainIsRunning(ctx, c, workflowID, firstExecutionRunID)
 }
 
 func doBoundedFastForward(
