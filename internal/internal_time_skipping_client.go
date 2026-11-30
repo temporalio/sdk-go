@@ -13,7 +13,6 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -279,9 +278,9 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 			if ctx.Err() != nil {
 				return FastForwardPollResult{}, ctx.Err()
 			}
-			// Our own poll window closed, as a context error or as the gRPC
-			// status it can surface as, so try again.
-			if code := status.Code(err); lapsed || code == codes.DeadlineExceeded || code == codes.Canceled {
+			// A poll window closed rather than the call failing, so try again.
+			if code := serviceerror.ToStatus(err).Code(); lapsed ||
+				code == codes.DeadlineExceeded || code == codes.Canceled {
 				continue
 			}
 			return FastForwardPollResult{}, err
