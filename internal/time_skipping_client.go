@@ -154,7 +154,7 @@ type (
 	// NOTE: Experimental
 	PollWorkflowFastForwardOptions struct {
 		// FastForwardID of the fast-forward to wait for, as set in
-		// FastForwardConfig.ID. Required.
+		// [FastForwardConfig.ID]. Required.
 		FastForwardID string
 	}
 
@@ -166,7 +166,7 @@ type (
 	// NOTE: Experimental
 	SchedulePollFastForwardOptions struct {
 		// FastForwardID of the fast-forward to wait for, as set in
-		// FastForwardConfig.ID. Required.
+		// [FastForwardConfig.ID]. Required.
 		FastForwardID string
 	}
 

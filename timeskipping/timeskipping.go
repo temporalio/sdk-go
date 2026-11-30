@@ -22,7 +22,7 @@
 // as through a stale context). If the caller attempts to use a handle that has
 // no runID, time-skipping functions will return an error.
 //
-// A caller can obtain a handle that fixes the chain via FixWorkflowRun.
+// A caller can obtain a handle that fixes the chain via [FixWorkflowRun].
 package timeskipping
 
 import (
@@ -134,7 +134,7 @@ func FastForwardSchedule(
 // SetScheduleTimeSkippingConfig applies a time skipping configuration to a
 // schedule. A nil Config clears it.
 //
-// FastForwardSchedule sets its own configuration, so this is for the cases it
+// [FastForwardSchedule] sets its own configuration, so this is for the cases it
 // does not cover, such as turning skipping off again.
 //
 // NOTE: Experimental
@@ -147,7 +147,7 @@ func SetScheduleTimeSkippingConfig(
 
 // PollWorkflowFastForward waits for the identified fast-forward on a workflow
 // execution to complete. Use it when the fast-forward was issued elsewhere;
-// FastForwardWorkflow already waits for its own.
+// [FastForwardWorkflow] already waits for its own.
 //
 // The wait is a server long poll, reissued until the caller's context ends, so
 // the context is what bounds it.
@@ -162,7 +162,7 @@ func PollWorkflowFastForward(
 
 // PollScheduleFastForward waits for the identified fast-forward on a schedule
 // to complete. Use it when the fast-forward was issued elsewhere;
-// FastForwardSchedule already waits for its own.
+// [FastForwardSchedule] already waits for its own.
 //
 // Schedules have no polling RPC, so this re-reads the schedule until the
 // fast-forward resolves; the caller's context bounds the wait.

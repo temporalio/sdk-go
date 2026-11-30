@@ -92,8 +92,8 @@ func timeSkippingFastForwardInfoFromProto(p *commonpb.TimeSkippingFastForwardInf
 // FastForwardWorkflow issues a fast-forward on the workflow and waits for it
 // to complete.
 //
-// With a Duration: bounded — sends a TimeSkippingConfig carrying a fresh
-// FastForwardConfig and long-polls PollWorkflowExecutionTimeSkipping for
+// With a Duration: bounded — sends a [TimeSkippingConfig] carrying a fresh
+// [FastForwardConfig] and long-polls PollWorkflowExecutionTimeSkipping for
 // completion. Returns (true, nil) on FF completion; (false, nil) when the
 // workflow chain terminates, or the fast-forward is reset or cleared by time
 // skipping being disabled; (false, err) only when a different fast-forward has
@@ -124,8 +124,8 @@ func FastForwardWorkflow(
 	return doBoundedFastForward(ctx, wc, run, options.Duration)
 }
 
-// GetWorkflowTimeSkippingInfo fetches the workflow's TimeSkippingInfo via
-// DescribeWorkflow. Returns (nil, nil) if the workflow has never had time
+// GetWorkflowTimeSkippingInfo fetches the workflow's [TimeSkippingInfo] via
+// [Client.DescribeWorkflow]. Returns (nil, nil) if the workflow has never had time
 // skipping enabled.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.GetWorkflowTimeSkippingInfo]
@@ -142,7 +142,7 @@ func GetWorkflowTimeSkippingInfo(
 }
 
 // GetWorkflowCurrentTime returns the workflow's current virtual clock, read
-// from TimeSkippingInfo.CurrentTime. If the workflow has never had time
+// from [TimeSkippingInfo.CurrentTime]. If the workflow has never had time
 // skipping enabled, returns the wall clock (virtual == wall in that case).
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.GetWorkflowCurrentTime]
@@ -158,7 +158,7 @@ func GetWorkflowCurrentTime(
 	return currentTimeFrom(tsi), nil
 }
 
-// currentTimeFrom reads the virtual clock out of a TimeSkippingInfo, falling
+// currentTimeFrom reads the virtual clock out of a [TimeSkippingInfo], falling
 // back to the wall clock when the resource has never skipped any time — the
 // two are the same thing in that case.
 func currentTimeFrom(tsi *TimeSkippingInfo) time.Time {
@@ -179,7 +179,7 @@ func workflowClientFrom(c Client) (*WorkflowClient, error) {
 }
 
 // Copy in the fields that are needed from the existing config, because
-// TimeSkippingConfig is always overwritten on the server as a unit.
+// [TimeSkippingConfig] is always overwritten on the server as a unit.
 func carryOverFrom(current *TimeSkippingConfig, tsc *TimeSkippingConfig) {
 	if current == nil {
 		return
@@ -317,7 +317,7 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 // PollWorkflowFastForward waits for the identified fast-forward on a workflow
 // execution to complete.
 //
-// Returns a FastForwardPollResult with Completed true once it reaches its
+// Returns a [FastForwardPollResult] with Completed true once it reaches its
 // target. A fast-forward that stops without completing — the workflow chain
 // terminated, or it was superseded, reset, or time skipping disabled — reports
 // Completed false with the server's FailedReason, not an error. An error means
@@ -537,10 +537,10 @@ func FastForwardSchedule(
 }
 
 // GetScheduleTimeSkippingInfo returns the schedule's server-side
-// TimeSkippingInfo, or nil if it has never had time skipping enabled.
+// [TimeSkippingInfo], or nil if it has never had time skipping enabled.
 //
-// The server always returns the most recent info, so check HasCompleted to
-// check for completion.
+// The server always returns the most recent info, so check
+// [TimeSkippingFastForwardInfo.HasCompleted] to check for completion.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.GetScheduleTimeSkippingInfo]
 //
@@ -556,7 +556,7 @@ func GetScheduleTimeSkippingInfo(
 }
 
 // GetScheduleCurrentTime returns the schedule's current virtual clock, read
-// from TimeSkippingInfo.CurrentTime. If the schedule has never had time
+// from [TimeSkippingInfo.CurrentTime]. If the schedule has never had time
 // skipping enabled, returns the wall clock (virtual == wall in that case).
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.GetScheduleCurrentTime]

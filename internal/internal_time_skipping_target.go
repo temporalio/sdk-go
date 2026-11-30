@@ -8,14 +8,14 @@ package internal
 // (workflowID, runID), since firstExecutionRunID can be obtained from runID.
 //
 // All time-skipping functions require a workflow handle that fixes a chain. A
-// handle obtained from ExecuteWorkflow already does this.
+// handle obtained from [Client.ExecuteWorkflow] already does this.
 //
-// A handle obtained with just a workflowID, such as through GetWorkflow(ctx,
-// id, ""), lazily fetches and memoizes a runID, and this fetch can fail (such
+// A handle obtained with just a workflowID, such as through
+// [Client.GetWorkflow] with an empty runID, lazily fetches and memoizes a runID, and this fetch can fail (such
 // as through a stale context). If the caller attempts to use a handle that has
 // no runID, time-skipping functions will return an error.
 //
-// A caller can obtain a handle that fixes the chain via FixWorkflowRun.
+// A caller can obtain a handle that fixes the chain via [FixWorkflowRun].
 //
 // Verifying a call involves two lookups against different runs:
 //
@@ -142,7 +142,7 @@ func targetLiveRun(ctx context.Context, c Client, run WorkflowRun) (liveRun, err
 // FixWorkflowRun returns the handle unchanged if it specifies a chain of runs.
 // If not, it returns a new handle that specifies the current run.
 //
-// Call this right after creating or obtaining handle, if you have any reason to
+// Call this right after creating or obtaining a handle, if you have any reason to
 // suspect the handle does not specify the chain accurately.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.FixWorkflowRun]
