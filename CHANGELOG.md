@@ -4,21 +4,6 @@
 
 ### Added
 
-- Added experimental time skipping (v2) for workflows and schedules. A test can
-  advance an execution's virtual clock instead of waiting out its timers, so an
-  hour-long sleep or a week of scheduled runs completes in moments. Unlike the
-  older Java test server (used by SDKs other than Go), each execution has its
-  own virtual clock. See the
-  [timeskipping](https://pkg.go.dev/go.temporal.io/sdk/timeskipping) package.
-  Requires a Temporal Server with time skipping enabled, such as with
-  `timeskipping.StartDevServer`.
-- **Experimental**: `converter.StorageDriverStoreContext` and
-  `converter.StorageDriverSelectContext` have a `Namespace` field holding the
-  namespace of the client or worker performing the operation, so drivers and
-  selectors can partition by namespace even when there is no `Target`.
-- Added experimental `worker.GetSlotUsage`, which returns a snapshot of a worker's task slot usage.
-- Added experimental `worker.GetInfo`, which returns a snapshot of a worker's state, currently its task
-  slot usage.
 - Workflows can inspect cancellation causes with `workflow.Cause` and cancel local contexts with `workflow.WithCancelCause`. Reasons supplied through `client.CancelWorkflowWithOptions` or the new `workflow.RequestCancelExternalWorkflowWithOptions` are available as cancellation causes inside the target workflow. `Context.Err()` continues to return `workflow.ErrCanceled`. External- and child-workflow cancellation requests inherit the context's cause when no nonempty reason is supplied.
 - `internalbindings.WorkflowEnvironment` exposes `GetCancellationReason` and reason parameters on child- and external-workflow cancellation requests for SDKs built on top of the Go SDK.
 
