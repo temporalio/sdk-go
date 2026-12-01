@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"go.temporal.io/sdk/converter"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
@@ -679,20 +680,24 @@ type payloadSerializer struct {
 }
 
 // systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
-// handler error. Only an unknown message type is retryable, because a worker with a newer API version can know it.
+// handler error. Only a well-formed but unknown message type is retryable, because a newer worker may know it.
 func systemPayloadErrorToHandlerError(err *proxy.SystemPayloadError) *nexus.HandlerError {
+	var cause error = err
 	if err.Reason == proxy.SystemPayloadErrorUnknownMessageType {
-		return &nexus.HandlerError{
-			Type:          nexus.HandlerErrorTypeInternal,
-			Message:       fmt.Sprintf("unrecognized system Nexus envelope message type %q", err.MessageType),
-			Cause:         err,
-			RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+		if protoreflect.FullName(err.MessageType).IsValid() {
+			return &nexus.HandlerError{
+				Type:          nexus.HandlerErrorTypeInternal,
+				Message:       fmt.Sprintf("unrecognized system Nexus envelope message type %q", err.MessageType),
+				Cause:         err,
+				RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+			}
 		}
+		cause = fmt.Errorf("invalid message type %q: %w", err.MessageType, err)
 	}
 	return &nexus.HandlerError{
 		Type:    nexus.HandlerErrorTypeBadRequest,
 		Message: "invalid system Nexus operation input",
-		Cause:   err,
+		Cause:   cause,
 	}
 }
 
