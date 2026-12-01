@@ -89,17 +89,12 @@ func storeOne(t *testing.T, params StorageParameters, payload *commonpb.Payload)
 	return stored[0]
 }
 
-// ---------------------------------------------------------------------------
-// claimCacheKey
-// ---------------------------------------------------------------------------
-
 // These expected keys are shared with the other SDKs and must not change.
 func TestClaimCacheKey_MatchesOtherSDKs(t *testing.T) {
 	require.Equal(t, "v0/temporal/extstore/6:aws-s36:bucket3:abc3:key1:1",
 		claimCacheKey("aws-s3", map[string]string{"key": "1", "bucket": "abc"}))
 	require.Equal(t, "v0/temporal/extstore/1:d1:k2:é",
 		claimCacheKey("d", map[string]string{"k": "é"}))
-	// U+FF01 sorts before U+1D11E by UTF-8 bytes, but after it by UTF-16 code units.
 	require.Equal(t, "v0/temporal/extstore/1:d3:！1:a4:𝄞1:b",
 		claimCacheKey("d", map[string]string{"\U0001D11E": "b", "！": "a"}))
 }
@@ -112,10 +107,6 @@ func TestClaimCacheKey_Distinguishes(t *testing.T) {
 		claimCacheKey("s3", map[string]string{"a": "1:b1:2"}),
 		claimCacheKey("s3", map[string]string{"a": "1", "b": "2"}))
 }
-
-// ---------------------------------------------------------------------------
-// Visitors with a payload cache
-// ---------------------------------------------------------------------------
 
 func TestStoreVisitor_WritesStoredPayloadToCache(t *testing.T) {
 	driver := newTestDriver("d")
@@ -221,10 +212,6 @@ func TestVisitors_FailingCacheNeverFailsOperation(t *testing.T) {
 		})
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Metrics
-// ---------------------------------------------------------------------------
 
 func counterValue(t *testing.T, handler *metrics.CapturingHandler, name string, tags map[string]string) int64 {
 	t.Helper()

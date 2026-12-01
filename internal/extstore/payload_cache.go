@@ -10,8 +10,8 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 )
 
-// PayloadCache stores payloads under opaque string keys. The SDK uses it to
-// avoid downloading the same externally stored payload more than once.
+// PayloadCache stores payloads under opaque string keys. External Storage is
+// currently its only user.
 //
 // Implementations must be safe for concurrent use. They should not panic. The
 // SDK treats a failed Get as a miss and ignores a failed Set.
@@ -25,12 +25,12 @@ type PayloadCache interface {
 	Set(ctx context.Context, key string, payload *commonpb.Payload) (accepted bool, err error)
 }
 
-// claimCacheKeyPrefix and the encoding in claimCacheKey must stay identical
-// across SDKs so that a cache shared between them finds the same entries.
+// claimCacheKeyPrefix starts every key from claimCacheKey. The key format is
+// the same in every SDK.
 const claimCacheKeyPrefix = "v0/temporal/extstore/"
 
-// claimCacheKey returns the cache key for a stored payload. Claim entries are
-// ordered by the bytes of their keys, so the result does not depend on map order.
+// claimCacheKey returns the cache key for an External Storage claim. Claim
+// entries are ordered by the bytes of their keys.
 func claimCacheKey(driverName string, claimData map[string]string) string {
 	keys := make([]string, 0, len(claimData))
 	for key := range claimData {

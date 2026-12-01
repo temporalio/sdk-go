@@ -409,7 +409,6 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 		items = append(items, item)
 	}
 
-	// Look up every reference in the payload cache at once.
 	cached := make([]*commonpb.Payload, len(items))
 	if v.params.payloadCache != nil {
 		var wg sync.WaitGroup
@@ -423,7 +422,6 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 		wg.Wait()
 	}
 
-	// Group the cache misses by driver.
 	type driverBatch struct {
 		driver    StorageDriver
 		indices   []int

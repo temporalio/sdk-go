@@ -1052,9 +1052,9 @@ type (
 		// NOTE: Experimental
 		ExternalStorage converter.ExternalStorage
 
-		// PayloadCache keeps External Storage payloads that this client stores or
-		// retrieves, so the same payload is not downloaded again. Workers created
-		// from this client use the same cache. Nil means no cache.
+		// PayloadCache is the payload cache for this client and the workers
+		// created from it. External Storage is currently its only user. Nil means
+		// no cache.
 		//
 		// Workers report cache metrics for their own task processing. Calls made
 		// with this client, including from inside Activities and Nexus handlers,
@@ -1637,8 +1637,6 @@ func newClient(ctx context.Context, options ClientOptions, existing Client) (Cli
 }
 
 func newClientPluginRoot(ctx context.Context, options ClientPluginNewClientOptions) (Client, error) {
-	// Checked here rather than in newClient because plugin NewClient hooks may
-	// still change the options before this point.
 	if options.ClientOptions.PayloadCache != nil && options.ClientOptions.DisablePayloadCache {
 		return nil, fmt.Errorf("cannot set both PayloadCache and DisablePayloadCache")
 	}

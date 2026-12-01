@@ -41,14 +41,14 @@ type InMemoryPayloadCache struct {
 	maxEntries    int
 
 	mu           sync.Mutex
-	byRecency    *list.List // front is most recently used
+	byRecency    *list.List
 	byKey        map[string]*list.Element
 	currentBytes int
 }
 
 type inMemoryPayloadCacheEntry struct {
 	key string
-	// Stored serialized so callers cannot change a cached payload.
+	// encodedPayload is the payload in serialized form.
 	encodedPayload []byte
 }
 

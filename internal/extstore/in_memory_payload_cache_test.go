@@ -18,7 +18,6 @@ func newTestInMemoryPayloadCache(t *testing.T, options InMemoryPayloadCacheOptio
 
 func payloadOfSize(t *testing.T, size int) *commonpb.Payload {
 	t.Helper()
-	// A Payload with only Data serializes to a 1 byte tag, a length, then the bytes.
 	payload := &commonpb.Payload{Data: make([]byte, size-2)}
 	require.Equal(t, size, proto.Size(payload))
 	return payload

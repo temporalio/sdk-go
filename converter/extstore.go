@@ -90,8 +90,8 @@ type StorageDriverSelector = extstore.StorageDriverSelector
 // NOTE: Experimental
 type ExternalStorage = extstore.ExternalStorage
 
-// PayloadCache stores payloads under opaque string keys. The SDK uses it to
-// avoid downloading the same externally stored payload more than once.
+// PayloadCache stores payloads under opaque string keys. External Storage is
+// currently its only user.
 //
 // Implementations must be safe for concurrent use. They should not panic. The
 // SDK treats a failed Get as a miss and ignores a failed Set.
