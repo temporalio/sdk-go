@@ -108,7 +108,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 		message       string
 		// legacyMessage is a substring of the failure message in the legacy HandlerError response.
 		legacyMessage string
-		withContext   bool
 	}{
 		{
 			name:          "unknown type",
@@ -118,7 +117,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			retryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
 			message:       `unrecognized system Nexus envelope message type "temporal.api.workflowservice.v1.UnknownRequest"`,
 			legacyMessage: `unknown message type "temporal.api.workflowservice.v1.UnknownRequest"`,
-			withContext:   true,
 		},
 		{
 			name:          "missing type",
@@ -127,7 +125,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			retryBehavior: nexus.HandlerErrorRetryBehaviorUnspecified,
 			message:       "invalid system Nexus operation input",
 			legacyMessage: "missing the messageType metadata",
-			withContext:   true,
 		},
 		{
 			name:          "invalid type",
@@ -137,7 +134,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			retryBehavior: nexus.HandlerErrorRetryBehaviorUnspecified,
 			message:       "invalid system Nexus operation input",
 			legacyMessage: "invalid message type",
-			withContext:   true,
 		},
 		{
 			name:          "invalid encoding",
@@ -147,7 +143,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			retryBehavior: nexus.HandlerErrorRetryBehaviorUnspecified,
 			message:       "invalid system Nexus operation input",
 			legacyMessage: "must be encoded as binary/protobuf",
-			withContext:   true,
 		},
 		{
 			name:          "malformed protobuf",
@@ -158,7 +153,6 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			retryBehavior: nexus.HandlerErrorRetryBehaviorUnspecified,
 			message:       "invalid system Nexus operation input",
 			legacyMessage: "failed to unmarshal system payload",
-			withContext:   true,
 		},
 		{
 			// A storage failure inside a valid envelope must not be reported as an invalid envelope.
@@ -253,37 +247,170 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 					})
 				require.NoError(t, poller.ProcessTask(&nexusTask{task: task}))
 			}
-			var warnings []string
-			for _, line := range logger.Lines() {
-				if strings.HasPrefix(line, "WARN") && strings.Contains(line, "Invalid system Nexus operation input") {
-					warnings = append(warnings, line)
-				}
+			warning := "Invalid system Nexus operation input"
+			if test.visitErr != nil {
+				warning = "Failed to retrieve Nexus operation input from external storage"
 			}
-			if test.visitErr == nil {
-				require.Len(t, warnings, 2)
-				var failedCounters []*metrics.CapturedCounter
-				for _, counter := range metricsHandler.Counters() {
-					if counter.Name == metrics.NexusTaskExecutionFailedCounter {
-						failedCounters = append(failedCounters, counter)
-					}
-				}
-				require.Len(t, failedCounters, 1)
-				require.Equal(t, map[string]string{
-					metrics.NexusServiceTagName:   expectedContext.Service,
-					metrics.NexusOperationTagName: expectedContext.Operation,
-					metrics.TaskQueueTagName:      "task-queue",
-					metrics.FailureReasonTagName:  "handler_error_" + string(test.errorType),
-				}, failedCounters[0].Tags)
-				require.Equal(t, int64(2), failedCounters[0].Value())
-			} else {
-				require.Empty(t, warnings)
+			warnings := nexusWarningLines(logger)
+			require.Len(t, warnings, 2)
+			for _, line := range warnings {
+				require.Contains(t, line, warning)
 			}
-			if test.withContext {
-				conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}
-				require.Equal(t, []nexusFailureConversion{conversion, conversion}, failureConverter.captured())
-			}
+			require.Equal(t,
+				map[string]int64{"handler_error_" + string(test.errorType): 2},
+				nexusTaskFailureCounts(t, metricsHandler, expectedContext),
+			)
+			conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}
+			require.Equal(t, []nexusFailureConversion{conversion, conversion}, failureConverter.captured())
 		})
 	}
+}
+
+func TestNexusPollerOutboundStorageFailure(t *testing.T) {
+	expectedContext := converter.NexusSerializationContext{
+		Endpoint:  "endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}
+	for _, test := range []struct {
+		name string
+		// opErr is returned by the operation. Its details give the failure a payload to offload.
+		opErr   error
+		message string
+		warning string
+		// failureCounts includes the failure from opErr, which the poller counts before it offloads the failure.
+		failureCounts map[string]int64
+		// conversions counts failure conversions: the storage failure, plus opErr when set.
+		conversions int
+	}{
+		{
+			name:          "result",
+			message:       "failed to store Nexus operation result in external storage: driver unavailable",
+			warning:       "Failed to store Nexus operation result in external storage",
+			failureCounts: map[string]int64{"handler_error_INTERNAL": 1},
+			conversions:   1,
+		},
+		{
+			name: "failure",
+			opErr: &nexus.HandlerError{
+				Type:  nexus.HandlerErrorTypeBadRequest,
+				Cause: NewApplicationError("operation failed", "", false, nil, "details"),
+			},
+			message:       "failed to store Nexus operation failure in external storage: driver unavailable",
+			warning:       "Failed to store Nexus operation failure in external storage",
+			failureCounts: map[string]int64{"handler_error_BAD_REQUEST": 1, "handler_error_INTERNAL": 1},
+			conversions:   2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			operation := nexus.NewSyncOperation(
+				expectedContext.Operation,
+				func(_ context.Context, input string, _ nexus.StartOperationOptions) (string, error) {
+					return input, test.opErr
+				},
+			)
+			service := nexus.NewService(expectedContext.Service)
+			require.NoError(t, service.Register(operation))
+			reg := nexus.NewServiceRegistry()
+			require.NoError(t, reg.Register(service))
+			reg.Use(nexusMiddleware(nil))
+			nexusHandler, err := reg.NewHandler()
+			require.NoError(t, err)
+
+			rpc := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+			failureConverter := newNexusCapturingFailureConverter()
+			logger := ilog.NewMemoryLogger()
+			metricsHandler := metrics.NewCapturingHandler()
+			handler := newNexusTaskHandler(
+				nexusHandler,
+				"identity",
+				"namespace",
+				"task-queue",
+				&WorkflowClient{workflowService: rpc},
+				converter.GetDefaultDataConverter(),
+				failureConverter,
+				logger,
+				metricsHandler,
+				newRegistry(),
+			)
+			poller := &nexusTaskPoller{
+				basePoller:        basePoller{metricsHandler: metrics.NopHandler},
+				taskHandler:       handler,
+				backgroundContext: t.Context(),
+				outboundPayloadVisitor: visitorFunc(func(*proxy.VisitPayloadsContext, []*commonpb.Payload) ([]*commonpb.Payload, error) {
+					return nil, errors.New("driver unavailable")
+				}),
+			}
+			input, err := converter.GetDefaultDataConverter().ToPayload("input")
+			require.NoError(t, err)
+			task := &workflowservice.PollNexusTaskQueueResponse{
+				TaskToken: []byte("token"),
+				Request: &nexuspb.Request{
+					Endpoint:      expectedContext.Endpoint,
+					ScheduledTime: timestamppb.Now(),
+					Capabilities:  &nexuspb.Request_Capabilities{TemporalFailureResponses: true},
+					Variant: &nexuspb.Request_StartOperation{
+						StartOperation: &nexuspb.StartOperationRequest{
+							Service:   expectedContext.Service,
+							Operation: expectedContext.Operation,
+							Payload:   input,
+						},
+					},
+				},
+			}
+			rpc.EXPECT().RespondNexusTaskFailed(gomock.Any(), gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, req *workflowservice.RespondNexusTaskFailedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskFailedResponse, error) {
+					var handlerErr *nexus.HandlerError
+					require.ErrorAs(t, GetDefaultFailureConverter().FailureToError(req.Failure), &handlerErr)
+					require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
+					require.Equal(t, test.message, handlerErr.Message)
+					return &workflowservice.RespondNexusTaskFailedResponse{}, nil
+				})
+			require.NoError(t, poller.ProcessTask(&nexusTask{task: task}))
+
+			warnings := nexusWarningLines(logger)
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0], test.warning)
+			require.Equal(t, test.failureCounts, nexusTaskFailureCounts(t, metricsHandler, expectedContext))
+			conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}
+			expected := make([]nexusFailureConversion, test.conversions)
+			for i := range expected {
+				expected[i] = conversion
+			}
+			require.Equal(t, expected, failureConverter.captured())
+		})
+	}
+}
+
+func nexusWarningLines(logger *ilog.MemoryLogger) []string {
+	var warnings []string
+	for _, line := range logger.Lines() {
+		if strings.HasPrefix(line, "WARN") {
+			warnings = append(warnings, line)
+		}
+	}
+	return warnings
+}
+
+// nexusTaskFailureCounts returns NexusTaskExecutionFailedCounter values by failure reason. It requires every counter to
+// carry the operation's tags.
+func nexusTaskFailureCounts(
+	t *testing.T,
+	handler *metrics.CapturingHandler,
+	nexusContext converter.NexusSerializationContext,
+) map[string]int64 {
+	t.Helper()
+	counts := map[string]int64{}
+	for _, counter := range handler.Counters() {
+		if counter.Name != metrics.NexusTaskExecutionFailedCounter {
+			continue
+		}
+		require.Equal(t, nexusContext.Service, counter.Tags[metrics.NexusServiceTagName])
+		require.Equal(t, nexusContext.Operation, counter.Tags[metrics.NexusOperationTagName])
+		require.Equal(t, "task-queue", counter.Tags[metrics.TaskQueueTagName])
+		counts[counter.Tags[metrics.FailureReasonTagName]] += counter.Value()
+	}
+	return counts
 }
 
 func mustMarshalSignalWithStartInput(t *testing.T) []byte {

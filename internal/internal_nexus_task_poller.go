@@ -185,7 +185,7 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 				converter.WithFailureConverterSerializationContext(ntp.taskHandler.failureConverter, nctx.nexusSerializationContext),
 			)
 		}
-		return ntp.reportExternalStorageFailure(response, "retrieve Nexus operation input from external storage", visitErr)
+		return ntp.reportExternalStorageFailure(response, nctx, "retrieve Nexus operation input from external storage", visitErr)
 	}
 
 	// Process the nexus task.
@@ -236,11 +236,11 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// Offload any large result or failure payloads to external storage before reporting.
 	if res != nil {
 		if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
-			return ntp.reportExternalStorageFailure(response, "store Nexus operation result in external storage", visitErr)
+			return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation result in external storage", visitErr)
 		}
 	} else if failure != nil {
 		if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
-			return ntp.reportExternalStorageFailure(response, "store Nexus operation failure in external storage", visitErr)
+			return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation failure in external storage", visitErr)
 		}
 	}
 
@@ -300,13 +300,17 @@ func (ntp *nexusTaskPoller) respondTaskFailed(
 // external storage retrieval or offload fails, so the server redelivers the task.
 func (ntp *nexusTaskPoller) reportExternalStorageFailure(
 	response *workflowservice.PollNexusTaskQueueResponse,
+	nctx *NexusOperationContext,
 	action string,
 	cause error,
 ) error {
+	nctx.log.Warn("Failed to "+action, tagError, cause)
+	handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause)
+	recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+string(handlerErr.Type))
 	return ntp.respondTaskFailed(
 		response,
-		nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause),
-		ntp.taskHandler.failureConverter,
+		handlerErr,
+		converter.WithFailureConverterSerializationContext(ntp.taskHandler.failureConverter, nctx.nexusSerializationContext),
 	)
 }
 
