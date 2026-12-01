@@ -1,0 +1,1 @@
+**Experimental**: `converter.StorageDriverRetrieveContext.Context` is now cancelled with the caller's context and carries its deadline, so a slow driver no longer holds a client call past its deadline. The caller's context values are still withheld.

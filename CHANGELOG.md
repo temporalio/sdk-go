@@ -21,11 +21,6 @@
 
 ### Fixed
 
-- Workers no longer advertise a worker control task queue unless worker heartbeats and commands
-  are supported and the shared namespace command poller is running.
-- **Experimental**: `converter.StorageDriverRetrieveContext.Context` is now cancelled with the
-  caller's context and carries its deadline, so a slow driver no longer holds a client call past
-  its deadline. The caller's context values are still withheld.
 - Retry transient Temporal CLI download failures when starting a dev server with `testsuite.StartDevServer`.
 
 - Marked `workflow.SignalWithStart` as experimental.
