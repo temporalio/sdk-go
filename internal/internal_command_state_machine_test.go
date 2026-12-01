@@ -150,12 +150,31 @@ func Test_ActivityStateMachine_CompleteWithoutCancel(t *testing.T) {
 	require.Equal(t, enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, commands[0].GetCommandType())
 
 	// activity scheduled
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateInitiated, d.getState())
 
 	// activity completed
 	h.handleActivityTaskClosed(activityID, scheduleID)
 	require.Equal(t, commandStateCompleted, d.getState())
+}
+
+func Test_ActivityStateMachine_RejectsTypeMismatchBeforeTransition(t *testing.T) {
+	t.Parallel()
+	h := newCommandsHelper()
+	h.setCurrentWorkflowTaskStartedEventID(3)
+	scheduleID := h.getNextID()
+	command := h.scheduleActivityTask(scheduleID, &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId:   "activity-id",
+		ActivityType: &commonpb.ActivityType{Name: "ActivityA"},
+	}, nil, nil)
+	h.getCommands(true)
+
+	require.PanicsWithValue(t, stateMachineIllegalStatePanic{
+		message: fmt.Sprintf(`[TMPRL1100] activity type mismatch at scheduled event %d (activity ID "activity-id"): history recorded "ActivityB", workflow scheduled "ActivityA"`, scheduleID),
+	}, func() {
+		h.handleActivityTaskScheduled("activity-id", scheduleID, "ActivityB")
+	})
+	require.Equal(t, commandStateCommandSent, command.getState())
 }
 
 func Test_ActivityStateMachine_CancelBeforeSent(t *testing.T) {
@@ -206,7 +225,7 @@ func Test_ActivityStateMachine_CancelAfterSent(t *testing.T) {
 	require.Equal(t, enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK, commands[0].GetCommandType())
 
 	// activity scheduled
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateCanceledAfterInitiated, d.getState())
 	commands = h.getCommands(true)
 	require.Equal(t, 0, len(commands))
@@ -242,7 +261,7 @@ func Test_ActivityStateMachine_CompletedAfterCancel(t *testing.T) {
 	require.Equal(t, enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK, commands[0].GetCommandType())
 
 	// activity scheduled
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateCanceledAfterInitiated, d.getState())
 	commands = h.getCommands(true)
 	require.Equal(t, 0, len(commands))
@@ -266,7 +285,7 @@ func Test_ActivityStateMachine_CompletionRemovesPendingCancelWithCustomActivityI
 	scheduleID := h.getNextID()
 	d := h.scheduleActivityTask(scheduleID, attributes, nil, nil)
 	require.Len(t, h.getCommands(true), 1)
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateInitiated, d.getState())
 
 	// Queue cancellation, then resolve the activity before the next workflow task starts.
@@ -299,7 +318,7 @@ func Test_ActivityStateMachine_CancelInitiated_After_CanceledBeforeSent(t *testi
 	require.Equal(t, enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK, commands[1].GetCommandType())
 
 	// Activity initiated
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateCanceledAfterInitiated, d.getState())
 	// no commands fetched though!
 
@@ -335,7 +354,7 @@ func Test_ActivityStateMachine_PanicInvalidStateTransition(t *testing.T) {
 	// send schedule command
 	h.getCommands(true)
 	// activity scheduled
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 
 	// now simulate activity canceled, which is invalid transition
 	err = runAndCatchPanic(func() {
@@ -813,7 +832,7 @@ func Test_ActivityStateMachine_CancelInitiated_WhileInInitiatedState(t *testing.
 	require.Equal(t, 1, len(commands))
 
 	// activity scheduled (server confirms)
-	h.handleActivityTaskScheduled(activityID, scheduleID)
+	h.handleActivityTaskScheduled(activityID, scheduleID, attributes.GetActivityType().GetName())
 	require.Equal(t, commandStateInitiated, d.getState())
 
 	// During replay, an ActivityTaskCancelRequested event can arrive while the

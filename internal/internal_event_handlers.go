@@ -1374,8 +1374,8 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 	case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
 		// No Operation
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
-		weh.commandsHelper.handleActivityTaskScheduled(
-			event.GetActivityTaskScheduledEventAttributes().GetActivityId(), event.GetEventId())
+		attrs := event.GetActivityTaskScheduledEventAttributes()
+		weh.commandsHelper.handleActivityTaskScheduled(attrs.GetActivityId(), event.GetEventId(), attrs.GetActivityType().GetName())
 
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
 		// No Operation
