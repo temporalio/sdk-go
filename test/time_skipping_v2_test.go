@@ -1356,57 +1356,8 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardRejectsHandleThatResolvesNoRun(
 	_, err := timeskipping.FastForwardWorkflow(ctx, cl, unknown,
 		timeskipping.FastForwardWorkflowOptions{Duration: time.Hour})
 	s.Error(err)
-	s.Contains(err.Error(), "names no run and could not resolve one")
-	s.Contains(err.Error(), "timeskipping.FixWorkflowRun")
-
-	// FixWorkflowRun cannot rescue it either, and says why in the server's terms.
-	_, err = timeskipping.FixWorkflowRun(ctx, cl, unknown)
-	s.Error(err)
-	s.Contains(err.Error(), "cannot resolve a run")
-}
-
-// TestFixWorkflowRunPinsOnlyWhenNeeded checks the two halves of the contract:
-// a handle that already names an execution comes back untouched, and one that
-// does not comes back pinned to the execution holding its ID now.
-func (s *TimeSkippingV2TestSuite) TestFixWorkflowRunPinsOnlyWhenNeeded() {
-	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
-	defer cancel()
-	tq := "tq-" + uuid.NewString()
-	w := worker.New(s.server.Client(), tq, worker.Options{})
-	registerTSTestWorkflows(w)
-	s.NoError(w.Start())
-	defer w.Stop()
-
-	cl := s.server.Client()
-	wfID := "wf-" + uuid.NewString()
-	run, err := cl.ExecuteWorkflow(ctx,
-		client.StartWorkflowOptions{ID: wfID, TaskQueue: tq}, SleepWorkflow, 7200.0)
-	s.NoError(err)
-	defer func() { _ = cl.CancelWorkflow(ctx, wfID, "") }()
-
-	// Already carries its chain: returned as-is, chain ID intact.
-	same, err := timeskipping.FixWorkflowRun(ctx, cl, run)
-	s.NoError(err)
-	s.Equal(run.GetFirstExecutionRunID(), same.GetFirstExecutionRunID())
-	s.NotEmpty(same.GetFirstExecutionRunID())
-
-	// Already names a run: returned as-is.
-	named := cl.GetWorkflow(ctx, wfID, run.GetRunID())
-	fixedNamed, err := timeskipping.FixWorkflowRun(ctx, cl, named)
-	s.NoError(err)
-	s.Equal(run.GetRunID(), fixedNamed.GetRunID())
-
-	// Names nothing: comes back pinned to the live run, and usable.
-	bare := cl.GetWorkflow(ctx, wfID, "")
-	fixed, err := timeskipping.FixWorkflowRun(ctx, cl, bare)
-	s.NoError(err)
-	s.Equal(run.GetRunID(), fixed.GetRunID(), "must pin to the execution holding the ID")
-
-	ok, err := timeskipping.FastForwardWorkflow(ctx, cl, fixed,
-		timeskipping.FastForwardWorkflowOptions{Duration: time.Hour})
-	s.NoError(err)
-	s.True(ok)
-	s.assertTimeWasSkipped(ctx, run)
+	s.Contains(err.Error(), "needs a run ID matching the current live run")
+	s.Contains(err.Error(), "call GetRunID on a freshly built handle")
 }
 
 func (s *TimeSkippingV2TestSuite) TestFastForwardRejectsFinishedWorkflow() {

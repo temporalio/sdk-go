@@ -15,7 +15,9 @@ package internal
 // as through a stale context). If the caller attempts to use a handle that has
 // no runID, time-skipping functions will return an error.
 //
-// A caller can obtain a handle that fixes the chain via [FixWorkflowRun].
+// Either way the handle must end up with a run ID matching the workflow's
+// current live run: pass one to [Client.GetWorkflow], or call
+// [WorkflowRun.GetRunID] on a freshly built handle to load one.
 //
 // Verifying a call involves two lookups against different runs:
 //
@@ -79,10 +81,9 @@ func executionChainOf(ctx context.Context, c Client, run WorkflowRun) (string, e
 	runID := run.GetRunID()
 	if runID == "" {
 		return "", fmt.Errorf(
-			"this handle for workflow %q names no run and could not resolve one, so a time "+
-				"skipping call cannot tell which execution it means; build the handle with "+
-				"GetWorkflow(ctx, workflowID, runID), or pass it through "+
-				"timeskipping.FixWorkflowRun and use what that returns",
+			"time skipping needs a run ID matching the current live run of workflow %q, and "+
+				"this handle has none; pass a run ID to GetWorkflow, or call GetRunID on a "+
+				"freshly built handle to load one before using it",
 			workflowID)
 	}
 	desc, err := c.DescribeWorkflow(ctx, workflowID, runID)
@@ -137,33 +138,6 @@ func targetLiveRun(ctx context.Context, c Client, run WorkflowRun) (liveRun, err
 		return liveRun{}, err
 	}
 	return live, nil
-}
-
-// FixWorkflowRun returns the handle unchanged if it specifies a chain of runs.
-// If not, it returns a new handle that specifies the current run.
-//
-// Call this right after creating or obtaining a handle, if you have any reason to
-// suspect the handle does not specify the chain accurately.
-//
-// Exposed as: [go.temporal.io/sdk/timeskipping.FixWorkflowRun]
-//
-// NOTE: Experimental
-func FixWorkflowRun(ctx context.Context, c Client, run WorkflowRun) (WorkflowRun, error) {
-	workflowID := run.GetID()
-	if workflowID == "" {
-		return nil, fmt.Errorf("missing workflow id argument")
-	}
-	if run.GetFirstExecutionRunID() != "" || run.GetRunID() != "" {
-		return run, nil
-	}
-	live, err := describeLiveRun(ctx, c, workflowID)
-	if err != nil {
-		return nil, fmt.Errorf("cannot resolve a run for workflow %q: %w", workflowID, err)
-	}
-	if live.runID == "" {
-		return nil, fmt.Errorf("server reported no run for workflow %q", workflowID)
-	}
-	return c.GetWorkflow(ctx, workflowID, live.runID), nil
 }
 
 // verifyChainIsRunning re-checks that the workflow ID is still held by the
