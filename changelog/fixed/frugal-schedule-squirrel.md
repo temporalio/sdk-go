@@ -1,0 +1,1 @@
+`ScheduleHandle.Describe` and `ScheduleHandle.Update` now retrieve an externally stored schedule action summary and details instead of failing to decode them, and `ScheduleHandle.Update` sends unchanged action arguments, memo, summary, and details back as they were described rather than storing them again.
