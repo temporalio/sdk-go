@@ -7,6 +7,7 @@ import (
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal"
 )
 
 // DynamicTemporalOperationOptions configures an unnamed Temporal-backed fallback.
@@ -53,7 +54,9 @@ func NewDynamicTemporalOperation(opts DynamicTemporalOperationOptions) (nexus.Op
 	if options.CancelActivityExecution == nil {
 		options.CancelActivityExecution = defaultCancelActivityExecution
 	}
-	return &temporalOperation[*nexus.LazyValue, any]{options: options}, nil
+	return &internal.TemporalDynamicNexusOperation{
+		OperationHandler: &temporalOperation[*nexus.LazyValue, any]{options: options},
+	}, nil
 }
 
 // MustNewDynamicTemporalOperation creates an unnamed Temporal-backed fallback.

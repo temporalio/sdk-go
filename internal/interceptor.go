@@ -1141,7 +1141,10 @@ type NexusOperationOutboundInterceptor interface {
 //
 // Note: Experimental
 type NexusStartOperationInput struct {
-	// Input is the decoded input to the operation, or converter.RawValue for a dynamic operation.
+	// Input is the decoded input to the operation.
+	// For an operation from temporalnexus.NewDynamicTemporalOperation, it is converter.RawValue, and a
+	// replacement must also be converter.RawValue.
+	// For another dynamic handler, it is the undecoded *nexus.LazyValue, which can be consumed only once.
 	Input any
 	// Options are the options for starting the operation.
 	Options nexus.StartOperationOptions

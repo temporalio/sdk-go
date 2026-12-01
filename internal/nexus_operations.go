@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,6 @@ type NexusOperationContext struct {
 	metricsHandler            metrics.Handler
 	log                       log.Logger
 	registry                  *registry
-	inputSerializer           *payloadSerializer
 
 	// responseLinksMu guards responseLinks. A Nexus operation handler is invoked from a single
 	// goroutine, but handlers are free to issue RPCs from other goroutines they spawn, so the
@@ -334,7 +334,12 @@ func ContextWithNexusOperationContext(ctx context.Context, nctx *NexusOperationC
 }
 
 // nexusMiddleware constructs an adapter from Temporal WorkerInterceptors to a Nexus MiddlewareFunc.
-func nexusMiddleware(interceptors []WorkerInterceptor) nexus.MiddlewareFunc {
+// services are the services in the registry that uses the middleware.
+func nexusMiddleware(interceptors []WorkerInterceptor, services []*nexus.Service) nexus.MiddlewareFunc {
+	servicesByName := make(map[string]*nexus.Service, len(services))
+	for _, service := range services {
+		servicesByName[service.Name] = service
+	}
 	return func(ctx context.Context, next nexus.OperationHandler[any, any]) (nexus.OperationHandler[any, any], error) {
 		root := &nexusInterceptorToMiddlewareAdapter{handler: next}
 		var in NexusOperationInboundInterceptor = root
@@ -345,31 +350,60 @@ func nexusMiddleware(interceptors []WorkerInterceptor) nexus.MiddlewareFunc {
 		if err := in.Init(ctx, &nexusOperationEnvironment{}); err != nil {
 			return nil, err
 		}
-		return newNexusHandler(in, root), nil
+		return &nexusMiddlewareToInterceptorAdapter{
+			inboundInterceptor:  in,
+			outboundInterceptor: root.outboundInterceptor,
+			root:                root,
+			services:            servicesByName,
+		}, nil
 	}
+}
+
+// TemporalDynamicNexusOperation wraps the handler from temporalnexus.NewDynamicTemporalOperation.
+// Inbound interceptors get converter.RawValue input for it.
+type TemporalDynamicNexusOperation struct {
+	nexus.OperationHandler[*nexus.LazyValue, any]
+}
+
+// isTemporalDynamicNexusOperation identifies whether the operation selected is the dynamic handler
+// in this Nexus service. For now, we can identify this by type reflection.
+func isTemporalDynamicNexusOperation(service *nexus.Service, operation string) bool {
+	if service == nil {
+		return false
+	}
+	op := reflect.ValueOf(service.Operation(operation))
+	if op.Kind() != reflect.Pointer || op.Elem().Kind() != reflect.Struct {
+		return false
+	}
+	handler := op.Elem().FieldByName("OperationHandler")
+	if !handler.IsValid() || !handler.CanInterface() {
+		return false
+	}
+	_, ok := handler.Interface().(*TemporalDynamicNexusOperation)
+	return ok
 }
 
 // nexusMiddlewareToInterceptorAdapter is an adapter from the Nexus Handler interface to the Temporal interceptor interface.
 type nexusMiddlewareToInterceptorAdapter struct {
 	nexus.UnimplementedOperation[any, any]
-	inboundInterceptor NexusOperationInboundInterceptor
-	root               *nexusInterceptorToMiddlewareAdapter
-}
-
-func newNexusHandler(inbound NexusOperationInboundInterceptor, root *nexusInterceptorToMiddlewareAdapter) nexus.OperationHandler[any, any] {
-	return &nexusMiddlewareToInterceptorAdapter{inboundInterceptor: inbound, root: root}
+	inboundInterceptor  NexusOperationInboundInterceptor
+	outboundInterceptor NexusOperationOutboundInterceptor
+	root                *nexusInterceptorToMiddlewareAdapter
+	services            map[string]*nexus.Service
 }
 
 func (h *nexusMiddlewareToInterceptorAdapter) Start(ctx context.Context, input any, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
-	ctx = context.WithValue(ctx, nexusOperationOutboundInterceptorKey, h.root.outboundInterceptor)
-	if lazy, ok := input.(*nexus.LazyValue); ok {
+	ctx = context.WithValue(ctx, nexusOperationOutboundInterceptorKey, h.outboundInterceptor)
+	// The Nexus registry decodes the input of named operations before middleware runs. A *nexus.LazyValue here means
+	// it selected the service's dynamic handler.
+	if lazy, ok := input.(*nexus.LazyValue); ok && h.temporalDynamicSelected(ctx) {
+		// Inbound interceptors get converter.RawValue for the Temporal dynamic operation.
 		var raw converter.RawValue
 		if err := lazy.Consume(&raw); err != nil {
 			return nil, err
 		}
-		nctx, _ := NexusOperationContextFromGoContext(ctx)
-		h.root.inputSerializer = nctx.inputSerializer
 		input = raw
+		h.root.rawInput = true
 	}
 	return h.inboundInterceptor.StartOperation(ctx, NexusStartOperationInput{
 		Input:   input,
@@ -377,8 +411,18 @@ func (h *nexusMiddlewareToInterceptorAdapter) Start(ctx context.Context, input a
 	})
 }
 
+// temporalDynamicSelected reports whether the request's operation resolves to the Temporal dynamic handler.
+// The Nexus task handler sets the handler context on every request.
+func (h *nexusMiddlewareToInterceptorAdapter) temporalDynamicSelected(ctx context.Context) bool {
+	if !nexus.IsHandlerContext(ctx) {
+		return false
+	}
+	info := nexus.ExtractHandlerInfo(ctx)
+	return isTemporalDynamicNexusOperation(h.services[info.Service], info.Operation)
+}
+
 func (h *nexusMiddlewareToInterceptorAdapter) Cancel(ctx context.Context, token string, options nexus.CancelOperationOptions) error {
-	ctx = context.WithValue(ctx, nexusOperationOutboundInterceptorKey, h.root.outboundInterceptor)
+	ctx = context.WithValue(ctx, nexusOperationOutboundInterceptorKey, h.outboundInterceptor)
 	return h.inboundInterceptor.CancelOperation(ctx, NexusCancelOperationInput{
 		Token:   token,
 		Options: options,
@@ -390,7 +434,9 @@ type nexusInterceptorToMiddlewareAdapter struct {
 	NexusOperationInboundInterceptorBase
 	handler             nexus.OperationHandler[any, any]
 	outboundInterceptor NexusOperationOutboundInterceptor
-	inputSerializer     *payloadSerializer
+	// rawInput is true when the middleware gave inbound interceptors converter.RawValue for a Temporal dynamic
+	// operation.
+	rawInput bool
 }
 
 // CancelOperation implements NexusOperationInboundInterceptor.
@@ -406,13 +452,16 @@ func (n *nexusInterceptorToMiddlewareAdapter) Init(ctx context.Context, outbound
 
 // StartOperation implements NexusOperationInboundInterceptor.
 func (n *nexusInterceptorToMiddlewareAdapter) StartOperation(ctx context.Context, input NexusStartOperationInput) (nexus.HandlerStartOperationResult[any], error) {
-	if n.inputSerializer != nil {
-		// Restore Nexus's LazyValue contract using the interceptor's edited payload.
-		input.Input = nexus.NewLazyValue(&payloadSerializer{
-			converter: n.inputSerializer.converter,
-			payload:   input.Input.(converter.RawValue).Payload(),
-			decoded:   true,
-		}, &nexus.Reader{ReadCloser: emptyReaderNopCloser})
+	if n.rawInput {
+		raw, ok := input.Input.(converter.RawValue)
+		if !ok {
+			return nil, fmt.Errorf("dynamic Temporal operation input must be converter.RawValue after inbound interceptors, got %T", input.Input)
+		}
+		// The handler takes *nexus.LazyValue. Codecs already ran, so the payload is passed as is.
+		input.Input = nexus.NewLazyValue(
+			&payloadSerializer{payload: raw.Payload(), decoded: true},
+			&nexus.Reader{ReadCloser: emptyReaderNopCloser},
+		)
 	}
 	return n.handler.Start(ctx, input.Input, input.Options)
 }

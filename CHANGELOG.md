@@ -9,17 +9,6 @@
 
 - **Experimental**: `converter.StorageDriverStoreContext` and `converter.StorageDriverSelectContext` have a `Namespace` field holding the namespace of the client or worker performing the operation, so drivers and selectors can partition by namespace even when there is no `Target`.
 - **Experimental**: Added `worker.GetInfo`, which returns a snapshot of a worker's state, currently its task slot usage.
-- **Experimental**: `converter.StorageDriverStoreContext` and
-  `converter.StorageDriverSelectContext` have a `Namespace` field holding the
-  namespace of the client or worker performing the operation, so drivers and
-  selectors can partition by namespace even when there is no `Target`.
-- Added experimental `worker.GetSlotUsage`, which returns a snapshot of a worker's task slot usage.
-- Added experimental `worker.GetInfo`, which returns a snapshot of a worker's state, currently its task
-  slot usage.
-- Add experimental `NewDynamicTemporalOperation` and `MustNewDynamicTemporalOperation` which sets a
-  catch-all Nexus operation handler for a Nexus service. This handler will be used when an unknown
-  operation is dispatched to this service. The Start callback and inbound interceptors receive input
-  as `converter.RawValue`.
 
 ### Changed
 

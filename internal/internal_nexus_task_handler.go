@@ -223,7 +223,6 @@ func (h *nexusTaskHandler) handleStartOperation(
 		converter: dataConverter,
 		payload:   req.GetPayload(),
 	}
-	nctx.inputSerializer = serializer
 	// Create a fake lazy value, Temporal server already converts Nexus content into payloads.
 	input := nexus.NewLazyValue(
 		serializer,
@@ -704,26 +703,21 @@ func systemPayloadErrorToHandlerError(err *proxy.SystemPayloadError) *nexus.Hand
 }
 
 func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
+	if p.decoded {
+		// Only the Temporal dynamic handler reads this input, and codecs already ran.
+		raw, ok := v.(*converter.RawValue)
+		if !ok {
+			return fmt.Errorf("dynamic Temporal operation input can only be read as converter.RawValue, got %T", v)
+		}
+		*raw = converter.NewRawValue(p.payload)
+		return nil
+	}
 	dc := p.converter
 	// The poller validates the envelope during payload visitation, before the handler reads the input.
 	if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {
 		dc = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dc)
 	}
-	payload := p.payload
-	var err error
-	if p.decoded {
-		// Temporal dynamic callbacks consume RawValue after codecs have already run.
-		if raw, ok := v.(*converter.RawValue); ok {
-			*raw = converter.NewRawValue(payload)
-			return nil
-		}
-		// Other Nexus handlers may request a concrete type. Restore the encoded form
-		// before invoking their full data converter so custom codecs still work.
-		payload, err = dc.ToPayload(converter.NewRawValue(payload))
-	}
-	if err == nil {
-		err = dc.FromPayload(payload, v)
-	}
+	err := dc.FromPayload(p.payload, v)
 	if err == nil {
 		return nil
 	}

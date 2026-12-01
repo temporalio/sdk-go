@@ -340,7 +340,7 @@ func TestDynamicTemporalOperationValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, MustNewDynamicTemporalOperation(tc.options))
-			operation := handler.(*temporalOperation[*nexus.LazyValue, any])
+			operation := handler.(*internal.TemporalDynamicNexusOperation).OperationHandler.(*temporalOperation[*nexus.LazyValue, any])
 			require.Empty(t, operation.Name())
 			require.NotNil(t, operation.options.CancelWorkflowRun)
 			require.NotNil(t, operation.options.CancelWorkflowUpdate)
