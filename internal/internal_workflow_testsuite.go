@@ -2587,6 +2587,8 @@ func (env *testWorkflowEnvironmentImpl) newTestActivityTaskHandler(taskQueue str
 		DataConverter:      dataConverter,
 		WorkerStopChannel:  env.workerStopChannel,
 		ContextPropagators: env.contextPropagators,
+		// Simulated activity responses don't need a real build ID. Avoid hashing the executable on the workflow goroutine.
+		WorkerBuildID: "test-activity-worker",
 	}
 	ensureRequiredParams(&params)
 	if params.BackgroundContext == nil {
