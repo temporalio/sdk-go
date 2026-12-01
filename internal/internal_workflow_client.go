@@ -2579,6 +2579,9 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 		}
 	}
 	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, updateResp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 	return updateResp, nil
@@ -3059,6 +3062,9 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 	}
 
 	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 
@@ -3205,6 +3211,9 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 		}
 
 		if err := visitProtoPayloads(parentCtx, w.inboundPayloadVisitor, resp, 0); err != nil {
+			if parentCtx.Err() != nil {
+				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+			}
 			return nil, err
 		}
 
