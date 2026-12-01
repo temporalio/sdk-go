@@ -257,18 +257,14 @@ func StartUpdateWithStartWorkflow[R any](
 			"invalid update-with-start request: UpdateOptions.WorkflowID %q must match StartWorkflowOptions.ID %q",
 			options.UpdateOptions.WorkflowID, startOpts.ID)
 	}
-	if nctx, ok := internal.NexusOperationContextFromGoContext(ctx); ok && startOpts.TaskQueue == "" {
-		startOpts.TaskQueue = nctx.TaskQueue
-	}
 
 	return startUpdate[R](ctx, nc, &options.UpdateOptions, startOpts, func(ctx context.Context) (client.WorkflowUpdateHandle, error) {
 		return GetClient(ctx).UpdateWithStartWorkflow(ctx, options)
 	})
 }
 
-// startUpdate sets callbacks, links, and request ID on updateWorkflowOptions, and links and request
-// ID on startWorkflowOptions if it is non-nil, then calls execute. execute must send the request
-// built from these options.
+// startUpdate fills in the Nexus callback, links, request IDs, and defaults on the given options,
+// then calls execute, which must send a request built from them.
 func startUpdate[R any](
 	ctx context.Context,
 	nc NexusClient,
@@ -292,6 +288,9 @@ func startUpdate[R any](
 	if !ok {
 		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(
 			nexus.HandlerErrorTypeInternal, "internal error")
+	}
+	if startWorkflowOptions != nil && startWorkflowOptions.TaskQueue == "" {
+		startWorkflowOptions.TaskQueue = nctx.TaskQueue
 	}
 
 	opFailed := true
@@ -382,12 +381,12 @@ func startUpdate[R any](
 		return NewSyncResult(result), nil
 	}
 	// Only async results need the link, so check it after the sync return: an already-completed
-	// update-with-start may have none (servers 1.32.x and earlier, or completions recorded before
-	// accepted_event_id existed).
+	// update-with-start may have none (servers without temporalio/temporal#12584, or completions
+	// recorded before accepted_event_id existed).
 	if responseInfo.Link == nil {
 		return TemporalOperationResult[R]{}, &nexus.HandlerError{
-			Type:  nexus.HandlerErrorTypeInternal,
-			Cause: errors.New("unexpected error retrieving links from UpdateWorkflow response"),
+			Type:  nexus.HandlerErrorTypeNotImplemented,
+			Cause: errors.New("UpdateWorkflow response has no link; update-backed Nexus operations require Temporal Server 1.32.0 or later"),
 		}
 	}
 	opFailed = false
