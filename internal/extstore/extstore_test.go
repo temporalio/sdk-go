@@ -919,26 +919,28 @@ func TestRetrievalVisitor_CancelOnError(t *testing.T) {
 }
 
 func TestRetrievalVisitor_CallerCancellation(t *testing.T) {
-	driver := &blockingDriver{name: "block-driver", startedCh: make(chan struct{}), cancelledCh: make(chan struct{})}
-	params, err := ExternalStorageToParams(ExternalStorage{
-		Drivers: []StorageDriver{driver},
+	synctest.Test(t, func(t *testing.T) {
+		driver := &blockingDriver{name: "block-driver", startedCh: make(chan struct{}), cancelledCh: make(chan struct{})}
+		params, err := ExternalStorageToParams(ExternalStorage{
+			Drivers: []StorageDriver{driver},
+		})
+		require.NoError(t, err)
+		visitor := NewExternalRetrievalVisitor(params)
+
+		ref, err := storageReferenceToPayload(&sdkpb.ExternalStorageReference{
+			DriverName: "block-driver",
+			ClaimData:  map[string]string{"key": "k"},
+		}, 10)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-driver.startedCh
+			cancel()
+		}()
+		_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{ref})
+		require.ErrorIs(t, err, context.Canceled)
 	})
-	require.NoError(t, err)
-	visitor := NewExternalRetrievalVisitor(params)
-
-	ref, err := storageReferenceToPayload(&sdkpb.ExternalStorageReference{
-		DriverName: "block-driver",
-		ClaimData:  map[string]string{"key": "k"},
-	}, 10)
-	require.NoError(t, err)
-
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		<-driver.startedCh
-		cancel()
-	}()
-	_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{ref})
-	require.ErrorIs(t, err, context.Canceled)
 }
 
 type retrievalContextKey struct{}
