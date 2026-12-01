@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -180,6 +181,8 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 					return nil, nil
 				},
 			})
+			logger := ilog.NewMemoryLogger()
+			metricsHandler := metrics.NewCapturingHandler()
 			handler := newNexusTaskHandler(
 				nil, // Invalid envelopes must be rejected before operation dispatch.
 				"identity",
@@ -188,8 +191,8 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 				&WorkflowClient{workflowService: rpc},
 				dc,
 				failureConverter,
-				ilog.NewNopLogger(),
-				metrics.NopHandler,
+				logger,
+				metricsHandler,
 				newRegistry(),
 			)
 			poller := &nexusTaskPoller{
@@ -249,6 +252,31 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 						return &workflowservice.RespondNexusTaskFailedResponse{}, nil
 					})
 				require.NoError(t, poller.ProcessTask(&nexusTask{task: task}))
+			}
+			var warnings []string
+			for _, line := range logger.Lines() {
+				if strings.HasPrefix(line, "WARN") && strings.Contains(line, "Invalid system Nexus operation input") {
+					warnings = append(warnings, line)
+				}
+			}
+			if test.visitErr == nil {
+				require.Len(t, warnings, 2)
+				var failedCounters []*metrics.CapturedCounter
+				for _, counter := range metricsHandler.Counters() {
+					if counter.Name == metrics.NexusTaskExecutionFailedCounter {
+						failedCounters = append(failedCounters, counter)
+					}
+				}
+				require.Len(t, failedCounters, 1)
+				require.Equal(t, map[string]string{
+					metrics.NexusServiceTagName:   expectedContext.Service,
+					metrics.NexusOperationTagName: expectedContext.Operation,
+					metrics.TaskQueueTagName:      "task-queue",
+					metrics.FailureReasonTagName:  "handler_error_" + string(test.errorType),
+				}, failedCounters[0].Tags)
+				require.Equal(t, int64(2), failedCounters[0].Value())
+			} else {
+				require.Empty(t, warnings)
 			}
 			if test.withContext {
 				conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}

@@ -176,9 +176,12 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), ntp.inboundPayloadVisitor, response, 0); visitErr != nil {
 		var systemPayloadErr *proxy.SystemPayloadError
 		if errors.As(visitErr, &systemPayloadErr) {
+			nctx.log.Warn("Invalid system Nexus operation input", tagError, visitErr)
+			handlerErr := systemPayloadErrorToHandlerError(systemPayloadErr)
+			recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+string(handlerErr.Type))
 			return ntp.respondTaskFailed(
 				response,
-				systemPayloadErrorToHandlerError(systemPayloadErr),
+				handlerErr,
 				converter.WithFailureConverterSerializationContext(ntp.taskHandler.failureConverter, nctx.nexusSerializationContext),
 			)
 		}
@@ -203,42 +206,24 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 			failureTag = "internal_sdk_error"
 		}
 		nctx.log.Error("Error processing nexus task", "error", err)
-		nctx.metricsHandler.
-			WithTags(metrics.NexusTaskFailureTags(failureTag)).
-			Counter(metrics.NexusTaskExecutionFailedCounter).
-			Inc(1)
+		recordNexusTaskFailure(nctx.metricsHandler, failureTag)
 	} else if failure != nil {
 		//lint:ignore SA1019 handle legacy operation error format for backward compatibility.
 		taskErr := failure.GetError()
 		if taskErr != nil {
-			nctx.metricsHandler.
-				WithTags(metrics.NexusTaskFailureTags("handler_error_" + taskErr.GetErrorType())).
-				Counter(metrics.NexusTaskExecutionFailedCounter).
-				Inc(1)
+			recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+taskErr.GetErrorType())
 		} else if failure.GetFailure() != nil {
 			// Failure must contain a NexusHandlerFailureInfo
-			nctx.metricsHandler.
-				WithTags(metrics.NexusTaskFailureTags("handler_error_" + failure.GetFailure().GetNexusHandlerFailureInfo().GetType())).
-				Counter(metrics.NexusTaskExecutionFailedCounter).
-				Inc(1)
+			recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+failure.GetFailure().GetNexusHandlerFailureInfo().GetType())
 		}
 		//lint:ignore SA1019 handle legacy operation error format for backward compatibility.
 	} else if e := res.Response.GetStartOperation().GetOperationError(); e != nil {
-		nctx.metricsHandler.
-			WithTags(metrics.NexusTaskFailureTags("operation_" + e.GetOperationState())).
-			Counter(metrics.NexusTaskExecutionFailedCounter).
-			Inc(1)
+		recordNexusTaskFailure(nctx.metricsHandler, "operation_"+e.GetOperationState())
 	} else if f := res.Response.GetStartOperation().GetFailure(); f != nil {
 		if sf := f.GetApplicationFailureInfo(); sf != nil {
-			nctx.metricsHandler.
-				WithTags(metrics.NexusTaskFailureTags("operation_" + string(nexus.OperationStateFailed))).
-				Counter(metrics.NexusTaskExecutionFailedCounter).
-				Inc(1)
+			recordNexusTaskFailure(nctx.metricsHandler, "operation_"+string(nexus.OperationStateFailed))
 		} else if cf := f.GetCanceledFailureInfo(); cf != nil {
-			nctx.metricsHandler.
-				WithTags(metrics.NexusTaskFailureTags("operation_" + string(nexus.OperationStateCanceled))).
-				Counter(metrics.NexusTaskExecutionFailedCounter).
-				Inc(1)
+			recordNexusTaskFailure(nctx.metricsHandler, "operation_"+string(nexus.OperationStateCanceled))
 		}
 	}
 
@@ -323,4 +308,11 @@ func (ntp *nexusTaskPoller) reportExternalStorageFailure(
 		nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause),
 		ntp.taskHandler.failureConverter,
 	)
+}
+
+func recordNexusTaskFailure(metricsHandler metrics.Handler, failureTag string) {
+	metricsHandler.
+		WithTags(metrics.NexusTaskFailureTags(failureTag)).
+		Counter(metrics.NexusTaskExecutionFailedCounter).
+		Inc(1)
 }
