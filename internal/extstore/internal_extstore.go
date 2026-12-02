@@ -66,17 +66,12 @@ func (p StorageParameters) WithNamespace(namespace string) StorageParameters {
 	return p
 }
 
-// WithPayloadCache returns a copy of p that uses cache, or no cache when cache is nil.
-func (p StorageParameters) WithPayloadCache(cache PayloadCache) StorageParameters {
-	p.payloadCache = cache
-	return p
-}
-
-// WithPayloadCacheMetrics returns a copy of p whose payload cache reports metrics
-// to handler. It returns p unchanged when payload caching is off.
-func (p StorageParameters) WithPayloadCacheMetrics(handler metrics.Handler) StorageParameters {
-	if p.payloadCache != nil {
-		p.payloadCache = withPayloadCacheMetrics(p.payloadCache, handler)
+// WithPayloadCache returns a copy of p that uses cache and reports its metrics to
+// handler, or uses no cache when cache is nil.
+func (p StorageParameters) WithPayloadCache(cache PayloadCache, handler metrics.Handler) StorageParameters {
+	p.payloadCache = nil
+	if cache != nil {
+		p.payloadCache = withPayloadCacheMetrics(cache, handler)
 	}
 	return p
 }
@@ -368,9 +363,9 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 		driverName string
 		driver     StorageDriver
 		claim      StorageDriverClaim
-		cacheKey   string
 	}
 	var items []retrieveItem
+	var cacheKeys []string
 
 	result := make([]*commonpb.Payload, len(payloads))
 
@@ -396,24 +391,19 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 			return nil, fmt.Errorf("no storage driver registered with name %q", ref.DriverName)
 		}
 
-		item := retrieveItem{
+		items = append(items, retrieveItem{
 			index:      i,
 			driverName: ref.DriverName,
 			driver:     driver,
 			claim:      StorageDriverClaim{ClaimData: ref.ClaimData},
-		}
+		})
 		if v.params.payloadCache != nil {
-			item.cacheKey = claimCacheKey(ref.DriverName, ref.ClaimData)
+			cacheKeys = append(cacheKeys, claimCacheKey(ref.DriverName, ref.ClaimData))
 		}
-		items = append(items, item)
 	}
 
 	cached := make([]*commonpb.Payload, len(items))
 	if v.params.payloadCache != nil {
-		cacheKeys := make([]string, len(items))
-		for itemIndex, item := range items {
-			cacheKeys[itemIndex] = item.cacheKey
-		}
 		cached = v.params.lookupCachedPayloads(ctx.Context, cacheKeys)
 	}
 
@@ -439,7 +429,9 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 		}
 		batch.indices = append(batch.indices, item.index)
 		batch.claims = append(batch.claims, item.claim)
-		batch.cacheKeys = append(batch.cacheKeys, item.cacheKey)
+		if v.params.payloadCache != nil {
+			batch.cacheKeys = append(batch.cacheKeys, cacheKeys[itemIndex])
+		}
 	}
 
 	// Fan out to each driver concurrently. The errgroup context is used as the
@@ -469,11 +461,11 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 				return fmt.Errorf("storage driver %q returned %d payloads for %d claims", name, len(retrieved), len(batch.claims))
 			}
 			var batchSize int64
-			for batchIndex, p := range retrieved {
+			for j, p := range retrieved {
 				batchSize += int64(len(p.GetData()))
-				result[batch.indices[batchIndex]] = p
+				result[batch.indices[j]] = p
 				if v.params.payloadCache != nil {
-					v.params.cacheSet(ctx.Context, batch.cacheKeys[batchIndex], p)
+					v.params.cacheSet(ctx.Context, batch.cacheKeys[j], p)
 				}
 			}
 			sizes[i] = batchSize

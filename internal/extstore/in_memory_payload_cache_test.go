@@ -1,7 +1,6 @@
 package extstore
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,14 +24,14 @@ func payloadOfSize(t *testing.T, size int) *commonpb.Payload {
 
 func requireCached(t *testing.T, cache *InMemoryPayloadCache, key string, expected bool) {
 	t.Helper()
-	_, found, err := cache.Get(context.Background(), key)
+	_, found, err := cache.Get(t.Context(), key)
 	require.NoError(t, err)
 	require.Equal(t, expected, found, "key %q", key)
 }
 
 func setPayload(t *testing.T, cache *InMemoryPayloadCache, key string, payload *commonpb.Payload) bool {
 	t.Helper()
-	accepted, err := cache.Set(context.Background(), key, payload)
+	accepted, err := cache.Set(t.Context(), key, payload)
 	require.NoError(t, err)
 	return accepted
 }
@@ -43,7 +42,7 @@ func TestInMemoryPayloadCache_HitAndMiss(t *testing.T) {
 
 	require.True(t, setPayload(t, cache, "k", payload))
 
-	got, found, err := cache.Get(context.Background(), "k")
+	got, found, err := cache.Get(t.Context(), "k")
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, proto.Equal(payload, got))
@@ -56,10 +55,10 @@ func TestInMemoryPayloadCache_ReturnsCopies(t *testing.T) {
 	require.True(t, setPayload(t, cache, "k", payload))
 
 	payload.Data = []byte("changed after set")
-	first, _, err := cache.Get(context.Background(), "k")
+	first, _, err := cache.Get(t.Context(), "k")
 	require.NoError(t, err)
 	first.Data = []byte("changed after get")
-	second, _, err := cache.Get(context.Background(), "k")
+	second, _, err := cache.Get(t.Context(), "k")
 	require.NoError(t, err)
 
 	require.True(t, proto.Equal(makePayload(t, "value"), second))

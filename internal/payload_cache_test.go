@@ -89,11 +89,10 @@ func TestNewClientFromExisting_RejectsPayloadCacheAndDisablePayloadCache(t *test
 	require.ErrorContains(t, err, "cannot set both PayloadCache and DisablePayloadCache")
 }
 
-func TestWorkerUsesClientPayloadCacheWithMetrics(t *testing.T) {
-	cache := &mapPayloadCache{entries: map[string]*commonpb.Payload{}}
-	driver := newCountingStorageDriver()
-	handler := metrics.NewCapturingHandler()
-	client := NewServiceClient(nil, nil, ClientOptions{
+func newPayloadCacheTestClient(t *testing.T, cache converter.PayloadCache, driver converter.StorageDriver, handler metrics.Handler) *WorkflowClient {
+	t.Helper()
+	client, err := NewLazyClient(ClientOptions{
+		HostPort:                "localhost:7233",
 		MetricsHandler:          handler,
 		WorkerHeartbeatInterval: -1,
 		ExternalStorage: converter.ExternalStorage{
@@ -102,24 +101,66 @@ func TestWorkerUsesClientPayloadCacheWithMetrics(t *testing.T) {
 		},
 		PayloadCache: cache,
 	})
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+	return client.(*WorkflowClient)
+}
+
+func payloadCacheHits(handler *metrics.CapturingHandler, taskQueue string) int64 {
+	var hits int64
+	for _, counter := range handler.Counters() {
+		if counter.Name == metrics.PayloadCacheLookupHit && counter.Tags[metrics.TaskQueueTagName] == taskQueue {
+			hits += counter.Value()
+		}
+	}
+	return hits
+}
+
+func TestClientReportsPayloadCacheMetrics(t *testing.T) {
+	cache := &mapPayloadCache{entries: map[string]*commonpb.Payload{}}
+	driver := newCountingStorageDriver()
+	handler := metrics.NewCapturingHandler()
+	client := newPayloadCacheTestClient(t, cache, driver, handler)
+	interceptor := client.interceptor.(*workflowClientInterceptor)
+	payload := &commonpb.Payload{Data: []byte("a payload above the size threshold")}
+
+	stored, err := interceptor.outboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: t.Context()}, []*commonpb.Payload{payload})
+	require.NoError(t, err)
+	retrieved, err := interceptor.inboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: t.Context()}, stored)
+	require.NoError(t, err)
+
+	require.True(t, proto.Equal(payload, retrieved[0]))
+	require.Equal(t, 0, driver.retrieveCalls())
+	var hitCounter *metrics.CapturedCounter
+	for _, counter := range handler.Counters() {
+		if counter.Name == metrics.PayloadCacheLookupHit {
+			hitCounter = counter
+		}
+	}
+	require.NotNil(t, hitCounter)
+	require.Equal(t, int64(1), hitCounter.Value())
+	require.Equal(t, DefaultNamespace, hitCounter.Tags[metrics.NamespaceTagName])
+	require.Equal(t, metrics.NoneTagValue, hitCounter.Tags[metrics.TaskQueueTagName])
+}
+
+func TestWorkerUsesClientPayloadCacheWithMetrics(t *testing.T) {
+	cache := &mapPayloadCache{entries: map[string]*commonpb.Payload{}}
+	driver := newCountingStorageDriver()
+	handler := metrics.NewCapturingHandler()
+	client := newPayloadCacheTestClient(t, cache, driver, handler)
 	worker := NewAggregatedWorker(client, "payload-cache-queue", WorkerOptions{})
 	params := worker.executionParams
 	payload := &commonpb.Payload{Data: []byte("a payload above the size threshold")}
 
-	stored, err := params.outboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: context.Background()}, []*commonpb.Payload{payload})
+	stored, err := params.outboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: t.Context()}, []*commonpb.Payload{payload})
 	require.NoError(t, err)
 	require.Len(t, cache.entries, 1, "the worker writes to the client's cache")
 
-	retrieved, err := params.inboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: context.Background()}, stored)
+	retrieved, err := params.inboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: t.Context()}, stored)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
 	require.Equal(t, 0, driver.retrieveCalls(), "the worker reads from the client's cache")
 
-	var hits int64
-	for _, counter := range handler.Counters() {
-		if counter.Name == metrics.PayloadCacheLookupHit && counter.Tags[metrics.TaskQueueTagName] == "payload-cache-queue" {
-			hits += counter.Value()
-		}
-	}
-	require.Equal(t, int64(1), hits)
+	require.Equal(t, int64(1), payloadCacheHits(handler, "payload-cache-queue"))
+	require.Equal(t, int64(0), payloadCacheHits(handler, metrics.NoneTagValue))
 }

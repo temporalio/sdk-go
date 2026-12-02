@@ -1056,9 +1056,9 @@ type (
 		// created from it. External Storage is currently its only user. Nil means
 		// no cache.
 		//
-		// Workers report cache metrics for their own task processing. Calls made
-		// with this client, including from inside Activities and Nexus handlers,
-		// report no cache metrics.
+		// The client reports cache metrics tagged like its other metrics. Workers
+		// report cache metrics for their own task processing, also tagged with the
+		// task queue.
 		//
 		// NOTE: Experimental
 		PayloadCache converter.PayloadCache
@@ -1758,8 +1758,9 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	if err != nil {
 		panic(fmt.Sprintf("invalid ExternalStorage options: %v", err))
 	}
+	payloadCache := resolvePayloadCache(options.PayloadCache, options.DisablePayloadCache)
 	storageParams = storageParams.WithNamespace(options.Namespace).
-		WithPayloadCache(resolvePayloadCache(options.PayloadCache, options.DisablePayloadCache))
+		WithPayloadCache(payloadCache, options.MetricsHandler)
 
 	storageDriverTypes := collectStorageDriverTypes(options.ExternalStorage.Drivers)
 
@@ -1804,6 +1805,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 		sdkName:                 sdkName,
 		sdkVersion:              sdkVersion,
 		storageParams:           storageParams,
+		payloadCache:            payloadCache,
 		storageDriverTypes:      storageDriverTypes,
 		payloadWarningLimits:    payloadWarningLimits,
 	}

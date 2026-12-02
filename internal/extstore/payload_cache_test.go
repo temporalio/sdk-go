@@ -78,12 +78,12 @@ func cachedStorageParams(t *testing.T, cache PayloadCache, drivers ...StorageDri
 		PayloadSizeThreshold: 10,
 	})
 	require.NoError(t, err)
-	return params.WithPayloadCache(cache)
+	return params.WithPayloadCache(cache, metrics.NopHandler)
 }
 
 func storeOne(t *testing.T, params StorageParameters, payload *commonpb.Payload) *commonpb.Payload {
 	t.Helper()
-	stored, err := visitPayloads(context.Background(), NewExternalStorageVisitor(params), []*commonpb.Payload{payload})
+	stored, err := visitPayloads(t.Context(), NewExternalStorageVisitor(params), []*commonpb.Payload{payload})
 	require.NoError(t, err)
 	require.True(t, IsStorageReference(stored[0]))
 	return stored[0]
@@ -118,7 +118,7 @@ func TestStoreVisitor_WritesStoredPayloadToCache(t *testing.T) {
 
 	decoded, err := payloadToStorageReference(ref)
 	require.NoError(t, err)
-	cachedPayload, found, err := cache.Get(context.Background(), claimCacheKey("d", decoded.ClaimData))
+	cachedPayload, found, err := cache.Get(t.Context(), claimCacheKey("d", decoded.ClaimData))
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, proto.Equal(payload, cachedPayload))
@@ -131,7 +131,7 @@ func TestRetrievalVisitor_CacheHitSkipsDriver(t *testing.T) {
 	payload := makeOversizedPayload(t, 10)
 	ref := storeOne(t, params, payload)
 
-	retrieved, err := visitPayloads(context.Background(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
+	retrieved, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
 
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
@@ -145,13 +145,13 @@ func TestRetrievalVisitor_CacheMissDownloadsAndFillsCache(t *testing.T) {
 	cache := newRecordingPayloadCache()
 	params := cachedStorageParams(t, cache, driver)
 
-	retrieved, err := visitPayloads(context.Background(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
+	retrieved, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
 	require.Equal(t, 1, driver.retrieveCount)
 	require.Len(t, cache.keys(), 1)
 
-	retrieved, err = visitPayloads(context.Background(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
+	retrieved, err = visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
 	require.Equal(t, 1, driver.retrieveCount)
@@ -179,7 +179,7 @@ func TestRetrievalVisitor_DownloadsOnlyMisses(t *testing.T) {
 	missRef := storeOne(t, uncachedParams, missPayload)
 	inline := makePayload(t, "x")
 
-	retrieved, err := visitPayloads(context.Background(), NewExternalRetrievalVisitor(cachedParams),
+	retrieved, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(cachedParams),
 		[]*commonpb.Payload{missRef, inline, hitRef})
 
 	require.NoError(t, err)
@@ -202,7 +202,7 @@ func TestVisitors_FailingCacheNeverFailsOperation(t *testing.T) {
 			payload := makeOversizedPayload(t, 10)
 
 			ref := storeOne(t, params, payload)
-			retrieved, err := visitPayloads(context.Background(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
+			retrieved, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
 
 			require.NoError(t, err)
 			require.True(t, proto.Equal(payload, retrieved[0]))
@@ -233,7 +233,7 @@ func counterValue(t *testing.T, handler *metrics.CapturingHandler, name string, 
 }
 
 func TestPayloadCacheMetrics(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	handler := metrics.NewCapturingHandler()
 	inner := newRecordingPayloadCache()
 	cache := withPayloadCacheMetrics(inner, handler.WithTags(map[string]string{metrics.TaskQueueTagName: "tq"}))
@@ -273,7 +273,23 @@ func TestPayloadCacheMetrics(t *testing.T) {
 		map[string]string{metrics.TaskQueueTagName: "tq", metrics.ReasonTagName: metrics.PayloadCacheRejectionReasonError}))
 }
 
-func TestWithPayloadCacheMetrics_NoCacheStaysOff(t *testing.T) {
-	params := StorageParameters{}.WithPayloadCacheMetrics(metrics.NewCapturingHandler())
+func TestWithPayloadCache_NoCacheStaysOff(t *testing.T) {
+	params := StorageParameters{}.WithPayloadCache(nil, metrics.NewCapturingHandler())
 	require.Nil(t, params.payloadCache)
+}
+
+func TestWithPayloadCache_ReplacesEarlierCache(t *testing.T) {
+	ctx := t.Context()
+	handler := metrics.NewCapturingHandler()
+	cache := newRecordingPayloadCache()
+	params := StorageParameters{}.
+		WithPayloadCache(cache, handler.WithTags(map[string]string{metrics.TaskQueueTagName: "first"})).
+		WithPayloadCache(cache, handler.WithTags(map[string]string{metrics.TaskQueueTagName: "second"}))
+
+	params.cacheSet(ctx, "k", makeOversizedPayload(t, 10))
+	_, found := params.cacheGet(ctx, "k")
+
+	require.True(t, found)
+	require.Equal(t, int64(1), counterValue(t, handler, metrics.PayloadCacheLookupHit, map[string]string{metrics.TaskQueueTagName: "second"}))
+	require.Equal(t, int64(0), counterValue(t, handler, metrics.PayloadCacheLookupHit, map[string]string{metrics.TaskQueueTagName: "first"}))
 }

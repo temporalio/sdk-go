@@ -99,6 +99,10 @@ type (
 		storageParams        extstore.StorageParameters
 		storageDriverTypes   []string
 		payloadWarningLimits payloadLimits
+
+		// payloadCache is the resolved PayloadCache option without metrics, or nil
+		// when payload caching is off. Workers created from this client use it.
+		payloadCache converter.PayloadCache
 	}
 
 	// namespaceData caches DescribeNamespace fields needed when workers start.
