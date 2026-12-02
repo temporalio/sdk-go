@@ -25,7 +25,6 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
-	"go.temporal.io/api/proxy"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -37,6 +36,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/cache"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/internal/protocol"
 	"go.temporal.io/sdk/log"
@@ -3440,24 +3440,18 @@ func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() 
 	wep := t.getTestWorkerExecutionParams()
 	wep.BackgroundContext = ctx
 	wep.BackgroundContextCancel = cancel
-	visited := false
-	// Behaves like a driver doing I/O: it fails if its context is already canceled.
-	wep.inboundPayloadVisitor = visitorFunc(
-		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-			visited = true
-			if err := vpc.Context.Err(); err != nil {
-				return nil, err
-			}
-			return payloads, nil
-		},
-	)
+	driver := &contextCheckingRetrieveDriver{}
+	storageParams, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
+		Drivers: []converter.StorageDriver{driver},
+	})
+	t.NoError(err)
+	wep.storageParams = storageParams
 
 	mockCtrl := gomock.NewController(t.T())
 	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
 	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
 	now := time.Now()
-	input, err := converter.GetDefaultDataConverter().ToPayloads("input")
-	t.NoError(err)
+	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t.T(), passThroughCodec{})}}
 	res, err := activityHandler.Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
 		Attempt:   1,
 		TaskToken: []byte("token"),
@@ -3476,9 +3470,43 @@ func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() 
 		WorkflowNamespace:      "namespace",
 	})
 	t.NoError(err)
-	t.True(visited)
+	t.True(driver.retrieved)
 	t.NoError(res.failureErr)
 	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
+}
+
+// contextCheckingRetrieveDriver behaves like a driver doing I/O: it fails if its
+// context is already canceled.
+type contextCheckingRetrieveDriver struct {
+	retrieved bool
+}
+
+func (*contextCheckingRetrieveDriver) Name() string { return "d" }
+func (*contextCheckingRetrieveDriver) Type() string { return "test" }
+
+func (*contextCheckingRetrieveDriver) Store(converter.StorageDriverStoreContext, []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (d *contextCheckingRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	d.retrieved = true
+	if err := ctx.Context.Err(); err != nil {
+		return nil, err
+	}
+	payloads, err := converter.GetDefaultDataConverter().ToPayloads(make([]any, len(claims))...)
+	if err != nil {
+		return nil, err
+	}
+	return payloads.Payloads, nil
+}
+
+type passThroughCodec struct{}
+
+func (passThroughCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+func (passThroughCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
 }
 
 func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {
