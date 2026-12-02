@@ -12,21 +12,12 @@
 
 ### Changed
 
-- Workers, clients, and the payload HTTP handler can now read external storage reference payloads
-  that are encoded with the configured payload codecs and marked with
-  `__temporal_external_storage_reference` metadata. This release does not write them yet. A later
-  release will, once workers have had time to upgrade.
-
-### Deprecated
 - Reduced gRPC interceptor allocations when the effective metrics handler is a no-op.
 - `converter.NewZlibCodec` reuses zlib writers and readers across payloads instead of creating them for every payload. A writer is about 1 MB of allocation, so encoding allocates far less, which reduces garbage collection in workers that encode many payloads. The encoded output is unchanged.
 
 - Removed an allocation when resolving workflow and activity function names.
 
 - Reduced allocations when converting batches of values to payloads.
-
-- `converter.PayloadHTTPHandlerOptions` replaces the experimental `PreStorageCodecs` and
-  `PostStorageCodecs` with a single `Codecs` list, applied the same way workers apply them.
 
 ### Fixed
 
