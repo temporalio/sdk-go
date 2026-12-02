@@ -25,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	"go.temporal.io/api/proxy"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -760,6 +761,39 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_BinaryChecksum() {
 	t.Equal("chck1", checksums[0])
 	t.Equal("chck2", checksums[1])
 	t.Equal(getBinaryChecksum(), checksums[2])
+}
+
+func (t *TaskHandlersTestSuite) TestRespondsToWFTWithSdkMetadata() {
+	testCases := []struct {
+		name            string
+		sdkName         string
+		sdkVersion      string
+		expectedName    string
+		expectedVersion string
+	}{
+		{name: "default", expectedName: SDKName, expectedVersion: SDKVersion},
+		{name: "override", sdkName: "temporal-php", sdkVersion: "2.19.0", expectedName: "temporal-php", expectedVersion: "2.19.0"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func() {
+			testEvents := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			}
+			task := createWorkflowTask(testEvents, 0, "HelloWorld_Workflow")
+			params := t.getTestWorkerExecutionParams()
+			params.sdkName = tc.sdkName
+			params.sdkVersion = tc.sdkVersion
+			taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+			wftask := workflowTask{task: task}
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.NoError(err)
+			response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			t.Equal(tc.expectedName, response.GetSdkMetadata().GetSdkName())
+			t.Equal(tc.expectedVersion, response.GetSdkMetadata().GetSdkVersion())
+		})
+	}
 }
 
 func (t *TaskHandlersTestSuite) TestRespondsToWFTWithWorkerBinaryID() {
@@ -3392,6 +3426,59 @@ func (t *TaskHandlersTestSuite) TestActivityExecutionWorkerStop() {
 	r := res.response
 	t.NoError(err)
 	t.NotNil(r)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() {
+	activityName := "activityInputRetrievedAfterWorkerShutdown"
+	t.registry.RegisterActivityWithOptions(
+		func(context.Context) (string, error) { return "done", nil },
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrWorkerShutdown)
+	wep := t.getTestWorkerExecutionParams()
+	wep.BackgroundContext = ctx
+	wep.BackgroundContextCancel = cancel
+	visited := false
+	// Behaves like a driver doing I/O: it fails if its context is already canceled.
+	wep.inboundPayloadVisitor = visitorFunc(
+		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			visited = true
+			if err := vpc.Context.Err(); err != nil {
+				return nil, err
+			}
+			return payloads, nil
+		},
+	)
+
+	mockCtrl := gomock.NewController(t.T())
+	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	input, err := converter.GetDefaultDataConverter().ToPayloads("input")
+	t.NoError(err)
+	res, err := activityHandler.Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		Input:                  input,
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Minute),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      "namespace",
+	})
+	t.NoError(err)
+	t.True(visited)
+	t.NoError(res.failureErr)
+	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
 }
 
 func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {

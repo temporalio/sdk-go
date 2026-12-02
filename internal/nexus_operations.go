@@ -154,7 +154,7 @@ type temporalOperationClient struct {
 
 func (c *temporalOperationClient) claimSignal() error {
 	if !c.signaled.CompareAndSwap(false, true) {
-		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			"only one signal can be sent per Nexus operation invocation")
 	}
 	return nil
@@ -177,7 +177,7 @@ func (c *temporalOperationClient) SignalWithStartWorkflow(ctx context.Context, w
 	// An empty ID is defaulted to a fresh UUID per call, so the server has no record to dedupe
 	// against and every retried Nexus task starts another workflow.
 	if workflowID == "" {
-		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			"signalWithStart from a Nexus operation handler requires a workflow ID")
 	}
 	if err := c.claimSignal(); err != nil {
@@ -596,19 +596,19 @@ func (t *testSuiteClientForNexusOperations) DescribeWorkflow(ctx context.Context
 
 // CancelWorkflow implements Client.
 func (t *testSuiteClientForNexusOperations) CancelWorkflow(ctx context.Context, workflowID string, runID string) error {
-	if set, ok := ctx.Value(IsWorkflowRunOpContextKey).(bool); !ok || !set {
-		panic("not implemented in the test environment")
-	}
-	doneCh := make(chan error)
-	t.env.cancelWorkflowByID(workflowID, runID, func(result *commonpb.Payloads, err error) {
-		doneCh <- err
-	})
-	return <-doneCh
+	return t.CancelWorkflowWithOptions(ctx, CancelWorkflowOptions{WorkflowID: workflowID, RunID: runID})
 }
 
 // CancelWorkflowWithOptions implements Client.
 func (t *testSuiteClientForNexusOperations) CancelWorkflowWithOptions(ctx context.Context, options CancelWorkflowOptions) error {
-	return t.CancelWorkflow(ctx, options.WorkflowID, options.RunID)
+	if set, ok := ctx.Value(IsWorkflowRunOpContextKey).(bool); !ok || !set {
+		panic("not implemented in the test environment")
+	}
+	doneCh := make(chan error)
+	t.env.cancelWorkflowByIDWithReason(options.WorkflowID, options.RunID, options.Reason, func(result *commonpb.Payloads, err error) {
+		doneCh <- err
+	})
+	return <-doneCh
 }
 
 // CheckHealth implements Client.
