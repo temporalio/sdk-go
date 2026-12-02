@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1118,6 +1119,77 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
+	c := ts.newWorkerCommandClient(ctx)
+
+	w := worker.New(c, ts.taskQueueName, worker.Options{
+		DisableEagerActivities: true,
+	})
+	w.RegisterWorkflow(workerCommandCancelActivityWorkflow)
+	w.RegisterActivity(workerCommandWaitForCancelActivity)
+	ts.NoError(w.Start())
+	defer w.Stop()
+
+	options := ts.startWorkflowOptions("test-worker-command-activity-cancel-" + uuid.NewString())
+	options.WorkflowExecutionTimeout = 10 * time.Second
+	run, err := c.ExecuteWorkflow(ctx, options, workerCommandCancelActivityWorkflow)
+	ts.NoError(err)
+	ts.NoError(run.Get(ctx, nil))
+}
+
+func (ts *WorkerHeartbeatTestSuite) TestStandaloneActivityCancelDeliveredWithoutHeartbeat() {
+	// A running standalone activity must receive cancellation through its control
+	// queue even when it never heartbeats and has no heartbeat timeout.
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		ts.T().SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
+	defer cancel()
+	c := ts.newWorkerCommandClient(ctx)
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	waitForCancel := func(activityCtx context.Context) error {
+		close(started)
+		select {
+		case <-activityCtx.Done():
+			close(canceled)
+			return activityCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	w := worker.New(c, ts.taskQueueName, worker.Options{DisableEagerActivities: true})
+	w.RegisterActivityWithOptions(waitForCancel, activity.RegisterOptions{Name: "standaloneWaitForCancel"})
+	ts.NoError(w.Start())
+	defer w.Stop()
+
+	handle, err := c.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  "test-worker-command-standalone-cancel-" + uuid.NewString(),
+		TaskQueue:           ts.taskQueueName,
+		StartToCloseTimeout: time.Minute,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	}, "standaloneWaitForCancel")
+	ts.NoError(err)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		ts.FailNow("timed out waiting for the standalone activity to start", ctx.Err().Error())
+	}
+
+	ts.NoError(handle.Cancel(ctx, client.CancelActivityOptions{Reason: "test worker command cancellation"}))
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		ts.FailNow("standalone activity did not receive cancellation without heartbeats", ctx.Err().Error())
+	}
+	var canceledErr *temporal.CanceledError
+	ts.ErrorAs(handle.Get(ctx, nil), &canceledErr)
+	description, err := handle.Describe(ctx, client.DescribeActivityOptions{})
+	ts.NoError(err)
+	ts.Equal(enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED, description.Status)
+}
+
+func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) client.Client {
 	internalClient := ts.client.(internal.Client)
 	workflowClient := internalClient.(*internal.WorkflowClient)
 	resp, err := workflowClient.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{
@@ -1147,31 +1219,19 @@ func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat(
 		}
 	})
 	ts.NoError(err)
-	defer c.Close()
+	ts.T().Cleanup(c.Close)
 
 	// Activity polls advertise the control queue only after command polling starts.
 	bootstrapWorker := worker.New(c, ts.taskQueueName+"-bootstrap", worker.Options{})
 	ts.NoError(bootstrapWorker.Start())
-	defer bootstrapWorker.Stop()
+	ts.T().Cleanup(bootstrapWorker.Stop)
 	select {
 	case <-commandPollStarted:
 	case <-ctx.Done():
 		ts.FailNow("timed out waiting for the worker command poller", ctx.Err().Error())
 	}
 
-	w := worker.New(c, ts.taskQueueName, worker.Options{
-		DisableEagerActivities: true,
-	})
-	w.RegisterWorkflow(workerCommandCancelActivityWorkflow)
-	w.RegisterActivity(workerCommandWaitForCancelActivity)
-	ts.NoError(w.Start())
-	defer w.Stop()
-
-	options := ts.startWorkflowOptions("test-worker-command-activity-cancel-" + uuid.NewString())
-	options.WorkflowExecutionTimeout = 10 * time.Second
-	run, err := c.ExecuteWorkflow(ctx, options, workerCommandCancelActivityWorkflow)
-	ts.NoError(err)
-	ts.NoError(run.Get(ctx, nil))
+	return c
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {

@@ -1,0 +1,69 @@
+name: Worker command cancellation
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  cancellation:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow-cache-size: ["0", "10000"]
+    steps:
+      - name: Checkout SDK
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+
+      # The regular integration-test CLI predates standalone cancellation commands.
+      - name: Checkout CLI
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: temporalio/cli
+          ref: 623f17b745687c27f1907ec28af5863ce39ec9eb
+          path: .build/cancellation-cli
+
+      - name: Build dev server with standalone cancellation support
+        working-directory: .build/cancellation-cli
+        run: |
+          go get go.temporal.io/server@v1.33.0-168.1
+          go build -o "$RUNNER_TEMP/temporal-cancellation" ./cmd/temporal
+
+      - name: Start dev server
+        run: |
+          "$RUNNER_TEMP/temporal-cancellation" server start-dev \
+            --headless --namespace integration-test-namespace \
+            --dynamic-config-value history.enableChasm=true \
+            --dynamic-config-value activity.enableStandalone=true \
+            --dynamic-config-value frontend.WorkerCommandsEnabled=true \
+            --dynamic-config-value system.enableCancelActivityWorkerCommand=true \
+            > "$RUNNER_TEMP/cancellation-server.log" 2>&1 &
+
+      - name: Test cancellation without activity heartbeats
+        working-directory: internal/cmd/build
+        env:
+          TEMPORAL_NAMESPACE: integration-test-namespace
+          WORKFLOW_CACHE_SIZE: ${{ matrix.workflow-cache-size }}
+        run: |
+          go run . integration-test -module test -packages . -timeout 3m \
+            -run '^TestWorkerHeartbeatSuite/Test(Standalone)?ActivityCancelDeliveredWithoutHeartbeat$'
+          jq -s -e '[.[] | select(.Action == "pass" and (.Test // "" | test("^TestWorkerHeartbeatSuite/Test(Standalone)?ActivityCancelDeliveredWithoutHeartbeat$")))] | length == 2' \
+            ../../../.build/test-logs/go-test.json
+
+      - name: Upload test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-command-cancellation-${{ matrix.workflow-cache-size }}
+          path: |
+            .build/test-logs
+            ${{ runner.temp }}/cancellation-server.log
