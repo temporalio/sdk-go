@@ -32,8 +32,8 @@ func withPayloadCacheMetrics(cache PayloadCache, handler metrics.Handler) Payloa
 }
 
 func (c *metricsPayloadCache) Get(ctx context.Context, key string) (*commonpb.Payload, bool, error) {
-	payload, found, err := callPayloadCacheGet(ctx, c.cache, key)
-	if err == nil && found && payload != nil {
+	payload, found, err := c.cache.Get(ctx, key)
+	if isCacheHit(payload, found, err) {
 		c.hit.Inc(1)
 		c.hitBytes.Inc(int64(proto.Size(payload)))
 	}

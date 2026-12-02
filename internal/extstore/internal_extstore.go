@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -411,15 +410,11 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	cached := make([]*commonpb.Payload, len(items))
 	if v.params.payloadCache != nil {
-		var wg sync.WaitGroup
-		for j, item := range items {
-			wg.Go(func() {
-				if payload, found := v.params.cacheGet(ctx.Context, item.cacheKey); found {
-					cached[j] = payload
-				}
-			})
+		cacheKeys := make([]string, len(items))
+		for itemIndex, item := range items {
+			cacheKeys[itemIndex] = item.cacheKey
 		}
-		wg.Wait()
+		cached = v.params.lookupCachedPayloads(ctx.Context, cacheKeys)
 	}
 
 	type driverBatch struct {
@@ -431,9 +426,9 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 	var driverOrder []string
 	driverBatches := map[string]*driverBatch{}
 
-	for j, item := range items {
-		if cached[j] != nil {
-			result[item.index] = cached[j]
+	for itemIndex, item := range items {
+		if cached[itemIndex] != nil {
+			result[item.index] = cached[itemIndex]
 			continue
 		}
 		batch, exists := driverBatches[item.driverName]
@@ -474,10 +469,12 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 				return fmt.Errorf("storage driver %q returned %d payloads for %d claims", name, len(retrieved), len(batch.claims))
 			}
 			var batchSize int64
-			for j, p := range retrieved {
+			for batchIndex, p := range retrieved {
 				batchSize += int64(len(p.GetData()))
-				result[batch.indices[j]] = p
-				v.params.cacheSet(ctx.Context, batch.cacheKeys[j], p)
+				result[batch.indices[batchIndex]] = p
+				if v.params.payloadCache != nil {
+					v.params.cacheSet(ctx.Context, batch.cacheKeys[batchIndex], p)
+				}
 			}
 			sizes[i] = batchSize
 			return nil

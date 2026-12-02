@@ -5,7 +5,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
@@ -31,38 +30,6 @@ func (c *mapPayloadCache) Set(_ context.Context, key string, payload *commonpb.P
 	defer c.mu.Unlock()
 	c.entries[key] = payload
 	return true, nil
-}
-
-type retrieveCountingStorageDriver struct {
-	mu            sync.Mutex
-	data          map[string]*commonpb.Payload
-	retrieveCount int
-}
-
-func (d *retrieveCountingStorageDriver) Name() string { return "counting" }
-func (d *retrieveCountingStorageDriver) Type() string { return "counting" }
-
-func (d *retrieveCountingStorageDriver) Store(_ converter.StorageDriverStoreContext, payloads []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	claims := make([]converter.StorageDriverClaim, len(payloads))
-	for i, payload := range payloads {
-		key := uuid.NewString()
-		d.data[key] = payload
-		claims[i] = converter.StorageDriverClaim{ClaimData: map[string]string{"key": key}}
-	}
-	return claims, nil
-}
-
-func (d *retrieveCountingStorageDriver) Retrieve(_ converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.retrieveCount++
-	payloads := make([]*commonpb.Payload, len(claims))
-	for i, claim := range claims {
-		payloads[i] = d.data[claim.ClaimData["key"]]
-	}
-	return payloads, nil
 }
 
 func TestResolvePayloadCache(t *testing.T) {
@@ -124,7 +91,7 @@ func TestNewClientFromExisting_RejectsPayloadCacheAndDisablePayloadCache(t *test
 
 func TestWorkerUsesClientPayloadCacheWithMetrics(t *testing.T) {
 	cache := &mapPayloadCache{entries: map[string]*commonpb.Payload{}}
-	driver := &retrieveCountingStorageDriver{data: map[string]*commonpb.Payload{}}
+	driver := newCountingStorageDriver()
 	handler := metrics.NewCapturingHandler()
 	client := NewServiceClient(nil, nil, ClientOptions{
 		MetricsHandler:          handler,
@@ -146,7 +113,7 @@ func TestWorkerUsesClientPayloadCacheWithMetrics(t *testing.T) {
 	retrieved, err := params.inboundPayloadVisitor.Visit(&proxy.VisitPayloadsContext{Context: context.Background()}, stored)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
-	require.Equal(t, 0, driver.retrieveCount, "the worker reads from the client's cache")
+	require.Equal(t, 0, driver.retrieveCalls(), "the worker reads from the client's cache")
 
 	var hits int64
 	for _, counter := range handler.Counters() {

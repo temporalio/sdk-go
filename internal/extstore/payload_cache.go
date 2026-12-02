@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	commonpb "go.temporal.io/api/common/v1"
 )
@@ -72,22 +73,38 @@ func callPayloadCacheSet(ctx context.Context, cache PayloadCache, key string, pa
 	return cache.Set(ctx, key, payload)
 }
 
-// cacheGet looks up key, treating a failure as a miss.
+// isCacheHit reports whether a PayloadCache.Get result is a usable payload.
+func isCacheHit(payload *commonpb.Payload, found bool, err error) bool {
+	return err == nil && found && payload != nil
+}
+
+// cacheGet looks up key, treating a failure as a miss. The payload cache must be set.
 func (p StorageParameters) cacheGet(ctx context.Context, key string) (*commonpb.Payload, bool) {
-	if p.payloadCache == nil {
-		return nil, false
-	}
 	payload, found, err := callPayloadCacheGet(ctx, p.payloadCache, key)
-	if err != nil || !found || payload == nil {
+	if !isCacheHit(payload, found, err) {
 		return nil, false
 	}
 	return payload, true
 }
 
-// cacheSet stores payload under key, ignoring a failure.
+// cacheSet stores payload under key, ignoring a failure. The payload cache must be set.
 func (p StorageParameters) cacheSet(ctx context.Context, key string, payload *commonpb.Payload) {
-	if p.payloadCache == nil {
-		return
-	}
 	_, _ = callPayloadCacheSet(ctx, p.payloadCache, key, payload)
+}
+
+// lookupCachedPayloads looks up every key in the payload cache concurrently. It
+// returns the cached payload for each key, or nil for a miss. The payload cache
+// must be set.
+func (p StorageParameters) lookupCachedPayloads(ctx context.Context, cacheKeys []string) []*commonpb.Payload {
+	cached := make([]*commonpb.Payload, len(cacheKeys))
+	var wg sync.WaitGroup
+	for keyIndex, key := range cacheKeys {
+		wg.Go(func() {
+			if payload, found := p.cacheGet(ctx, key); found {
+				cached[keyIndex] = payload
+			}
+		})
+	}
+	wg.Wait()
+	return cached
 }
