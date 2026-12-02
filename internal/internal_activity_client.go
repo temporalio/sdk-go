@@ -882,7 +882,7 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 		ActivityID:   request.ActivityId,
 		ActivityType: in.ActivityType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return nil, err
 	}
 

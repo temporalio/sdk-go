@@ -722,6 +722,11 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 
 	uploadPayloadMetrics := &workflowTaskStorageMetrics{}
 	ctx := extstore.WithStorageOperationCallback(context.Background(), uploadPayloadMetrics)
+	// References use the workflow's serialization context unless a command or message sets its own.
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
 	ctx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
 		Namespace:    wtp.namespace,
 		WorkflowID:   task.WorkflowExecution.GetWorkflowId(),
@@ -731,6 +736,13 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 	outboundPayloadVisitor := &commandAwarePayloadVisitor{
 		innerVisitor: wtp.outboundPayloadVisitor,
 		workflowInfo: workflowInfo,
+	}
+	if workflowInfo != nil {
+		outboundPayloadVisitor.references = &workflowTaskOutboundReferenceContexts{
+			workflowInfo:   workflowInfo,
+			dataConverter:  wtp.dataConverter,
+			updateContexts: taskCompletion.updateReferenceContexts,
+		}
 	}
 	if taskErr = visitProtoPayloads(ctx, outboundPayloadVisitor, taskCompletion.rawRequest, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
 		// The outbound visitor failed (e.g. storage driver error or panic). We
@@ -1018,6 +1030,10 @@ func (wtp *workflowTaskProcessor) reportGrpcMessageTooLarge(
 		// should not happen
 		panic("unknown request type from ProcessWorkflowTask()")
 	}
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
 	switch taskCompletion.rawRequest.(type) {
 	case *workflowservice.RespondWorkflowTaskCompletedRequest, *workflowservice.RespondWorkflowTaskFailedRequest:
 		emitFailMetric = true
@@ -2319,6 +2335,7 @@ func (nt *nexusTask) scaleDecision() (pollerScaleDecision, bool) {
 type commandAwarePayloadVisitor struct {
 	innerVisitor PayloadVisitor
 	workflowInfo *WorkflowInfo
+	references   *workflowTaskOutboundReferenceContexts
 }
 
 var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
@@ -2327,10 +2344,16 @@ func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payl
 	if v.innerVisitor == nil {
 		return payload, nil
 	}
+	if v.references != nil {
+		ctx = v.references.visitContext(ctx, payload)
+	}
 	return v.innerVisitor.Visit(ctx, payload)
 }
 
 func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
+	if v.references != nil {
+		ctx = v.references.contextHook(ctx, msg)
+	}
 	switch attrs := msg.(type) {
 	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
 		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{

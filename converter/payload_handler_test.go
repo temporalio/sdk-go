@@ -596,7 +596,7 @@ func TestEncode_WithExternalStorage(t *testing.T) {
 	result := getPayloads(t, rr)
 	require.Len(t, result, 1)
 	require.True(t, extstore.IsStorageReference(result[0]))
-	require.Equal(t, extstore.WriteEncodedReferences, extstore.HasReferenceMarker(result[0]))
+	require.False(t, extstore.HasReferenceMarker(result[0]))
 	require.Len(t, driver.data, 1)
 }
 
@@ -621,13 +621,8 @@ func TestEncode_WithCodecsAndExternalStorage(t *testing.T) {
 		require.True(t, strings.HasSuffix(encoding(stored), ".enc"))
 	}
 	require.Len(t, result[0].GetExternalPayloads(), 1)
-	if extstore.WriteEncodedReferences {
-		require.True(t, strings.HasSuffix(encoding(result[0]), ".enc"))
-		require.True(t, extstore.HasReferenceMarker(result[0]))
-	} else {
-		require.True(t, extstore.IsStorageReference(result[0]))
-		require.False(t, extstore.HasReferenceMarker(result[0]))
-	}
+	require.True(t, extstore.IsStorageReference(result[0]))
+	require.False(t, extstore.HasReferenceMarker(result[0]))
 }
 
 func TestEncode_DecodeRoundTrip(t *testing.T) {

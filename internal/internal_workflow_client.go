@@ -593,7 +593,7 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 			WorkflowID:   opts.WorkflowID,
 			WorkflowType: opts.WorkflowType,
 		})
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -655,7 +655,7 @@ func (wc *WorkflowClient) CompleteActivityByIDWithOptions(ctx context.Context, o
 			RunID:        opts.RunID,
 			WorkflowType: opts.WorkflowType,
 		})
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -715,7 +715,7 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 			RunID:        opts.ActivityRunID,
 			ActivityType: opts.ActivityType,
 		})
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -760,7 +760,7 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
 		ResourceId: getWorkflowResourceId(opts.WorkflowID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
+	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request, wc.rpcTimeout)
@@ -807,7 +807,7 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 		Identity:   wc.identity,
 		ResourceId: getActivityResourceId(opts.WorkflowID, opts.ActivityID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
+	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(dataConverter), byIDRequest, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest, wc.rpcTimeout)
@@ -1857,20 +1857,21 @@ func (wc *WorkflowClient) newInboundPayloadVisitor(dc converter.DataConverter) P
 	return newInboundPayloadVisitor(dc, wc.storageParams.WithLogger(wc.logger))
 }
 
-func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
-	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(), wc.newPayloadLimitsCheckVisitor())
+// newOutboundPayloadVisitor's dc must already be bound to the serialization
+// context of the payloads it visits, which the references that replace them are
+// encoded with.
+func (wc *WorkflowClient) newOutboundPayloadVisitor(dc converter.DataConverter) PayloadVisitor {
+	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(dc), wc.newPayloadLimitsCheckVisitor())
 }
 
-func (wc *WorkflowClient) newStoragePayloadVisitor() PayloadVisitor {
-	return extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger))
+// newStoragePayloadVisitor's dc must be bound as for newOutboundPayloadVisitor.
+func (wc *WorkflowClient) newStoragePayloadVisitor(dc converter.DataConverter) PayloadVisitor {
+	return newOutboundStorageVisitor(dc, wc.storageParams.WithLogger(wc.logger))
 }
 
 func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
 	payloadLimitVisitor, _ := newPayloadLimitsVisitor(wc.payloadWarningLimits, wc.logger)
-	return newCompositePayloadVisitor(
-		newOutboundStorageVisitor(wc.dataConverter, wc.storageParams.WithLogger(wc.logger)),
-		payloadLimitVisitor,
-	)
+	return payloadLimitVisitor
 }
 
 // Register a namespace with temporal server
@@ -2172,8 +2173,7 @@ func GetWorkflowMemo(input map[string]any, dc converter.DataConverter, useUserDC
 }
 
 type workflowClientInterceptor struct {
-	client                 *WorkflowClient
-	outboundPayloadVisitor PayloadVisitor
+	client *WorkflowClient
 }
 
 func createStartWorkflowInput(
@@ -2310,7 +2310,10 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 		WorkflowID:   startRequest.WorkflowId,
 		WorkflowType: in.WorkflowType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, startRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: startRequest.WorkflowId,
+	})), startRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2489,7 +2492,10 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 		WorkflowID:   startRequest.WorkflowId,
 		WorkflowType: startRequest.WorkflowType.GetName(),
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, &multiRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: startRequest.WorkflowId,
+	})), &multiRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2650,7 +2656,7 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return err
 	}
 
@@ -2764,7 +2770,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		WorkflowID:   in.Options.ID,
 		WorkflowType: in.WorkflowType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, signalWithStartRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), signalWithStartRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2878,7 +2884,7 @@ func (w *workflowClientInterceptor) TerminateWorkflow(ctx context.Context, in *C
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dc), request, 0); err != nil {
 		return err
 	}
 
@@ -3017,7 +3023,7 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, req, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dc), req, 0); err != nil {
 		return nil, err
 	}
 
@@ -3059,7 +3065,10 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, req, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: in.WorkflowID,
+	})), req, 0); err != nil {
 		return nil, err
 	}
 

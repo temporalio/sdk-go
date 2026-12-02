@@ -37,6 +37,25 @@ type StorageParameters struct {
 
 	logger    log.Logger
 	namespace string
+
+	// writeEncodedReferences controls whether new storage references are marked and
+	// encoded with the payload codecs. Reading marked references ships first, so every
+	// worker can read them before any worker writes them. Enable by default once that
+	// release has had time to roll out.
+	writeEncodedReferences bool
+}
+
+// WithEncodedReferenceWrites returns a copy of p that marks new storage references
+// and encodes them with the payload codecs.
+func (p StorageParameters) WithEncodedReferenceWrites() StorageParameters {
+	p.writeEncodedReferences = true
+	return p
+}
+
+// WritesEncodedReferences reports whether new storage references are marked and
+// encoded with the payload codecs.
+func (p StorageParameters) WritesEncodedReferences() bool {
+	return p.writeEncodedReferences
 }
 
 // WithOwnDriverOperationLimit returns a copy of p with its own MaxDriverOperations limit,
@@ -267,12 +286,6 @@ const metadataEncodingStorageRefLegacy = "json/external-storage-reference"
 
 var errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
 
-// WriteEncodedReferences controls whether new storage references are marked and
-// encoded with the payload codecs. Reading marked references ships first, so
-// every worker can read them before any worker writes them. Enable once that
-// release has had time to roll out.
-const WriteEncodedReferences = false
-
 // metadataReferenceMarker marks every storage reference payload, so a reference
 // can be recognized even after a codec has encoded it.
 const metadataReferenceMarker = "__temporal_external_storage_reference"
@@ -312,9 +325,6 @@ func storageReferenceToPayload(ref *sdkpb.ExternalStorageReference, storedSizeBy
 		ExternalPayloads: []*commonpb.Payload_ExternalPayloadDetails{
 			{SizeBytes: storedSizeBytes},
 		},
-	}
-	if WriteEncodedReferences {
-		p.Metadata[metadataReferenceMarker] = []byte("true")
 	}
 	return p, nil
 }
@@ -567,6 +577,9 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 				refPayload, err := storageReferenceToPayload(ref, storedSize)
 				if err != nil {
 					return err
+				}
+				if v.params.writeEncodedReferences {
+					refPayload.Metadata[metadataReferenceMarker] = []byte("true")
 				}
 				result[batch.indices[j]] = refPayload
 			}

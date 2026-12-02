@@ -4,16 +4,20 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"sync"
 
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/proxy"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/extstore"
+	"go.temporal.io/sdk/internal/protocol"
 )
 
 // workflowReferenceContexts is keyed by scheduled event ID. A result event refers
@@ -187,10 +191,7 @@ func (v *workflowTaskInboundVisitor) ContextHook(ctx context.Context, msg proto.
 		}
 		ctx = withReferenceSerializationContext(ctx, sc)
 	} else if req, ok := msg.(*workflowservice.SignalWithStartWorkflowExecutionRequest); ok {
-		ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
-			Namespace:  req.GetNamespace(),
-			WorkflowID: req.GetWorkflowId(),
-		})
+		ctx = withReferenceSerializationContext(ctx, SignalWithStartWorkflowSerializationContext(signalWithStartProtoRequest{req}))
 	} else if _, ok := ctx.Value(referenceSerializationContextKey{}).(converter.SerializationContext); !ok {
 		// Payloads outside history events, such as queries and update requests,
 		// are decoded with the workflow context.
@@ -259,4 +260,144 @@ func markerHasReference(ctx context.Context, attrs *historypb.MarkerRecordedEven
 		},
 	})
 	return found, err
+}
+
+// signalWithStartProtoRequest lets SignalWithStartWorkflowSerializationContext, which the
+// system Nexus registry uses for the request's payloads, read the protobuf request that
+// payload visitors see. The registry's own entries only accept the SDK's request model.
+type signalWithStartProtoRequest struct {
+	*workflowservice.SignalWithStartWorkflowExecutionRequest
+}
+
+func (r signalWithStartProtoRequest) GetID() string {
+	return r.GetWorkflowId()
+}
+
+// workflowTaskOutboundReferenceContexts gives each reference in a workflow task
+// completion the serialization context that its reader decodes it with, mirroring
+// workflowReferenceContexts.eventContext for the events the commands become.
+type workflowTaskOutboundReferenceContexts struct {
+	workflowInfo  *WorkflowInfo
+	dataConverter converter.DataConverter
+	// updateContexts holds, by protocol instance ID, the context of each update
+	// whose outcome is not encoded with the workflow's context.
+	updateContexts map[string]converter.SerializationContext
+}
+
+// localActivityMarkerDataKey is the context key for the marker data payload of the
+// local activity marker being visited.
+type localActivityMarkerDataKey struct{}
+
+func (c *workflowTaskOutboundReferenceContexts) workflowContext() converter.WorkflowSerializationContext {
+	return converter.WorkflowSerializationContext{
+		Namespace:  c.workflowInfo.Namespace,
+		WorkflowID: c.workflowInfo.WorkflowExecution.ID,
+	}
+}
+
+func (c *workflowTaskOutboundReferenceContexts) otherWorkflowContext(namespace, workflowID string) converter.WorkflowSerializationContext {
+	return converter.WorkflowSerializationContext{Namespace: cmp.Or(namespace, c.workflowInfo.Namespace), WorkflowID: workflowID}
+}
+
+// resultContext is the context of the workflow's result, which goes back to the Nexus
+// caller when a Nexus handler started the workflow.
+func (c *workflowTaskOutboundReferenceContexts) resultContext() converter.SerializationContext {
+	return serializationContextFor(c.workflowContext(), c.workflowInfo.propagatedNexusSerializationContext)
+}
+
+func (c *workflowTaskOutboundReferenceContexts) contextHook(ctx context.Context, msg proto.Message) context.Context {
+	switch attrs := msg.(type) {
+	case *commandpb.ScheduleActivityTaskCommandAttributes:
+		return withReferenceSerializationContext(ctx, converter.ActivitySerializationContext{
+			Namespace:    c.workflowInfo.Namespace,
+			WorkflowID:   c.workflowInfo.WorkflowExecution.ID,
+			WorkflowType: c.workflowInfo.WorkflowType.Name,
+			ActivityType: attrs.GetActivityType().GetName(),
+			// The server schedules the activity on the workflow's task queue when the command has none.
+			TaskQueue: cmp.Or(attrs.GetTaskQueue().GetName(), c.workflowInfo.TaskQueueName),
+		})
+	case *commandpb.ScheduleNexusOperationCommandAttributes:
+		return withReferenceSerializationContext(ctx, converter.NexusSerializationContext{
+			Endpoint:  attrs.GetEndpoint(),
+			Service:   attrs.GetService(),
+			Operation: attrs.GetOperation(),
+		})
+	case *workflowservice.SignalWithStartWorkflowExecutionRequest:
+		// The input of a system Nexus operation
+		return withReferenceSerializationContext(ctx, SignalWithStartWorkflowSerializationContext(signalWithStartProtoRequest{attrs}))
+	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
+		//lint:ignore SA1019 the payloads are encoded with this namespace when it is set
+		return withReferenceSerializationContext(ctx, c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetWorkflowId()))
+	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
+		//lint:ignore SA1019 the payloads are encoded with this namespace when it is set
+		return withReferenceSerializationContext(ctx, c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetExecution().GetWorkflowId()))
+	case *commandpb.CompleteWorkflowExecutionCommandAttributes,
+		*commandpb.FailWorkflowExecutionCommandAttributes,
+		*commandpb.CancelWorkflowExecutionCommandAttributes:
+		return withReferenceSerializationContext(ctx, c.resultContext())
+	case *commandpb.RecordMarkerCommandAttributes:
+		data := attrs.GetDetails()[localActivityMarkerDataName]
+		if attrs.GetMarkerName() != localActivityMarkerName || len(data.GetPayloads()) == 0 {
+			return ctx
+		}
+		ctx = context.WithValue(ctx, localActivityMarkerDataKey{}, data.GetPayloads()[0])
+		// Cloned because visiting the marker may replace its data payload with a reference.
+		return withLazyReferenceSerializationContext(ctx, c.localActivityContext(proto.Clone(data).(*commonpb.Payloads)))
+	case *protocolpb.Message:
+		if sc, ok := c.updateContexts[attrs.GetProtocolInstanceId()]; ok {
+			return withReferenceSerializationContext(ctx, sc)
+		}
+	}
+	return ctx
+}
+
+// visitContext gives a local activity marker's data payload the workflow's context,
+// which its reader decodes it with, unlike the marker's result and failure.
+func (c *workflowTaskOutboundReferenceContexts) visitContext(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) *proxy.VisitPayloadsContext {
+	data, ok := ctx.Context.Value(localActivityMarkerDataKey{}).(*commonpb.Payload)
+	if !ok || len(payloads) == 0 || payloads[0] != data {
+		return ctx
+	}
+	dataCtx := *ctx
+	dataCtx.Context = withReferenceSerializationContext(ctx.Context, c.workflowContext())
+	return &dataCtx
+}
+
+// localActivityContext decodes the marker's data payload only if a reference is
+// encoded, because the activity type is only recorded there.
+func (c *workflowTaskOutboundReferenceContexts) localActivityContext(data *commonpb.Payloads) referenceSerializationContextFunc {
+	return sync.OnceValues(func() (converter.SerializationContext, error) {
+		var markerData localActivityMarkerData
+		dc := converter.WithDataConverterSerializationContext(c.dataConverter, c.workflowContext())
+		if err := dc.FromPayloads(data, &markerData); err != nil {
+			return nil, err
+		}
+		return converter.ActivitySerializationContext{
+			Namespace:    c.workflowInfo.Namespace,
+			WorkflowID:   c.workflowInfo.WorkflowExecution.ID,
+			WorkflowType: c.workflowInfo.WorkflowType.Name,
+			ActivityType: markerData.ActivityType,
+			TaskQueue:    c.workflowInfo.TaskQueueName,
+			IsLocal:      true,
+		}, nil
+	})
+}
+
+// updateReferenceContexts returns, by protocol instance ID, the context of each update
+// sent by a Nexus handler, whose outcome is encoded with the propagated Nexus context.
+func updateReferenceContexts(protocols *protocol.Registry) map[string]converter.SerializationContext {
+	var contexts map[string]converter.SerializationContext
+	protocols.Each(func(instID string, inst protocol.Instance) {
+		up, ok := inst.(*updateProtocol)
+		if !ok {
+			return
+		}
+		if propagated := up.initialRequest.GetPropagatedNexusSerializationContext(); propagated != nil {
+			if contexts == nil {
+				contexts = map[string]converter.SerializationContext{}
+			}
+			contexts[instID] = nexusSerializationContextFromProto(propagated)
+		}
+	})
+	return contexts
 }

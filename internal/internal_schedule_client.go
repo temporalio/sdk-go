@@ -139,7 +139,11 @@ func (w *workflowClientInterceptor) CreateSchedule(ctx context.Context, in *Sche
 		WorkflowID:   action.GetStartWorkflow().GetWorkflowId(),
 		WorkflowType: action.GetStartWorkflow().GetWorkflowType().GetName(),
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, startRequest, 0); err != nil {
+	outboundPayloadVisitor := &referenceContextVisitor{
+		inner:      w.client.newOutboundPayloadVisitor(w.client.dataConverter),
+		contextFor: scheduledWorkflowReferenceContext(w.client.namespace),
+	}
+	if err := visitProtoPayloads(storeCtx, outboundPayloadVisitor, startRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -314,7 +318,11 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 
 	// Payloads to reuse were stored when they were first sent, so they are restored only after the
 	// update's own payloads have been stored.
-	if err := visitProtoPayloads(storeCtx, scheduleHandle.client.newStoragePayloadVisitor(), updateRequest, 0); err != nil {
+	storagePayloadVisitor := &referenceContextVisitor{
+		inner:      scheduleHandle.client.newStoragePayloadVisitor(scheduleHandle.client.dataConverter),
+		contextFor: scheduledWorkflowReferenceContext(scheduleHandle.client.namespace),
+	}
+	if err := visitProtoPayloads(storeCtx, storagePayloadVisitor, updateRequest, 0); err != nil {
 		return err
 	}
 	if newSchedulePB != nil {
@@ -1118,4 +1126,17 @@ func encodeScheduleWorkflowMemo(
 		}
 	}
 	return &commonpb.Memo{Fields: memo}, nil
+}
+
+// scheduledWorkflowReferenceContext gives references in the scheduled workflow's
+// payloads the workflow's serialization context, which those payloads are encoded
+// with. The schedule's own payloads, such as its memo, have none.
+func scheduledWorkflowReferenceContext(namespace string) func(proto.Message) (converter.SerializationContext, bool) {
+	return func(msg proto.Message) (converter.SerializationContext, bool) {
+		info, ok := msg.(*workflowpb.NewWorkflowExecutionInfo)
+		if !ok || info.GetWorkflowId() == "" {
+			return nil, false
+		}
+		return converter.WorkflowSerializationContext{Namespace: namespace, WorkflowID: info.GetWorkflowId()}, true
+	}
 }

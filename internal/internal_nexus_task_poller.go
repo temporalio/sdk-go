@@ -238,12 +238,13 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	}
 
 	// Offload any large result or failure payloads to external storage before reporting.
+	outboundCtx := withReferenceSerializationContext(ntp.backgroundContext, nctx.nexusSerializationContext)
 	if res != nil {
-		if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
+		if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
 			return ntp.reportExternalStorageFailure(response, "store Nexus operation result in external storage", visitErr)
 		}
 	} else if failure != nil {
-		if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
+		if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
 			return ntp.reportExternalStorageFailure(response, "store Nexus operation failure in external storage", visitErr)
 		}
 	}

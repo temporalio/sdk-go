@@ -1801,10 +1801,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	}
 
 	// Create outbound interceptor by wrapping backwards through chain
-	client.interceptor = &workflowClientInterceptor{
-		client:                 client,
-		outboundPayloadVisitor: client.newOutboundPayloadVisitor(),
-	}
+	client.interceptor = &workflowClientInterceptor{client: client}
 	for i := len(options.Interceptors) - 1; i >= 0; i-- {
 		client.interceptor = options.Interceptors[i].InterceptClient(client.interceptor)
 	}

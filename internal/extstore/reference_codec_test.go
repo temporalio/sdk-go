@@ -86,10 +86,22 @@ func makeReference(t *testing.T, sizeBytes int64) *commonpb.Payload {
 	return ref
 }
 
-func TestStorageReferencePayload_MarkedOnlyWhenWritingEncodedReferences(t *testing.T) {
-	ref := makeReference(t, 512)
-	require.Equal(t, WriteEncodedReferences, HasReferenceMarker(ref))
-	require.True(t, IsStorageReference(ref))
+func TestStorageVisitor_MarksReferencesOnlyWhenWritingEncodedReferences(t *testing.T) {
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{newTestDriver("d")},
+		PayloadSizeThreshold: 1,
+	})
+	require.NoError(t, err)
+	for _, writes := range []bool{false, true} {
+		p := params
+		if writes {
+			p = p.WithEncodedReferenceWrites()
+		}
+		refs, err := visitPayloads(t.Context(), NewExternalStorageVisitor(p), []*commonpb.Payload{{Data: []byte("value")}})
+		require.NoError(t, err)
+		require.True(t, IsStorageReference(refs[0]))
+		require.Equal(t, writes, HasReferenceMarker(refs[0]))
+	}
 }
 
 func TestReferenceEncodingVisitor_EncodesOnlyReferences(t *testing.T) {

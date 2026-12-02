@@ -14,8 +14,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -724,7 +726,20 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 	if in.Options.StartToCloseTimeout > 0 {
 		request.StartToCloseTimeout = durationpb.New(in.Options.StartToCloseTimeout)
 	}
-	if err := visitProtoPayloads(ctx, w.outboundPayloadVisitor, request, 0); err != nil {
+	outboundPayloadVisitor := &referenceContextVisitor{
+		inner: w.client.newOutboundPayloadVisitor(w.client.dataConverter),
+		// Unlike the input, the summary is encoded without a serialization context.
+		contextFor: func(msg proto.Message) (converter.SerializationContext, bool) {
+			switch msg.(type) {
+			case *workflowservice.StartNexusOperationExecutionRequest:
+				return nexusContext, true
+			case *sdkpb.UserMetadata:
+				return nil, true
+			}
+			return nil, false
+		},
+	}
+	if err := visitProtoPayloads(ctx, outboundPayloadVisitor, request, 0); err != nil {
 		return nil, err
 	}
 

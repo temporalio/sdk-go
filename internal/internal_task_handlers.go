@@ -239,6 +239,9 @@ type (
 	workflowTaskCompletion struct {
 		rawRequest             proto.Message
 		applyCompletionMetrics func()
+		// updateReferenceContexts is the context of each update outcome in rawRequest
+		// that is not encoded with the workflow's context, by protocol instance ID.
+		updateReferenceContexts map[string]converter.SerializationContext
 	}
 )
 
@@ -1532,9 +1535,12 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 	}
 
 	w.newMessages = append(w.newMessages, eventHandler.takeOutgoingMessages()...)
+	// Collected before completed updates are cleared, because their outcomes are in this completion.
+	updateContexts := updateReferenceContexts(eventHandler.protocols)
 	eventHandler.protocols.ClearCompleted()
 
 	completeRequest := w.wth.completeWorkflow(eventHandler, w.currentWorkflowTask, w, w.newCommands, w.newMessages, !waitLocalActivities)
+	completeRequest.updateReferenceContexts = updateContexts
 	w.clearCurrentTask()
 
 	return &completeRequest
@@ -2505,7 +2511,8 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
 	invoker := newServiceInvoker(
 		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
-		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, failureConverter,
+		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
+		newFixedReferenceContextVisitor(ath.outboundPayloadVisitor, serializationContext), failureConverter,
 		ath.client.rpcTimeout)
 
 	workflowType := t.WorkflowType.GetName()
@@ -2635,6 +2642,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 			outboundBase = context.Background()
 		}
 		outboundCtx := extstore.WithStorageTarget(outboundBase, storageTarget)
+		outboundCtx = withReferenceSerializationContext(outboundCtx, serializationContext)
 		if err := visitProtoPayloads(outboundCtx, ath.outboundPayloadVisitor, msg, ath.storageParams.MaxOperationsPerMessage()); err != nil {
 			return activityTaskResult{
 				response:   ath.visitorErrorToActivityFailure("Activity task postprocess error: ", t, err),

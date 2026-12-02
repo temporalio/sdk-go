@@ -48,6 +48,7 @@ type payloadHTTPHandler struct {
 	referenceEncodingVisitor     extstore.PayloadVisitor
 	retrievalVisitor             extstore.PayloadVisitor
 	storageVisitor               extstore.PayloadVisitor
+	writeEncodedReferences       bool
 }
 
 var _ http.Handler = (*payloadHTTPHandler)(nil)
@@ -70,6 +71,7 @@ func NewPayloadHTTPHandler(options PayloadHTTPHandlerOptions) (http.Handler, err
 		referenceEncodingVisitor:     extstore.NewReferenceEncodingVisitor(referenceCodec),
 		retrievalVisitor:             extstore.NewExternalRetrievalVisitor(params),
 		storageVisitor:               extstore.NewExternalStorageVisitor(params),
+		writeEncodedReferences:       params.WritesEncodedReferences(),
 	}
 	return h, nil
 }
@@ -192,7 +194,7 @@ func (h *payloadHTTPHandler) encode(r *http.Request, payloads []*commonpb.Payloa
 	if err != nil {
 		return nil, err
 	}
-	if !extstore.WriteEncodedReferences {
+	if !h.writeEncodedReferences {
 		return payloads, nil
 	}
 
