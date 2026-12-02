@@ -602,7 +602,15 @@ func (ts *IntegrationTestSuite) TestSerializationContext_StandaloneActivityEndTo
 }
 
 func (ts *IntegrationTestSuite) TestSerializationContext_ScheduleUpdateWorkflowID() {
-	c, _ := ts.newSerCtxClientAndWorker(ts.taskQueueName)
+	// Stored, because an update only reuses a described summary and details that are references.
+	c, err := ts.newDefaultClient(func(options *client.Options) {
+		options.DataConverter = converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &intTestSigningCodec{})
+		options.ExternalStorage = converter.ExternalStorage{
+			Drivers:              []converter.StorageDriver{newMemDriver("test")},
+			PayloadSizeThreshold: extStoreThreshold,
+		}
+	})
+	ts.NoError(err)
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -615,8 +623,8 @@ func (ts *IntegrationTestSuite) TestSerializationContext_ScheduleUpdateWorkflowI
 			Workflow:      intTestChildWorkflow,
 			Args:          []any{"input"},
 			TaskQueue:     ts.taskQueueName,
-			StaticSummary: "summary",
-			StaticDetails: "details",
+			StaticSummary: oversized(1),
+			StaticDetails: oversized(2),
 		},
 	})
 	ts.NoError(err)
@@ -634,6 +642,6 @@ func (ts *IntegrationTestSuite) TestSerializationContext_ScheduleUpdateWorkflowI
 	ts.NoError(err)
 	action := description.Schedule.Action.(*client.ScheduleWorkflowAction)
 	ts.Equal(newID, action.ID)
-	ts.Equal("summary", action.StaticSummary)
-	ts.Equal("details", action.StaticDetails)
+	ts.Equal(oversized(1), action.StaticSummary)
+	ts.Equal(oversized(2), action.StaticDetails)
 }

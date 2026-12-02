@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/sdk/activity"
@@ -1287,6 +1288,53 @@ func (s *ExternalStorageTestSuite) TestScheduleUpdate_StoredArgsWithoutStorage()
 	s.True(proto.Equal(
 		before.Schedule.Action.(*client.ScheduleWorkflowAction).Args[0].(*commonpb.Payload),
 		after.Schedule.Action.(*client.ScheduleWorkflowAction).Args[0].(*commonpb.Payload)))
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_InlinePayloadsStored() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	noStorageClient, err := s.newDefaultClient()
+	s.NoError(err)
+	defer noStorageClient.Close()
+	handle, err := noStorageClient.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ext-retained-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:                  "ext-retained-schedule-wf-" + uuid.NewString(),
+			Workflow:            extStoreTargetWorkflow,
+			Args:                []any{oversized(72)},
+			Memo:                map[string]any{"memo": oversized(72)},
+			TaskQueue:           s.taskQueueName,
+			WorkflowTaskTimeout: 5 * time.Second,
+			StaticSummary:       oversized(1),
+			StaticDetails:       oversized(2),
+		},
+	})
+	s.NoError(err)
+	defer func() { _ = handle.Delete(ctx) }()
+
+	s.NoError(s.client.ScheduleClient().GetHandle(ctx, handle.GetID()).Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			input.Description.Schedule.State.Note = "changed"
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	resp, err := s.client.WorkflowService().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+		Namespace:  s.config.Namespace,
+		ScheduleId: handle.GetID(),
+	})
+	s.NoError(err)
+	workflow := resp.GetSchedule().GetAction().GetStartWorkflow()
+	for _, p := range []*commonpb.Payload{
+		workflow.GetInput().GetPayloads()[0],
+		workflow.GetMemo().GetFields()["memo"],
+		workflow.GetUserMetadata().GetSummary(),
+		workflow.GetUserMetadata().GetDetails(),
+	} {
+		s.Equal("temporal.api.sdk.v1.ExternalStorageReference", string(p.GetMetadata()["messageType"]))
+	}
 }
 
 func extStoreTargetStandaloneActivity(_ context.Context, _ string) (string, error) {

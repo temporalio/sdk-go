@@ -938,36 +938,47 @@ func (r *retainedPayloads) restore(action *schedulepb.ScheduleAction) {
 	}
 }
 
-// describedScheduleAction is the start-workflow action a schedule update started from.
+// describedScheduleAction holds the storage references in the start-workflow action a schedule
+// update started from. Storing a reference again would wrap it in a second reference, whereas an
+// inline payload goes through the update's store pass, which offloads it if it is too large.
 type describedScheduleAction struct {
-	args             []*commonpb.Payload
-	memo             []*commonpb.Payload
-	workflowID       string
-	userMetadata     *sdk.UserMetadata
-	summary, details string
+	args                           []*commonpb.Payload
+	memo                           []*commonpb.Payload
+	workflowID                     string
+	summary, details               string
+	summaryPayload, detailsPayload *commonpb.Payload
 }
 
 func newDescribedScheduleAction(pb *schedulepb.ScheduleAction, action ScheduleAction) *describedScheduleAction {
 	workflowAction, ok := action.(*ScheduleWorkflowAction)
-	if !ok || pb.GetStartWorkflow() == nil {
+	workflow := pb.GetStartWorkflow()
+	if !ok || workflow == nil {
 		return nil
 	}
 	// Cloned because DoUpdate receives these same payloads and may change them in place.
 	var args, memo []*commonpb.Payload
-	for _, p := range pb.GetStartWorkflow().GetInput().GetPayloads() {
-		args = append(args, proto.Clone(p).(*commonpb.Payload))
+	for _, p := range workflow.GetInput().GetPayloads() {
+		if extstore.IsStorageReference(p) {
+			args = append(args, proto.Clone(p).(*commonpb.Payload))
+		}
 	}
-	for _, p := range pb.GetStartWorkflow().GetMemo().GetFields() {
-		memo = append(memo, proto.Clone(p).(*commonpb.Payload))
+	for _, p := range workflow.GetMemo().GetFields() {
+		if extstore.IsStorageReference(p) {
+			memo = append(memo, proto.Clone(p).(*commonpb.Payload))
+		}
 	}
-	return &describedScheduleAction{
-		args:         args,
-		memo:         memo,
-		workflowID:   pb.GetStartWorkflow().GetWorkflowId(),
-		userMetadata: pb.GetStartWorkflow().GetUserMetadata(),
-		summary:      workflowAction.StaticSummary,
-		details:      workflowAction.StaticDetails,
+	described := &describedScheduleAction{
+		args:       args,
+		memo:       memo,
+		workflowID: workflow.GetWorkflowId(),
 	}
+	if p := workflow.GetUserMetadata().GetSummary(); extstore.IsStorageReference(p) {
+		described.summary, described.summaryPayload = workflowAction.StaticSummary, p
+	}
+	if p := workflow.GetUserMetadata().GetDetails(); extstore.IsStorageReference(p) {
+		described.details, described.detailsPayload = workflowAction.StaticDetails, p
+	}
+	return described
 }
 
 // An unchanged summary or details goes back as the payload it was described from. The payload was
@@ -981,11 +992,11 @@ func buildScheduleUserMetadata(
 	retained *retainedPayloads,
 ) (*sdk.UserMetadata, error) {
 	if described != nil && described.workflowID == workflowID {
-		if summary != "" && summary == described.summary {
-			retained.summary, summary = described.userMetadata.GetSummary(), ""
+		if summary != "" && described.summaryPayload != nil && summary == described.summary {
+			retained.summary, summary = described.summaryPayload, ""
 		}
-		if details != "" && details == described.details {
-			retained.details, details = described.userMetadata.GetDetails(), ""
+		if details != "" && described.detailsPayload != nil && details == described.details {
+			retained.details, details = described.detailsPayload, ""
 		}
 	}
 	return BuildUserMetadata(summary, details, dc)
@@ -1011,7 +1022,7 @@ func decodeScheduleUserMetadataValue(
 	return value, nil
 }
 
-// An already encoded payload is only known to have been through storage if it was described.
+// An already encoded payload is only known to have been stored if it was described as a reference.
 func containsEqualPayload(payloads []*commonpb.Payload, p *commonpb.Payload) bool {
 	for _, described := range payloads {
 		if proto.Equal(described, p) {
