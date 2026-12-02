@@ -166,12 +166,12 @@ func TestDoubleStartGuard(t *testing.T) {
 	_, err := StartUntypedWorkflow[string](t.Context(), nc, client.StartWorkflowOptions{}, "ignored")
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.Contains(t, handlerErr.Message, "only one async operation")
 
 	_, err = StartWorkflow(t.Context(), nc, client.StartWorkflowOptions{}, func(_ workflow.Context, _ string) (string, error) { return "", nil }, "ignored")
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 }
 
 func TestStartUpdateWorkflowGuards(t *testing.T) {
@@ -189,7 +189,7 @@ func TestStartUpdateWorkflowGuards(t *testing.T) {
 	})
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, "only one async operation")
 	// attempt to run async without callback
 	_, err = StartUpdateWorkflow[string](
@@ -310,6 +310,6 @@ func TestStartUpdateWithStartWorkflowGuards(t *testing.T) {
 		UpdateOptions:          update,
 	})
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, errMultipleAsyncOperationsMsg)
 }
