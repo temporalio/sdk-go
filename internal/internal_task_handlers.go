@@ -126,29 +126,30 @@ type (
 
 	// workflowTaskHandlerImpl is the implementation of WorkflowTaskHandler
 	workflowTaskHandlerImpl struct {
-		namespace                 string
-		metricsHandler            metrics.Handler
-		ppMgr                     pressurePointMgr
-		logger                    log.Logger
-		identity                  string
-		workerBuildID             string
-		useBuildIDForVersioning   bool
-		workerDeploymentVersion   WorkerDeploymentVersion
-		defaultVersioningBehavior VersioningBehavior
-		preferredVersionProvider  PreferredVersionProvider
-		enableLoggingInReplay     bool
-		registry                  *registry
-		laTunnel                  *localActivityTunnel
-		workflowPanicPolicy       WorkflowPanicPolicy
-		dataConverter             converter.DataConverter
-		failureConverter          converter.FailureConverter
-		contextPropagators        []ContextPropagator
-		cache                     *WorkerCache
-		deadlockDetectionTimeout  time.Duration
-		capabilities              *workflowservice.GetSystemInfoResponse_Capabilities
-		namespaceWorker           *sharedNamespaceWorker
-		sdkName                   string
-		sdkVersion                string
+		namespace                      string
+		metricsHandler                 metrics.Handler
+		ppMgr                          pressurePointMgr
+		logger                         log.Logger
+		identity                       string
+		workerBuildID                  string
+		useBuildIDForVersioning        bool
+		workerDeploymentVersion        WorkerDeploymentVersion
+		defaultVersioningBehavior      VersioningBehavior
+		preferredVersionProvider       PreferredVersionProvider
+		enableLoggingInReplay          bool
+		registry                       *registry
+		laTunnel                       *localActivityTunnel
+		workflowPanicPolicy            WorkflowPanicPolicy
+		dataConverter                  converter.DataConverter
+		failureConverter               converter.FailureConverter
+		contextPropagators             []ContextPropagator
+		cache                          *WorkerCache
+		deadlockDetectionTimeout       time.Duration
+		capabilities                   *workflowservice.GetSystemInfoResponse_Capabilities
+		namespaceWorker                *sharedNamespaceWorker
+		sdkName                        string
+		sdkVersion                     string
+		workflowHeartbeatNotifications *workflowHeartbeatNotificationRegistry
 	}
 
 	activityCancellationCallbacks struct {
@@ -596,28 +597,29 @@ func inferMessageFromAcceptedEvent(attrs *historypb.WorkflowExecutionUpdateAccep
 func newWorkflowTaskHandler(params workerExecutionParameters, ppMgr pressurePointMgr, registry *registry) WorkflowTaskHandler {
 	ensureRequiredParams(&params)
 	return &workflowTaskHandlerImpl{
-		namespace:                 params.Namespace,
-		logger:                    params.Logger,
-		ppMgr:                     ppMgr,
-		metricsHandler:            params.MetricsHandler,
-		identity:                  params.Identity,
-		workerBuildID:             params.getBuildID(),
-		useBuildIDForVersioning:   params.UseBuildIDForVersioning,
-		workerDeploymentVersion:   params.DeploymentOptions.Version,
-		defaultVersioningBehavior: params.DeploymentOptions.DefaultVersioningBehavior,
-		preferredVersionProvider:  params.PreferredVersionProvider,
-		enableLoggingInReplay:     params.EnableLoggingInReplay,
-		registry:                  registry,
-		workflowPanicPolicy:       params.WorkflowPanicPolicy,
-		dataConverter:             params.DataConverter,
-		failureConverter:          params.FailureConverter,
-		contextPropagators:        params.ContextPropagators,
-		cache:                     params.cache,
-		deadlockDetectionTimeout:  params.DeadlockDetectionTimeout,
-		capabilities:              params.capabilities,
-		namespaceWorker:           params.namespaceWorker,
-		sdkName:                   cmp.Or(params.sdkName, SDKName),
-		sdkVersion:                cmp.Or(params.sdkVersion, SDKVersion),
+		namespace:                      params.Namespace,
+		logger:                         params.Logger,
+		ppMgr:                          ppMgr,
+		metricsHandler:                 params.MetricsHandler,
+		identity:                       params.Identity,
+		workerBuildID:                  params.getBuildID(),
+		useBuildIDForVersioning:        params.UseBuildIDForVersioning,
+		workerDeploymentVersion:        params.DeploymentOptions.Version,
+		defaultVersioningBehavior:      params.DeploymentOptions.DefaultVersioningBehavior,
+		preferredVersionProvider:       params.PreferredVersionProvider,
+		enableLoggingInReplay:          params.EnableLoggingInReplay,
+		registry:                       registry,
+		workflowPanicPolicy:            params.WorkflowPanicPolicy,
+		dataConverter:                  params.DataConverter,
+		failureConverter:               params.FailureConverter,
+		contextPropagators:             params.ContextPropagators,
+		cache:                          params.cache,
+		deadlockDetectionTimeout:       params.DeadlockDetectionTimeout,
+		capabilities:                   params.capabilities,
+		namespaceWorker:                params.namespaceWorker,
+		sdkName:                        cmp.Or(params.sdkName, SDKName),
+		sdkVersion:                     cmp.Or(params.sdkVersion, SDKVersion),
+		workflowHeartbeatNotifications: params.workflowHeartbeatNotifications,
 	}
 }
 
@@ -974,12 +976,16 @@ func (wth *workflowTaskHandlerImpl) ProcessWorkflowTask(
 	})
 
 	var (
-		response       *workflowTaskCompletion
-		err            error
-		heartbeatTimer *time.Timer
+		response            *workflowTaskCompletion
+		err                 error
+		heartbeatTimer      *time.Timer
+		unregisterHeartbeat func()
 	)
 
 	defer func() {
+		if unregisterHeartbeat != nil {
+			unregisterHeartbeat()
+		}
 		if heartbeatTimer != nil {
 			heartbeatTimer.Stop()
 		}
@@ -988,6 +994,13 @@ func (wth *workflowTaskHandlerImpl) ProcessWorkflowTask(
 processWorkflowLoop:
 	for {
 		startTime := time.Now()
+		var heartbeatNotification <-chan struct{}
+		// Register this WFT for server-requested Workflow Heartbeat Notifications (WHN).
+		// Standalone Query tasks cannot heartbeat; normal WFTs carrying Queries remain eligible.
+		if workflowTask.task.Query == nil {
+			heartbeatNotification, unregisterHeartbeat = wth.workflowHeartbeatNotifications.register(workflowTask.task.TaskToken, workflowTask.task.WorkflowExecution)
+		}
+		// Process all history and messages before acting on a queued notification, including after a heartbeat.
 		response, err = workflowContext.ProcessWorkflowTask(workflowTask)
 		if err == nil && response == nil {
 		waitLocalActivityLoop:
@@ -1012,6 +1025,7 @@ processWorkflowLoop:
 							// no need for LA heartbeat
 							return
 						default:
+							unregisterHeartbeat()
 							// force complete, call the workflow task heartbeat function
 							workflowTask, err = heartbeatFunc(
 								workflowContext.CompleteWorkflowTask(workflowTask, false),
@@ -1029,11 +1043,24 @@ processWorkflowLoop:
 						continue processWorkflowLoop
 					}
 
+					// Prefer an already queued WHN over ready Local Activity results.
+					select {
+					case <-heartbeatNotification:
+						delayDuration = 0
+						continue heartbeatLoop
+					default:
+					}
+
 					if heartbeatTimer == nil {
 						heartbeatTimer = time.NewTimer(delayDuration)
 					}
 
 					select {
+					case <-heartbeatNotification:
+						// Reuse the timed heartbeat path for completion and shutdown handling.
+						delayDuration = 0
+						continue heartbeatLoop
+
 					case <-heartbeatTimer.C:
 						delayDuration = 0
 						continue heartbeatLoop

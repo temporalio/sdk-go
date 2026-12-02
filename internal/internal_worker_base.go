@@ -240,6 +240,7 @@ type (
 		slotReservationData          slotReservationData
 		isInternalWorker             bool
 		workerPollCompleteOnShutdown *atomic.Bool
+		namespaceWorker              *sharedNamespaceWorker
 	}
 
 	// baseWorker that wraps worker activities.
@@ -748,6 +749,10 @@ func (bw *baseWorker) pushEagerTask(task eagerTask) {
 
 func (bw *baseWorker) getDeploymentOptions() WorkerDeploymentOptions {
 	return bw.options.deploymentOptions
+}
+
+func (bw *baseWorker) getWorkerControlTaskQueue() string {
+	return bw.options.namespaceWorker.controlTaskQueue()
 }
 
 func (bw *baseWorker) processTaskAsync(eagerOrPolled eagerOrPolledTask) {
