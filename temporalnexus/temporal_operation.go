@@ -191,7 +191,7 @@ func StartUntypedWorkflow[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 
 	// Prevent the test env client from panicking when we try to use it from an operation.
@@ -303,7 +303,7 @@ func startUpdate[R any](
 			"unexpected error initializing async UpdateWorkflow operation")
 	}
 	if !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			errMultipleAsyncOperationsMsg)
 	}
 	defer func() {
@@ -458,7 +458,7 @@ func StartUntypedActivity[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 	ctx = context.WithValue(ctx, internal.IsWorkflowRunOpContextKey, true)
 
@@ -498,7 +498,7 @@ func startActivity[R any](
 	}
 	if activityOpts.ScheduleToCloseTimeout == 0 && activityOpts.StartToCloseTimeout == 0 {
 		return TemporalOperationResult[R]{}, &nexus.HandlerError{
-			Type:    nexus.HandlerErrorTypeBadRequest,
+			Type:    nexus.HandlerErrorTypeInternal,
 			Message: "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
 		}
 	}
