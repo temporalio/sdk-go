@@ -177,6 +177,7 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			})
 			logger := ilog.NewMemoryLogger()
 			metricsHandler := metrics.NewCapturingHandler()
+			heartbeatMetrics := newHeartbeatMetricsHandler(metricsHandler)
 			handler := newNexusTaskHandler(
 				nil, // Invalid envelopes must be rejected before operation dispatch.
 				"identity",
@@ -186,7 +187,7 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 				dc,
 				failureConverter,
 				logger,
-				metricsHandler,
+				heartbeatMetrics,
 				newRegistry(),
 			)
 			poller := &nexusTaskPoller{
@@ -260,6 +261,8 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 				map[string]int64{"handler_error_" + string(test.errorType): 2},
 				nexusTaskFailureCounts(t, metricsHandler, expectedContext),
 			)
+			require.Equal(t, int64(2), heartbeatMetrics.get(metrics.NexusTaskExecutionLatency))
+			require.Equal(t, int64(2), heartbeatMetrics.get(metrics.NexusTaskExecutionFailedCounter))
 			conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}
 			require.Equal(t, []nexusFailureConversion{conversion, conversion}, failureConverter.captured())
 		})
@@ -278,17 +281,14 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 		opErr   error
 		message string
 		warning string
-		// failureCounts includes the failure from opErr, which the poller counts before it offloads the failure.
-		failureCounts map[string]int64
 		// conversions counts failure conversions: the storage failure, plus opErr when set.
 		conversions int
 	}{
 		{
-			name:          "result",
-			message:       "failed to store Nexus operation result in external storage: driver unavailable",
-			warning:       "Failed to store Nexus operation result in external storage",
-			failureCounts: map[string]int64{"handler_error_INTERNAL": 1},
-			conversions:   1,
+			name:        "result",
+			message:     "failed to store Nexus operation result in external storage: driver unavailable",
+			warning:     "Failed to store Nexus operation result in external storage",
+			conversions: 1,
 		},
 		{
 			name: "failure",
@@ -296,10 +296,9 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 				Type:  nexus.HandlerErrorTypeBadRequest,
 				Cause: NewApplicationError("operation failed", "", false, nil, "details"),
 			},
-			message:       "failed to store Nexus operation failure in external storage: driver unavailable",
-			warning:       "Failed to store Nexus operation failure in external storage",
-			failureCounts: map[string]int64{"handler_error_BAD_REQUEST": 1, "handler_error_INTERNAL": 1},
-			conversions:   2,
+			message:     "failed to store Nexus operation failure in external storage: driver unavailable",
+			warning:     "Failed to store Nexus operation failure in external storage",
+			conversions: 2,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -321,6 +320,7 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 			failureConverter := newNexusCapturingFailureConverter()
 			logger := ilog.NewMemoryLogger()
 			metricsHandler := metrics.NewCapturingHandler()
+			heartbeatMetrics := newHeartbeatMetricsHandler(metricsHandler)
 			handler := newNexusTaskHandler(
 				nexusHandler,
 				"identity",
@@ -330,7 +330,7 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 				converter.GetDefaultDataConverter(),
 				failureConverter,
 				logger,
-				metricsHandler,
+				heartbeatMetrics,
 				newRegistry(),
 			)
 			poller := &nexusTaskPoller{
@@ -371,7 +371,13 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 			warnings := nexusWarningLines(logger)
 			require.Len(t, warnings, 1)
 			require.Contains(t, warnings[0], test.warning)
-			require.Equal(t, test.failureCounts, nexusTaskFailureCounts(t, metricsHandler, expectedContext))
+			// The storage failure replaces the failure from opErr, so the task is counted once.
+			require.Equal(t,
+				map[string]int64{"handler_error_INTERNAL": 1},
+				nexusTaskFailureCounts(t, metricsHandler, expectedContext),
+			)
+			require.Equal(t, int64(1), heartbeatMetrics.get(metrics.NexusTaskExecutionLatency))
+			require.Equal(t, int64(1), heartbeatMetrics.get(metrics.NexusTaskExecutionFailedCounter))
 			conversion := nexusFailureConversion{context: expectedContext, direction: "encode"}
 			expected := make([]nexusFailureConversion, test.conversions)
 			for i := range expected {
