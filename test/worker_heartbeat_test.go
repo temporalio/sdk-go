@@ -1136,9 +1136,9 @@ func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat(
 	ts.NoError(run.Get(ctx, nil))
 }
 
-func (ts *WorkerHeartbeatTestSuite) TestStandaloneActivityCancelDeliveredWithoutHeartbeat() {
+func (ts *WorkerHeartbeatTestSuite) TestStandaloneActivityCancelDeliveredWithoutActivityHeartbeat() {
 	// A running standalone activity must receive cancellation through its control
-	// queue even when it never heartbeats and has no heartbeat timeout.
+	// queue even when it sends no activity heartbeats and has no heartbeat timeout.
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
@@ -1180,7 +1180,7 @@ func (ts *WorkerHeartbeatTestSuite) TestStandaloneActivityCancelDeliveredWithout
 	select {
 	case <-canceled:
 	case <-ctx.Done():
-		ts.FailNow("standalone activity did not receive cancellation without heartbeats", ctx.Err().Error())
+		ts.FailNow("standalone activity did not receive cancellation without activity heartbeats", ctx.Err().Error())
 	}
 	var canceledErr *temporal.CanceledError
 	ts.ErrorAs(handle.Get(ctx, nil), &canceledErr)
