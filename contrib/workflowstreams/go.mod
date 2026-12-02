@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.11.1
-	go.temporal.io/api v1.64.3
+	go.temporal.io/api v1.64.4-0.20261130181202-31e542d45536
 	go.temporal.io/sdk v1.45.0
 	google.golang.org/protobuf v1.36.11
 )
