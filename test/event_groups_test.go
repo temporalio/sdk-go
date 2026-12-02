@@ -49,12 +49,13 @@ import (
 //     child context still requests cancel and inherits the start command's groups.
 
 func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsCommandsWorkflow},
 		[]any{eventGroupActivity},
@@ -85,11 +86,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsLocalActivityBackoffWorkflow},
 		nil,
@@ -115,11 +117,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsLocalActivityCancelWorkflow},
 		nil,
@@ -139,11 +142,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsCancelWorkflow},
 		[]any{eventGroupBlockingActivity},
@@ -161,11 +165,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Child() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsChildWorkflow, eventGroupChild, eventGroupSleepChild},
 		nil,
@@ -185,11 +190,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_Child() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_External() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsExternalWorkflow, eventGroupChild},
 		nil,
@@ -205,11 +211,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_External() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsScopeWorkflow},
 		nil,
@@ -234,11 +241,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsUpdateWorkflow},
 		[]any{eventGroupActivity},
@@ -268,11 +276,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsCANWorkflow},
 		nil,
@@ -294,11 +303,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsLabelWorkflow},
 		nil,
@@ -320,8 +330,6 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConverter() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -385,11 +393,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConvert
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsScopeBaselineWorkflow, eventGroupNoopChildWorkflow},
 		[]any{eventGroupActivity},
@@ -405,11 +414,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsScopeNestingWorkflow},
 		[]any{eventGroupActivity},
@@ -436,11 +446,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsScopeReenterWorkflow},
 		[]any{eventGroupActivity},
@@ -459,11 +470,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsScopeConcurrentWorkflow},
 		[]any{eventGroupActivity},
@@ -493,11 +505,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsAggregationWorkflow},
 		[]any{eventGroupActivity},
@@ -528,11 +541,12 @@ func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	run := ts.executeEventGroupWorkflow(
 		[]any{eventGroupsLabelIDsWorkflow},
 		[]any{eventGroupActivity},
@@ -556,8 +570,6 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadCodec() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -616,12 +628,13 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadCodec() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Nexus() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Temporal-backed Nexus tests create namespace endpoints through Operator Service")
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -1310,11 +1323,12 @@ func eventGroupLabelPayload(event *historypb.HistoryEvent, id string) *commonpb.
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_InterceptorCanAdjustGroups() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(ts.client, taskQueue, worker.Options{
 		Interceptors: []interceptor.WorkerInterceptor{&eventGroupWorkerInterceptor{}},

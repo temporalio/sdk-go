@@ -25,18 +25,18 @@ func isPaused(state enumspb.PendingActivityState) bool {
 }
 
 func (ts *IntegrationTestSuite) TestActivityOperatorCommandsSuite() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
 
-	ts.worker.RegisterActivity(opSlowActivity)
-	ts.worker.RegisterActivity(opQuickActivity)
-	ts.worker.RegisterActivity(opEchoActivity)
-	ts.worker.RegisterActivity(opAlwaysFailActivity)
-	ts.worker.RegisterActivity(opHeartbeatingActivity)
-	ts.worker.RegisterActivity(opHeartbeatFailIncrement)
+	w := ts.newWorker()
+	w.RegisterActivity(opSlowActivity)
+	w.RegisterActivity(opQuickActivity)
+	w.RegisterActivity(opEchoActivity)
+	w.RegisterActivity(opAlwaysFailActivity)
+	w.RegisterActivity(opHeartbeatingActivity)
+	w.RegisterActivity(opHeartbeatFailIncrement)
+	ts.startRegisteredWorker(w)
 
 	newID := func() string { return fmt.Sprintf("act-%v", uuid.NewString()) }
 
