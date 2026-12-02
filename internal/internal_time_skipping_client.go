@@ -280,7 +280,7 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 			}
 			// A poll window closed rather than the call failing, so try again.
 			if code := serviceerror.ToStatus(err).Code(); lapsed ||
-				code == codes.DeadlineExceeded || code == codes.Canceled {
+				code == codes.DeadlineExceeded {
 				continue
 			}
 			return FastForwardPollResult{}, err
