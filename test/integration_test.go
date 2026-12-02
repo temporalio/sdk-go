@@ -8423,7 +8423,9 @@ func (ts *IntegrationTestSuite) TestSendsCorrectMeteringData() {
 			}),
 		}
 	})
-	ts.startWorker()
+	w := worker.New(ts.client, ts.taskQueueName, worker.Options{})
+	ts.registerWorkflowsAndActivities(w)
+	ts.startRegisteredWorker(w)
 
 	wfOpts := ts.startWorkflowOptions("test-sends-correct-metering-data")
 	wfOpts.WorkflowTaskTimeout = 2 * time.Second
