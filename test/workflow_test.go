@@ -1046,11 +1046,6 @@ func (w *Workflows) ChildWorkflowAndParentCancel(ctx workflow.Context) error {
 		return err
 	}
 
-	cwo := workflow.ChildWorkflowOptions{
-		WorkflowRunTimeout: time.Second * 2,
-	}
-	ctx = workflow.WithChildOptions(ctx, cwo)
-
 	childWorkflowFuture := workflow.ExecuteChildWorkflow(ctx, w.childWorkflowWaitOnContextCancel)
 
 	var childWorkflowExecution workflow.Execution
@@ -2406,23 +2401,6 @@ func (w *Workflows) ActivityWaitForWorkerStop(ctx workflow.Context, timeout time
 	var s string
 	err := workflow.ExecuteActivity(ctx, "WaitForWorkerStop", timeout).Get(ctx, &s)
 	return s, err
-}
-
-func (w *Workflows) ActivityHeartbeatUntilSignal(ctx workflow.Context) error {
-	ch := workflow.GetSignalChannel(ctx, "cancel")
-	actCtx, actCancel := workflow.WithCancel(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 5 * time.Hour,
-		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
-		WaitForCancellation: true,
-		HeartbeatTimeout:    1 * time.Second,
-	}))
-	var a *Activities
-	actFut := workflow.ExecuteActivity(actCtx, a.HeartbeatUntilCanceled, 100*time.Millisecond)
-
-	// Wait for signal then cancel
-	ch.Receive(ctx, nil)
-	actCancel()
-	return actFut.Get(ctx, nil)
 }
 
 func (w *Workflows) CancelChildAndExecuteActivityRace(ctx workflow.Context) error {
@@ -3996,9 +3974,9 @@ var temporalOpDoubleStartActivityOp = temporalnexus.MustNewTemporalOperation(tem
 		}, (*Activities)(nil).EchoString, input)
 		var handlerErr *nexus.HandlerError
 		if !errors.As(secondErr, &handlerErr) ||
-			handlerErr.Type != nexus.HandlerErrorTypeBadRequest ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
 			!strings.Contains(handlerErr.Message, "only one async operation can be started per operation invocation") {
-			return first, fmt.Errorf("expected second activity start to return the async-start BAD_REQUEST, got %v", secondErr)
+			return first, fmt.Errorf("expected second activity start to return the async-start INTERNAL, got %v", secondErr)
 		}
 		return first, nil
 	},
@@ -4024,9 +4002,9 @@ var temporalOpDoubleSignalOp = temporalnexus.MustNewTemporalOperation(temporalne
 		secondErr := nc.GetWorkflowClient().SignalWorkflow(ctx, input+"-other", "", "my-signal", "second-"+input)
 		var handlerErr *nexus.HandlerError
 		if !errors.As(secondErr, &handlerErr) ||
-			handlerErr.Type != nexus.HandlerErrorTypeBadRequest ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
 			!strings.Contains(handlerErr.Message, "only one signal can be sent per Nexus operation invocation") {
-			return result, fmt.Errorf("expected second signal to return the one-signal BAD_REQUEST, got %v", secondErr)
+			return result, fmt.Errorf("expected second signal to return the one-signal INTERNAL, got %v", secondErr)
 		}
 		return result, nil
 	},
@@ -4799,7 +4777,6 @@ func (w *Workflows) register(worker worker.Worker) {
 	worker.RegisterWorkflow(w.ActivityRetryOnTimeout)
 	worker.RegisterWorkflow(w.ActivityRetryOptionsChange)
 	worker.RegisterWorkflow(w.ActivityWaitForWorkerStop)
-	worker.RegisterWorkflow(w.ActivityHeartbeatUntilSignal)
 	worker.RegisterWorkflow(w.ShutdownDuringActiveTimerActivityWorkflow)
 	worker.RegisterWorkflowWithOptions(
 		w.StickyCacheSharedWorkerLifecycle,

@@ -3,6 +3,7 @@ package internal
 // All code in this file is private to the package.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -147,6 +148,8 @@ type (
 		deadlockDetectionTimeout  time.Duration
 		capabilities              *workflowservice.GetSystemInfoResponse_Capabilities
 		namespaceWorker           *sharedNamespaceWorker
+		sdkName                   string
+		sdkVersion                string
 	}
 
 	activityCancellationCallbacks struct {
@@ -613,6 +616,8 @@ func newWorkflowTaskHandler(params workerExecutionParameters, ppMgr pressurePoin
 		deadlockDetectionTimeout:  params.DeadlockDetectionTimeout,
 		capabilities:              params.capabilities,
 		namespaceWorker:           params.namespaceWorker,
+		sdkName:                   cmp.Or(params.sdkName, SDKName),
+		sdkVersion:                cmp.Or(params.sdkVersion, SDKVersion),
 	}
 }
 
@@ -1181,13 +1186,13 @@ ProcessEvents:
 			taskMessages = append(taskMessages, admittedUpdates...)
 			msgs = indexMessagesByEventID(taskMessages)
 			taskMessages = []*protocolpb.Message{}
-			if eventHandler.sdkVersion != SDKVersion {
+			if eventHandler.sdkVersion != w.wth.sdkVersion {
 				eventHandler.sdkVersionUpdated = true
-				eventHandler.sdkVersion = SDKVersion
+				eventHandler.sdkVersion = w.wth.sdkVersion
 			}
-			if eventHandler.sdkName != SDKName {
+			if eventHandler.sdkName != w.wth.sdkName {
 				eventHandler.sdkNameUpdated = true
-				eventHandler.sdkName = SDKName
+				eventHandler.sdkName = w.wth.sdkName
 			}
 		}
 
@@ -2477,14 +2482,17 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 
 	// Heartbeat details are decoded with the propagated context and the rest of the
 	// task with the activity's, so their storage references are resolved separately.
+	// Cancellation is left to the activity, so a cancelled task is still reported as cancelled
+	// rather than as a failed retrieval.
+	visitCtx := context.WithoutCancel(canCtx)
 	var visitErr error
 	if details := t.GetHeartbeatDetails(); details != nil {
-		visitErr = visitProtoPayloads(canCtx, newInboundPayloadVisitor(dataConverter, ath.storageParams),
+		visitErr = visitProtoPayloads(visitCtx, newInboundPayloadVisitor(dataConverter, ath.storageParams),
 			details, ath.storageParams.MaxOperationsPerMessage())
 	}
 	if visitErr == nil {
 		activityDataConverter := converter.WithDataConverterSerializationContext(ath.dataConverter, activityContext)
-		visitErr = visitProtoPayloads(canCtx, newInboundPayloadVisitor(activityDataConverter, ath.storageParams),
+		visitErr = visitProtoPayloads(visitCtx, newInboundPayloadVisitor(activityDataConverter, ath.storageParams),
 			t, ath.storageParams.MaxOperationsPerMessage())
 	}
 	if visitErr != nil {

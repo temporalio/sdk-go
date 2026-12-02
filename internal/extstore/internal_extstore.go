@@ -35,7 +35,8 @@ type StorageParameters struct {
 	maxDriverOperations      int
 	driverOperationSemaphore *semaphore.Weighted
 
-	logger log.Logger
+	logger    log.Logger
+	namespace string
 }
 
 // WithOwnDriverOperationLimit returns a copy of p with its own MaxDriverOperations limit,
@@ -52,6 +53,13 @@ func (p StorageParameters) WithOwnDriverOperationLimit() StorageParameters {
 // WithLogger returns a copy of p that logs through logger.
 func (p StorageParameters) WithLogger(logger log.Logger) StorageParameters {
 	p.logger = logger
+	return p
+}
+
+// WithNamespace returns a copy of p that reports namespace to selectors and
+// drivers as the namespace performing the operation.
+func (p StorageParameters) WithNamespace(namespace string) StorageParameters {
+	p.namespace = namespace
 	return p
 }
 
@@ -397,11 +405,11 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	// Fan out to each driver concurrently. The errgroup context is used as the
 	// StorageDriverRetrieveContext so a failing driver cancels in-flight siblings.
-	// Intentionally creating an empty context so the retrieval path cannot use ambient
+	// The caller's values are withheld so the retrieval path cannot use ambient
 	// information for determing how to retrieve payloads. Drivers should only use information
 	// from the StorageDriverClaim to retrieve payloads.
 	messageSemaphore := messageSemaphoreFrom(ctx.Context, v.params)
-	eg, egCtx := errgroup.WithContext(context.Background())
+	eg, egCtx := errgroup.WithContext(withoutValues{ctx.Context})
 	limiters := make([]*semaphoreLimiter[StorageDriverClaim], len(driverOrder))
 	sizes := make([]int64, len(driverOrder))
 
@@ -447,6 +455,15 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 	return result, nil
 }
 
+// withoutValues keeps a context's cancellation and deadline but hides its values.
+type withoutValues struct {
+	context.Context
+}
+
+func (withoutValues) Value(any) any {
+	return nil
+}
+
 func NewExternalRetrievalVisitor(params StorageParameters) PayloadVisitor {
 	return &externalRetrievalVisitor{params: params}
 }
@@ -479,7 +496,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 
 	result := make([]*commonpb.Payload, len(payloads))
 	target := StorageTargetFromContext(ctx.Context)
-	selectCtx := StorageDriverSelectContext{Context: ctx.Context, Target: target}
+	selectCtx := StorageDriverSelectContext{Context: ctx.Context, Target: target, Namespace: v.params.namespace}
 
 	for i, p := range payloads {
 		if proto.Size(p) < v.params.payloadSizeThreshold {
@@ -529,7 +546,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 		externalCount += len(batch.payloads)
 		limiter := newLimiter[*commonpb.Payload](messageSemaphore, v.params)
 		limiters[i] = limiter
-		storeDrCtx := StorageDriverStoreContext{Context: egCtx, Target: target, Limiter: limiter}
+		storeDrCtx := StorageDriverStoreContext{Context: egCtx, Target: target, Namespace: v.params.namespace, Limiter: limiter}
 		eg.Go(func() error {
 			claims, err := callDriverStore(batch.driver, storeDrCtx, batch.payloads)
 			if err != nil {

@@ -1021,15 +1021,15 @@ type (
 		// NOTE: Experimental
 		WorkerHeartbeatInterval time.Duration
 
-		// SdkName overrides the SDK name reported in worker heartbeats. When empty,
+		// SdkName overrides the SDK name reported in worker heartbeats and workflow task completions. When empty,
 		// the built-in SDKName ("temporal-go") is used. This is intended for SDKs that
 		// embed the Go SDK to run another language (e.g. roadrunner-temporal for PHP),
-		// so heartbeats report the wrapping SDK instead of temporal-go.
+		// so the server records the wrapping SDK instead of temporal-go.
 		//
 		// NOTE: Experimental
 		SdkName string
 
-		// SdkVersion overrides the SDK version reported in worker heartbeats. When empty,
+		// SdkVersion overrides the SDK version reported in worker heartbeats and workflow task completions. When empty,
 		// the built-in SDKVersion is used. See SdkName.
 		//
 		// NOTE: Experimental
@@ -1345,6 +1345,14 @@ type (
 		// task processing when tasks are backed up in a queue.
 		Priority Priority
 
+		// TimeSkippingConfig - Optional per-workflow time skipping v2 configuration.
+		// If set, forwarded to the server on StartWorkflowExecution and enables the
+		// workflow's virtual clock behavior (fast-forward, propagation, session
+		// skip bounds).
+		//
+		// NOTE: Experimental
+		TimeSkippingConfig *TimeSkippingConfig
+
 		// responseInfo - Optional pointer to store information of StartWorkflowExecution response.
 		// Only settable by the SDK - e.g. [temporalnexus.workflowRunOperation].
 		responseInfo *startWorkflowResponseInfo
@@ -1382,6 +1390,8 @@ type (
 
 	withStartWorkflowOperationImpl struct {
 		input *ClientExecuteWorkflowInput
+		// idGenerated indicates that StartWorkflowOptions.ID was empty and the SDK generated one.
+		idGenerated bool
 		// flag to ensure the operation is only executed once
 		executed atomic.Bool
 		// doneCh is closed by withStartWorkflowOperationImpl.set() once workflowRun/err is available.
@@ -1737,6 +1747,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	if err != nil {
 		panic(fmt.Sprintf("invalid ExternalStorage options: %v", err))
 	}
+	storageParams = storageParams.WithNamespace(options.Namespace)
 
 	storageDriverTypes := collectStorageDriverTypes(options.ExternalStorage.Drivers)
 
@@ -2021,6 +2032,23 @@ func SetRequestIDOnNexusOperation(opts nexusTemporalOperationOptions, requestID 
 		return
 	}
 	opts.setRequestID(requestID)
+}
+
+// StartWorkflowOptionsFromWithStartOperation is an internal only method returning a pointer to the
+// start options held by a WithStartWorkflowOperation, so Nexus operations can set links and a
+// request ID on the start request of an update-with-start.
+func StartWorkflowOptionsFromWithStartOperation(op WithStartWorkflowOperation) (*StartWorkflowOptions, error) {
+	impl, ok := op.(*withStartWorkflowOperationImpl)
+	if !ok {
+		return nil, fmt.Errorf("%w: startOperation must be created by NewWithStartWorkflowOperation", errInvalidWithStartWorkflowOperation)
+	}
+	if impl.err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidWithStartWorkflowOperation, impl.err)
+	}
+	if impl.idGenerated {
+		return nil, fmt.Errorf("%w: StartWorkflowOptions.ID must be set", errInvalidWithStartWorkflowOperation)
+	}
+	return impl.input.Options, nil
 }
 
 // SetOnConflictOptionsOnStartWorkflowOptions is an internal only method for setting conflict

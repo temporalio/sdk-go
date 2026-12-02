@@ -58,6 +58,7 @@ const (
 	defaultGetHistoryTimeout       = 65 * time.Second
 	defaultGetSystemInfoTimeout    = 5 * time.Second
 	pollUpdateTimeout              = 60 * time.Second
+	pollTimeSkippingTimeout        = 60 * time.Second
 	maxListArchivedWorkflowTimeout = 3 * time.Minute
 )
 
@@ -378,7 +379,7 @@ func (wc *WorkflowClient) SignalWithStartWorkflow(ctx context.Context, workflowI
 }
 
 func (wc *WorkflowClient) NewWithStartWorkflowOperation(options StartWorkflowOptions, workflow any, args ...any) WithStartWorkflowOperation {
-	op := &withStartWorkflowOperationImpl{doneCh: make(chan struct{})}
+	op := &withStartWorkflowOperationImpl{doneCh: make(chan struct{}), idGenerated: options.ID == ""}
 	if options.WorkflowIDConflictPolicy == enumspb.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED {
 		op.err = errors.New("WorkflowIDConflictPolicy must be set in StartWorkflowOptions for update-with-start")
 		return op
@@ -1795,8 +1796,7 @@ func (wc *WorkflowClient) ensureInitialized(ctx context.Context) error {
 // ScheduleClient implements Client.ScheduleClient.
 func (wc *WorkflowClient) ScheduleClient() ScheduleClient {
 	return &scheduleClient{
-		workflowClient:         wc,
-		outboundPayloadVisitor: wc.newOutboundPayloadVisitor(),
+		workflowClient: wc,
 	}
 }
 
@@ -1860,6 +1860,14 @@ func (wc *WorkflowClient) newInboundPayloadVisitor(dc converter.DataConverter) P
 }
 
 func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
+	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(), wc.newPayloadLimitsCheckVisitor())
+}
+
+func (wc *WorkflowClient) newStoragePayloadVisitor() PayloadVisitor {
+	return extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger))
+}
+
+func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
 	payloadLimitVisitor, _ := newPayloadLimitsVisitor(wc.payloadWarningLimits, wc.logger)
 	return newCompositePayloadVisitor(
 		newOutboundStorageVisitor(wc.dataConverter, wc.storageParams.WithLogger(wc.logger)),
@@ -2267,6 +2275,7 @@ func (w *workflowClientInterceptor) createStartWorkflowRequest(
 		OnConflictOptions:                   in.Options.onConflictOptions.ToProto(),
 		Priority:                            ConvertToPBPriority(in.Options.Priority),
 		PropagatedNexusSerializationContext: propagatedNexusSerializationContextFromGoContext(ctx),
+		TimeSkippingConfig:                  in.Options.TimeSkippingConfig.toProto(),
 	}
 
 	startRequest.UserMetadata, err = BuildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
@@ -2441,6 +2450,10 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 		return nil, err
 	}
 
+	if responseInfo := updateInput.responseInfo; responseInfo != nil {
+		responseInfo.Link = updateResp.GetLink()
+	}
+
 	handle, err := w.updateHandleFromResponse(ctx, updateReq.WaitPolicy.LifecycleStage, updateResp)
 	if err != nil {
 		return nil, err
@@ -2593,6 +2606,9 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 	updateContext := serializationContextFor(wfCtx, updateResp.GetPropagatedNexusSerializationContext())
 	updateDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, updateContext)
 	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(updateDC), updateResp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 	return updateResp, nil
@@ -2731,6 +2747,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		Header:                   header,
 		VersioningOverride:       VersioningOverrideToProto(in.Options.VersioningOverride),
 		Priority:                 ConvertToPBPriority(in.Options.Priority),
+		TimeSkippingConfig:       in.Options.TimeSkippingConfig.toProto(),
 	}
 
 	// If this signalWithStart was issued from inside a Nexus operation handler, forward the inbound
@@ -3084,6 +3101,9 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 	updateContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
 	updateDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, updateContext)
 	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(updateDC), resp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 
@@ -3232,6 +3252,9 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 		serializationContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
 		pollDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext)
 		if err := visitProtoPayloads(parentCtx, w.client.newInboundPayloadVisitor(pollDC), resp, 0); err != nil {
+			if parentCtx.Err() != nil {
+				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+			}
 			return nil, err
 		}
 
