@@ -269,8 +269,8 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 	if err != nil {
 		return err
 	}
-	// Captured before DoUpdate, which may change the described action in place.
-	described := newDescribedScheduleAction(describeResponse.GetSchedule().GetAction(), scheduleDescription.Schedule.Action)
+	// Taken before DoUpdate, which may change the described action in place.
+	snapshot := newScheduleActionSnapshot(describeResponse.GetSchedule().GetAction(), scheduleDescription.Schedule.Action)
 	newSchedule, err := options.DoUpdate(ScheduleUpdateInput{
 		Description: *scheduleDescription,
 	})
@@ -280,7 +280,7 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 		}
 		return err
 	}
-	newSchedulePB, retained, err := convertToPBSchedule(ctx, scheduleHandle.client, newSchedule.Schedule, described)
+	newSchedulePB, reuse, err := convertToPBSchedule(ctx, scheduleHandle.client, newSchedule.Schedule, snapshot)
 	if err != nil {
 		return err
 	}
@@ -310,13 +310,13 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 		WorkflowType: newSchedulePB.GetAction().GetStartWorkflow().GetWorkflowType().GetName(),
 	})
 
-	// Retained payloads went through storage when they were first sent, so they are restored only
-	// after the update's own payloads have been stored.
+	// Payloads to reuse were stored when they were first sent, so they are restored only after the
+	// update's own payloads have been stored.
 	if err := visitProtoPayloads(storeCtx, scheduleHandle.client.newStoragePayloadVisitor(), updateRequest, 0); err != nil {
 		return err
 	}
 	if newSchedulePB != nil {
-		retained.restore(newSchedulePB.Action)
+		reuse.restore(newSchedulePB.Action)
 	}
 	if err := visitProtoPayloads(ctx, scheduleHandle.client.newPayloadLimitsCheckVisitor(), updateRequest, 0); err != nil {
 		return err
@@ -548,12 +548,12 @@ func convertToPBSchedule(
 	ctx context.Context,
 	client *WorkflowClient,
 	schedule *Schedule,
-	described *describedScheduleAction,
-) (*schedulepb.Schedule, *retainedPayloads, error) {
+	snapshot *scheduleActionSnapshot,
+) (*schedulepb.Schedule, *payloadsToReuse, error) {
 	if schedule == nil {
 		return nil, nil, nil
 	}
-	action, retained, err := convertToPBScheduleAction(ctx, client, schedule.Action, described)
+	action, reuse, err := convertToPBScheduleAction(ctx, client, schedule.Action, snapshot)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -578,7 +578,7 @@ func convertToPBSchedule(
 			LimitedActions:   schedule.State.LimitedActions,
 			RemainingActions: int64(schedule.State.RemainingActions),
 		},
-	}, retained, nil
+	}, reuse, nil
 }
 
 func convertFromPBScheduleListEntry(schedule *schedulepb.ScheduleListEntry) *ScheduleListEntry {
@@ -610,8 +610,8 @@ func convertToPBScheduleAction(
 	ctx context.Context,
 	client *WorkflowClient,
 	scheduleAction ScheduleAction,
-	described *describedScheduleAction,
-) (*schedulepb.ScheduleAction, *retainedPayloads, error) {
+	snapshot *scheduleActionSnapshot,
+) (*schedulepb.ScheduleAction, *payloadsToReuse, error) {
 	switch action := scheduleAction.(type) {
 	case *ScheduleWorkflowAction:
 		// Apply defaults to a copy so callers can reuse the action.
@@ -639,14 +639,14 @@ func convertToPBScheduleAction(
 		if err != nil {
 			return nil, nil, err
 		}
-		retained := &retainedPayloads{}
+		reuse := &payloadsToReuse{}
 		// Encode workflow inputs that may already be encoded
-		input, err := encodeScheduleWorklowArgs(dataConverter, action.Args, described, retained)
+		input, err := encodeScheduleWorklowArgs(dataConverter, action.Args, snapshot, reuse)
 		if err != nil {
 			return nil, nil, err
 		}
 		// Encode workflow memos that may already be encoded
-		memo, err := encodeScheduleWorkflowMemo(dataConverter, action.Memo, described, retained)
+		memo, err := encodeScheduleWorkflowMemo(dataConverter, action.Memo, snapshot, reuse)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -671,7 +671,7 @@ func convertToPBScheduleAction(
 			return nil, nil, err
 		}
 
-		userMetadata, err := buildScheduleUserMetadata(action.ID, action.StaticSummary, action.StaticDetails, described, dataConverter, retained)
+		userMetadata, err := buildScheduleUserMetadata(action.ID, action.StaticSummary, action.StaticDetails, snapshot, dataConverter, reuse)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -695,7 +695,7 @@ func convertToPBScheduleAction(
 					Priority:                 ConvertToPBPriority(action.Priority),
 				},
 			},
-		}, retained, nil
+		}, reuse, nil
 	default:
 		// TODO maybe just panic instead?
 		return nil, nil, fmt.Errorf("could not parse ScheduleAction")
@@ -897,15 +897,15 @@ func convertFromPBScheduleActionResultList(aa []*schedulepb.ScheduleActionResult
 	return recentActions
 }
 
-// retainedPayloads are the described payloads an update sends back unchanged. They are left out of
-// the built action until restore, so that the update's store pass doesn't store them again.
-type retainedPayloads struct {
+// payloadsToReuse are the stored payloads an update sends back unchanged. They are left out of the
+// built action until restore, so that the update's store pass doesn't store them again.
+type payloadsToReuse struct {
 	args             map[int]*commonpb.Payload
 	memo             map[string]*commonpb.Payload
 	summary, details *commonpb.Payload
 }
 
-func (r *retainedPayloads) restore(action *schedulepb.ScheduleAction) {
+func (r *payloadsToReuse) restore(action *schedulepb.ScheduleAction) {
 	workflow := action.GetStartWorkflow()
 	if r == nil || workflow == nil {
 		return
@@ -914,8 +914,8 @@ func (r *retainedPayloads) restore(action *schedulepb.ScheduleAction) {
 		encoded := workflow.GetInput().GetPayloads()
 		payloads := make([]*commonpb.Payload, len(encoded)+len(r.args))
 		for i := range payloads {
-			if retained, ok := r.args[i]; ok {
-				payloads[i] = retained
+			if reused, ok := r.args[i]; ok {
+				payloads[i] = reused
 			} else {
 				payloads[i], encoded = encoded[0], encoded[1:]
 			}
@@ -938,10 +938,10 @@ func (r *retainedPayloads) restore(action *schedulepb.ScheduleAction) {
 	}
 }
 
-// describedScheduleAction holds the storage references in the start-workflow action a schedule
+// scheduleActionSnapshot holds the storage references in the start-workflow action a schedule
 // update started from. Storing a reference again would wrap it in a second reference, whereas an
 // inline payload goes through the update's store pass, which offloads it if it is too large.
-type describedScheduleAction struct {
+type scheduleActionSnapshot struct {
 	args                           []*commonpb.Payload
 	memo                           []*commonpb.Payload
 	workflowID                     string
@@ -949,7 +949,7 @@ type describedScheduleAction struct {
 	summaryPayload, detailsPayload *commonpb.Payload
 }
 
-func newDescribedScheduleAction(pb *schedulepb.ScheduleAction, action ScheduleAction) *describedScheduleAction {
+func newScheduleActionSnapshot(pb *schedulepb.ScheduleAction, action ScheduleAction) *scheduleActionSnapshot {
 	workflowAction, ok := action.(*ScheduleWorkflowAction)
 	workflow := pb.GetStartWorkflow()
 	if !ok || workflow == nil {
@@ -967,36 +967,36 @@ func newDescribedScheduleAction(pb *schedulepb.ScheduleAction, action ScheduleAc
 			memo = append(memo, proto.Clone(p).(*commonpb.Payload))
 		}
 	}
-	described := &describedScheduleAction{
+	snapshot := &scheduleActionSnapshot{
 		args:       args,
 		memo:       memo,
 		workflowID: workflow.GetWorkflowId(),
 	}
 	if p := workflow.GetUserMetadata().GetSummary(); extstore.IsStorageReference(p) {
-		described.summary, described.summaryPayload = workflowAction.StaticSummary, p
+		snapshot.summary, snapshot.summaryPayload = workflowAction.StaticSummary, p
 	}
 	if p := workflow.GetUserMetadata().GetDetails(); extstore.IsStorageReference(p) {
-		described.details, described.detailsPayload = workflowAction.StaticDetails, p
+		snapshot.details, snapshot.detailsPayload = workflowAction.StaticDetails, p
 	}
-	return described
+	return snapshot
 }
 
-// An unchanged summary or details goes back as the payload it was described from. The payload was
-// encoded for the described workflow ID, so it is encoded again when the ID changes.
 func buildScheduleUserMetadata(
 	workflowID string,
 	summary string,
 	details string,
-	described *describedScheduleAction,
+	snapshot *scheduleActionSnapshot,
 	dc converter.DataConverter,
-	retained *retainedPayloads,
+	reuse *payloadsToReuse,
 ) (*sdk.UserMetadata, error) {
-	if described != nil && described.workflowID == workflowID {
-		if summary != "" && described.summaryPayload != nil && summary == described.summary {
-			retained.summary, summary = described.summaryPayload, ""
+	// A stored summary or details was encoded for the snapshot's workflow ID, so it can only be sent
+	// back unchanged if the ID is the same.
+	if snapshot != nil && snapshot.workflowID == workflowID {
+		if summary != "" && snapshot.summaryPayload != nil && summary == snapshot.summary {
+			reuse.summary, summary = snapshot.summaryPayload, ""
 		}
-		if details != "" && described.detailsPayload != nil && details == described.details {
-			retained.details, details = described.detailsPayload, ""
+		if details != "" && snapshot.detailsPayload != nil && details == snapshot.details {
+			reuse.details, details = snapshot.detailsPayload, ""
 		}
 	}
 	return BuildUserMetadata(summary, details, dc)
@@ -1022,10 +1022,10 @@ func decodeScheduleUserMetadataValue(
 	return value, nil
 }
 
-// An already encoded payload is only known to have been stored if it was described as a reference.
+// An already encoded payload is only known to have been stored if it is a reference in the snapshot.
 func containsEqualPayload(payloads []*commonpb.Payload, p *commonpb.Payload) bool {
-	for _, described := range payloads {
-		if proto.Equal(described, p) {
+	for _, existing := range payloads {
+		if proto.Equal(existing, p) {
 			return true
 		}
 	}
@@ -1035,17 +1035,17 @@ func containsEqualPayload(payloads []*commonpb.Payload, p *commonpb.Payload) boo
 func encodeScheduleWorklowArgs(
 	dc converter.DataConverter,
 	args []any,
-	described *describedScheduleAction,
-	retained *retainedPayloads,
+	snapshot *scheduleActionSnapshot,
+	reuse *payloadsToReuse,
 ) (*commonpb.Payloads, error) {
 	payloads := make([]*commonpb.Payload, 0, len(args))
 	for i, arg := range args {
 		enc, ok := arg.(*commonpb.Payload)
-		if ok && described != nil && containsEqualPayload(described.args, enc) {
-			if retained.args == nil {
-				retained.args = map[int]*commonpb.Payload{}
+		if ok && snapshot != nil && containsEqualPayload(snapshot.args, enc) {
+			if reuse.args == nil {
+				reuse.args = map[int]*commonpb.Payload{}
 			}
-			retained.args[i] = enc
+			reuse.args[i] = enc
 		} else if ok {
 			payloads = append(payloads, enc)
 		} else {
@@ -1064,8 +1064,8 @@ func encodeScheduleWorklowArgs(
 func encodeScheduleWorkflowMemo(
 	dc converter.DataConverter,
 	input map[string]any,
-	described *describedScheduleAction,
-	retained *retainedPayloads,
+	snapshot *scheduleActionSnapshot,
+	reuse *payloadsToReuse,
 ) (*commonpb.Memo, error) {
 	if input == nil {
 		return nil, nil
@@ -1078,11 +1078,11 @@ func encodeScheduleWorkflowMemo(
 
 	for k, v := range input {
 		enc, ok := v.(*commonpb.Payload)
-		if ok && described != nil && containsEqualPayload(described.memo, enc) {
-			if retained.memo == nil {
-				retained.memo = map[string]*commonpb.Payload{}
+		if ok && snapshot != nil && containsEqualPayload(snapshot.memo, enc) {
+			if reuse.memo == nil {
+				reuse.memo = map[string]*commonpb.Payload{}
 			}
-			retained.memo[k] = enc
+			reuse.memo[k] = enc
 		} else if ok {
 			memo[k] = enc
 		} else {

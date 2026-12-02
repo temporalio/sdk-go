@@ -1105,10 +1105,10 @@ func (s *ExternalStorageTestSuite) TestTargetContext_UpdateSchedule() {
 
 func (s *ExternalStorageTestSuite) createStoredSchedule(ctx context.Context) client.ScheduleHandle {
 	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
-		ID:   "ext-retained-schedule-" + uuid.NewString(),
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
 		Spec: client.ScheduleSpec{},
 		Action: &client.ScheduleWorkflowAction{
-			ID:                  "ext-retained-schedule-wf-" + uuid.NewString(),
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
 			Workflow:            extStoreTargetWorkflow,
 			Args:                []any{oversized(72)},
 			Memo:                map[string]any{"memo": oversized(72)},
@@ -1122,7 +1122,7 @@ func (s *ExternalStorageTestSuite) createStoredSchedule(ctx context.Context) cli
 	return handle
 }
 
-func (s *ExternalStorageTestSuite) TestScheduleUpdate_RetainedPayloadsNotStoredAgain() {
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_ReusedPayloadsNotStoredAgain() {
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1182,10 +1182,10 @@ func (s *ExternalStorageTestSuite) TestScheduleUpdate_ChangedArgsAndMemoStoredIn
 	defer cancel()
 
 	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
-		ID:   "ext-retained-schedule-" + uuid.NewString(),
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
 		Spec: client.ScheduleSpec{},
 		Action: &client.ScheduleWorkflowAction{
-			ID:                  "ext-retained-schedule-wf-" + uuid.NewString(),
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
 			Workflow:            "extStoreTargetWorkflow",
 			Args:                []any{oversized(72), "small"},
 			Memo:                map[string]any{"kept": oversized(72)},
@@ -1257,10 +1257,10 @@ func (s *ExternalStorageTestSuite) TestScheduleUpdate_StoredArgsWithoutStorage()
 	defer cancel()
 
 	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
-		ID:   "ext-retained-schedule-" + uuid.NewString(),
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
 		Spec: client.ScheduleSpec{},
 		Action: &client.ScheduleWorkflowAction{
-			ID:                  "ext-retained-schedule-wf-" + uuid.NewString(),
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
 			Workflow:            extStoreTargetWorkflow,
 			Args:                []any{oversized(72)},
 			TaskQueue:           s.taskQueueName,
@@ -1298,10 +1298,10 @@ func (s *ExternalStorageTestSuite) TestScheduleUpdate_InlinePayloadsStored() {
 	s.NoError(err)
 	defer noStorageClient.Close()
 	handle, err := noStorageClient.ScheduleClient().Create(ctx, client.ScheduleOptions{
-		ID:   "ext-retained-schedule-" + uuid.NewString(),
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
 		Spec: client.ScheduleSpec{},
 		Action: &client.ScheduleWorkflowAction{
-			ID:                  "ext-retained-schedule-wf-" + uuid.NewString(),
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
 			Workflow:            extStoreTargetWorkflow,
 			Args:                []any{oversized(72)},
 			Memo:                map[string]any{"memo": oversized(72)},
