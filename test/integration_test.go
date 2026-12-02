@@ -785,9 +785,10 @@ func (ts *IntegrationTestSuite) TestActivityRetryOptionsChange() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnStartToCloseTimeout() {
+	ts.T().Skip("temporal server 1.26.2 has a bug reporting activity failures")
+
 	ts.startWorker()
 
-	ts.T().Skip("temporal server 1.26.2 has a bug reporting activity failures")
 	var expected []string
 	err := ts.executeWorkflow(
 		"test-activity-retry-on-start2close-timeout",
@@ -1081,9 +1082,10 @@ func (ts *IntegrationTestSuite) TestWorkflowLocalVar() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewCarryOver() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	var result string
 	startOptions := ts.startWorkflowOptions("test-continueasnew-carryover")
 	startOptions.Memo = map[string]any{
@@ -1101,9 +1103,10 @@ func (ts *IntegrationTestSuite) TestContinueAsNewCarryOver() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewOmitsUnsetSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	var result string
 	stringKey := temporal.NewSearchAttributeKeyString("CustomStringField")
 	keywordKey := temporal.NewSearchAttributeKeyKeyword("CustomKeywordField")
@@ -1673,9 +1676,10 @@ func (ts *IntegrationTestSuite) TestChildWFRetryOnTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithMemoAndSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	var result string
 	err := ts.executeWorkflow("test-childwf-success-memo-searchAttr", ts.workflows.ChildWorkflowSuccess, &result)
 	ts.NoError(err)
@@ -1720,8 +1724,6 @@ func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyAbandon() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityCancelUsingReplay() {
-	ts.startWorker()
-
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(ts.workflows.ActivityCancelRepro, workflow.RegisterOptions{DisableAlreadyRegisteredCheck: true})
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "fixtures/activity.cancel.sm.repro.json")
@@ -1774,12 +1776,12 @@ func (ts *IntegrationTestSuite) TestCancelTimerViaDeferAfterWFTFailure() {
 }
 
 func (ts *IntegrationTestSuite) TestAwaitWithTimeoutCancelTimerOnCondition() {
-	ts.startWorker()
-
 	// TODO: Remove this skip when SDKFlagCancelAwaitTimerOnCondition is enabled by default.
 	// This test verifies the timer cancellation behavior when the flag is ON.
 	// Currently the flag is OFF by default to allow a gradual rollout.
 	ts.T().Skip("SDKFlagCancelAwaitTimerOnCondition is disabled by default. Enable this test when the flag is enabled by default.")
+
+	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -1898,8 +1900,6 @@ func (ts *IntegrationTestSuite) TestAwaitWithTimeoutConditionAlreadyTrue() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity_Replay() {
-	ts.startWorker()
-
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(ts.workflows.CancelTimerAfterActivity, workflow.RegisterOptions{DisableAlreadyRegisteredCheck: true})
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "replaytests/cancel-timer-after-activity.json")
@@ -2088,8 +2088,6 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivities() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivitiesUsingReplay() {
-	ts.startWorker()
-
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(ts.workflows.WorkflowWithParallelLocalActivities, workflow.RegisterOptions{DisableAlreadyRegisteredCheck: true})
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "replaytests/parallel-local-activities.json")
@@ -2120,8 +2118,6 @@ func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel_Replay() {
-	ts.startWorker()
-
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(ts.workflows.WorkflowWithLocalActivityStartWhenTimerCancel, workflow.RegisterOptions{DisableAlreadyRegisteredCheck: true})
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "replaytests/activity-same-time-as-cancel.json")
@@ -2147,9 +2143,8 @@ func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesPartialPolic
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelLongLocalActivityAndHeartbeat() {
-	ts.startWorker()
-
 	if ts.config.maxWorkflowCacheSize > 0 {
+		ts.startWorker()
 		ts.NoError(ts.executeWorkflow("test-wf-parallel-long-local-activities-and-heartbeat", ts.workflows.WorkflowWithParallelLongLocalActivityAndHeartbeat, nil))
 	}
 }
@@ -2184,8 +2179,6 @@ func (ts *IntegrationTestSuite) TestActivityTimeoutsWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffectsUsingReplay() {
-	ts.startWorker()
-
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflowWithOptions(ts.workflows.WorkflowWithParallelSideEffects, workflow.RegisterOptions{DisableAlreadyRegisteredCheck: true})
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "replaytests/parallel-side-effect.json")
@@ -2199,9 +2192,10 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelMutableSideEffects() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	options := ts.startWorkflowOptions("test-wf-typed-search-attributes")
 	// Need to disable eager workflow start until https://github.com/temporalio/temporal/pull/5124 fixed
 	options.EnableEagerStart = false
@@ -2213,9 +2207,10 @@ func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	wfID := "test-signal-with-start-wf-typed-search-attributes"
 	options := ts.startWorkflowOptions(wfID)
 	// Need to disable eager workflow start until https://github.com/temporalio/temporal/pull/5124 fixed
@@ -2235,9 +2230,10 @@ func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowTypedSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	options := ts.startWorkflowOptions("test-child-wf-typed-search-attributes")
 	// Need to disable eager workflow start until https://github.com/temporalio/temporal/pull/5124 fixed
 	options.EnableEagerStart = false
@@ -3777,11 +3773,12 @@ func (ts *IntegrationTestSuite) TestInterceptorStartWithSignal() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorStandaloneActivity() {
-	ts.startWorkerWithCallRecorder()
-
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startWorkerWithCallRecorder()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -3875,12 +3872,13 @@ func (ts *IntegrationTestSuite) TestInterceptorStandaloneActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestStandaloneActivityTracing() {
-	ts.startOpenTelemetryClient(opentelemetry.TracerOptions{})
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startOpenTelemetryClient(opentelemetry.TracerOptions{})
+	ts.startWorker()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -3935,14 +3933,15 @@ func (ts *IntegrationTestSuite) TestStandaloneActivityTracing() {
 // TestStandaloneActivityStartLinks verifies that a stand-alone activity started from a stand-alone
 // Nexus operation handler carries a link back to the Nexus operation on its start request.
 func (ts *IntegrationTestSuite) TestStandaloneActivityStartLinks() {
-	w := ts.newWorker()
-	ts.registerStandaloneNexusOperations(w)
-	ts.startRegisteredWorker(w)
-
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "standalone activity test creates a Nexus endpoint through Operator Service")
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	w := ts.newWorker()
+	ts.registerStandaloneNexusOperations(w)
+	ts.startRegisteredWorker(w)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6233,14 +6232,10 @@ func (ts *IntegrationTestSuite) TestLargeHistoryReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkerFatalErrorOnRun() {
-	ts.startWorker()
-
 	ts.testWorkerFatalError(true)
 }
 
 func (ts *IntegrationTestSuite) TestWorkerFatalErrorOnStart() {
-	ts.startWorker()
-
 	ts.testWorkerFatalError(false)
 }
 
@@ -6586,9 +6581,10 @@ func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestDeterminismUpsertSearchAttributesConditional() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6950,9 +6946,10 @@ func (ts *IntegrationTestSuite) TestHeartbeatThrottleDisabled() {
 }
 
 func (ts *IntegrationTestSuite) TestUpsertMemoFromNil() {
+	ts.T().Skip("temporal server 1.18.0 has a bug")
+
 	ts.startWorker()
 
-	ts.T().Skip("temporal server 1.18.0 has a bug")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -7005,9 +7002,10 @@ func (ts *IntegrationTestSuite) TestUpsertMemoFromNil() {
 }
 
 func (ts *IntegrationTestSuite) TestUpsertMemoFromEmptyMap() {
+	ts.T().Skip("temporal server 1.18.0 has a bug")
+
 	ts.startWorker()
 
-	ts.T().Skip("temporal server 1.18.0 has a bug")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -7061,9 +7059,10 @@ func (ts *IntegrationTestSuite) TestUpsertMemoFromEmptyMap() {
 }
 
 func (ts *IntegrationTestSuite) TestUpsertMemoWithExistingMemo() {
+	ts.T().Skip("temporal server 1.18.0 has a bug")
+
 	ts.startWorker()
 
-	ts.T().Skip("temporal server 1.18.0 has a bug")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -7130,7 +7129,7 @@ func (ts *IntegrationTestSuite) createBasicScheduleWorkflowAction(ID string, wor
 }
 
 func (ts *IntegrationTestSuite) TestScheduleCreate() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -7191,9 +7190,10 @@ func (ts *IntegrationTestSuite) TestScheduleTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleWorkflowActionTypedSearchAttributes() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scheduleID := "test-schedule-typed-search-attributes"
@@ -7266,7 +7266,7 @@ func (ts *IntegrationTestSuite) TestScheduleWorkflowActionTypedSearchAttributes(
 }
 
 func (ts *IntegrationTestSuite) TestScheduleCalendarDefault() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -7322,7 +7322,7 @@ func (ts *IntegrationTestSuite) TestScheduleCalendarDefault() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleCreateDuplicate() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -7566,7 +7566,7 @@ func (ts *IntegrationTestSuite) TestScheduleDescribeSpecCron() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleDescribeState() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -7642,7 +7642,7 @@ func (ts *IntegrationTestSuite) TestScheduleDescribeState() {
 }
 
 func (ts *IntegrationTestSuite) TestSchedulePause() {
-	ts.startWorker()
+	ts.startClient()
 
 	verifyState := func(ctx context.Context, handle client.ScheduleHandle, paused bool, note string) {
 		description, err := handle.Describe(ctx)
@@ -7843,9 +7843,10 @@ func (ts *IntegrationTestSuite) TestScheduleBackfill() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleList() {
-	ts.startWorker()
-
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
+	ts.startClient()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -7917,9 +7918,10 @@ func (ts *IntegrationTestSuite) TestScheduleList() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdate() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Create a paused workflow
@@ -8085,7 +8087,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateCancelUpdate() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8130,7 +8132,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdateCancelUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateError() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8157,7 +8159,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdateError() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateNewAction() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8202,7 +8204,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdateNewAction() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateAction() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8247,7 +8249,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdateAction() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateActionParameter() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8306,7 +8308,7 @@ func (ts *IntegrationTestSuite) TestScheduleUpdateActionParameter() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleUpdateWorkflowActionMemo() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8444,7 +8446,7 @@ func (ts *IntegrationTestSuite) TestNondeterministicUpdateRegistertion() {
 }
 
 func (ts *IntegrationTestSuite) TestRequestFailureMetric() {
-	ts.startWorker()
+	ts.startClient()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -8575,11 +8577,12 @@ func (ts *IntegrationTestSuite) TestUserMetadata() {
 }
 
 func (ts *IntegrationTestSuite) TestTaskQueuePriority() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_PRIORITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startWorker()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -9280,8 +9283,6 @@ func (ts *IntegrationTestSuite) TestWorkflowTaskFailureMetric_BenignHandling() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityFailureMetric_BenignHandling() {
-	ts.startWorker()
-
 	actWithAppErr := func(ctx context.Context, isBenign bool) error {
 		if isBenign {
 			return temporal.NewApplicationErrorWithOptions("Benign act failure", "",
@@ -9773,11 +9774,11 @@ func (ts *IntegrationTestSuite) TestShutdownDuringActiveTimerActivityWorkflows()
 }
 
 func (ts *IntegrationTestSuite) TestStickyCacheSharedWorkerLifecycle() {
-	ts.startWorker()
-
 	if os.Getenv("WORKFLOW_CACHE_SIZE") == "0" {
 		ts.T().Skip("sticky cache is disabled")
 	}
+
+	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -9996,9 +9997,9 @@ func (ts *IntegrationTestSuite) TestMutableSideEffectSummary() {
 }
 
 func (ts *IntegrationTestSuite) TestGrpcMessageTooLarge() {
-	ts.startWorker()
-
 	ts.T().Skip("temporal server 1.30 has different behavior") // see https://github.com/temporalio/temporal/pull/8610
+
+	ts.startWorker()
 
 	assertGrpcErrorInHistory := func(ctx context.Context, run client.WorkflowRun) {
 		iter := ts.client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -10614,11 +10615,12 @@ func (ts *IntegrationTestSuite) TestSimplePluginDoNothing() {
 }
 
 func (ts *IntegrationTestSuite) TestExecuteActivitySuite() {
-	ts.startWorker()
-
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startWorker()
+
 	makeOptions := func() client.StartActivityOptions {
 		return client.StartActivityOptions{
 			ID:                     uuid.NewString(),
@@ -11070,14 +11072,14 @@ func (ts *IntegrationTestSuite) TestPayloadSizeWarningDefaultSize() {
 }
 
 func (ts *IntegrationTestSuite) TestExecuteNexusOperationSuite() {
-	w := ts.newWorker()
-	ts.registerStandaloneNexusOperations(w)
-	ts.startRegisteredWorker(w)
-
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "standalone Nexus tests create namespace endpoints through Operator Service")
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	w := ts.newWorker()
+	ts.registerStandaloneNexusOperations(w)
+	ts.startRegisteredWorker(w)
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -11421,9 +11423,10 @@ func (ts *IntegrationTestSuite) TestExecuteNexusOperationSuite() {
 }
 
 func (ts *IntegrationTestSuite) TestTemporalOperationSuite() {
+	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Temporal-backed Nexus tests create namespace endpoints through Operator Service")
+
 	ts.startWorker()
 
-	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Temporal-backed Nexus tests create namespace endpoints through Operator Service")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -11562,9 +11565,9 @@ func (ts *IntegrationTestSuite) TestTemporalOperationSuite() {
 // TIMEOUT_TYPE_HEARTBEAT branch builds the terminal failure via createHeartbeatTimeoutFailure()
 // without copying a.LastHeartbeat.Details into TimeoutFailureInfo.LastHeartbeatDetails.
 func (ts *IntegrationTestSuite) TestStandaloneActivityHeartbeatDetailsRegression() {
-	ts.startWorker()
-
 	ts.T().Skip("NEXUS-400: server does not surface LastHeartbeatDetails on stand-alone activity heartbeat timeouts (chasm/lib/activity/statemachine.go TIMEOUT_TYPE_HEARTBEAT branch)")
+
+	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -11606,12 +11609,12 @@ func (ts *IntegrationTestSuite) TestStandaloneActivityHeartbeatDetailsRegression
 // and sync operations) so the failure/timeout/retry surface for activity-backed operations
 // can grow without bloating the workflow-backed table.
 func (ts *IntegrationTestSuite) TestActivityBackedNexusOperationSuite() {
-	ts.startWorker()
-
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "activity-backed Nexus tests create namespace endpoints through Operator Service")
 	if os.Getenv("DISABLE_ACTIVITY_BACKED_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
