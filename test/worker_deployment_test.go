@@ -658,6 +658,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 	// 2) started with no options to use SetCurrent ("1.0")
 
 	worker1 := worker.New(ts.client, ts.taskQueueName, worker.Options{
+		Identity: "pinned-override-worker-" + v1.BuildID,
 		DeploymentOptions: worker.DeploymentOptions{
 			UseVersioning: true,
 			Version:       v1,
@@ -679,6 +680,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 	defer worker1.Stop()
 
 	worker2 := worker.New(ts.client, ts.taskQueueName, worker.Options{
+		Identity: "pinned-override-worker-" + v2.BuildID,
 		DeploymentOptions: worker.DeploymentOptions{
 			UseVersioning: true,
 			Version:       v2,
