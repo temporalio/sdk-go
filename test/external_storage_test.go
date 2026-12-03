@@ -2142,6 +2142,16 @@ func (s *ExternalStorageTestSuite) TestAmbientNamespace() {
 	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
 	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 
-	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	// Neither does a completion addressed only by task token.
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, oversized(72), nil))
+	storeCtxs = s.driver.getStoreContexts()
+	selectCtxs = selector.getAndReset()
+	s.Len(storeCtxs, 1)
+	s.Len(selectCtxs, 1)
+	s.Nil(storeCtxs[0].Target)
+	s.Nil(selectCtxs[0].Target)
+	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
+	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 	s.NoError(run.Get(ctx, nil))
 }

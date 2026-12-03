@@ -589,11 +589,16 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 		data, opts.Err, dataConverter, failureConverter, wc.namespace, cancelAllowed, nil, nil, nil,
 		opts.WorkflowID, "")
 	if msg, ok := request.(proto.Message); ok {
-		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
-			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
-			WorkflowID:   opts.WorkflowID,
-			WorkflowType: opts.WorkflowType,
-		})
+		// A task token alone doesn't identify the activity, so the result is left
+		// untargeted unless the caller names the workflow.
+		storeCtx := ctx
+		if opts.WorkflowID != "" {
+			storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+				Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+				WorkflowID:   opts.WorkflowID,
+				WorkflowType: opts.WorkflowType,
+			})
+		}
 		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
 			return err
 		}
@@ -761,11 +766,16 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
 		ResourceId: getWorkflowResourceId(opts.WorkflowID),
 	}
-	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
-		Namespace:    cmp.Or(opts.Namespace, wc.namespace),
-		WorkflowID:   opts.WorkflowID,
-		WorkflowType: opts.WorkflowType,
-	})
+	// A task token alone doesn't identify the activity, so the details are left
+	// untargeted unless the caller names the workflow.
+	storeCtx := ctx
+	if opts.WorkflowID != "" {
+		storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+			WorkflowID:   opts.WorkflowID,
+			WorkflowType: opts.WorkflowType,
+		})
+	}
 	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
 		return err
 	}
