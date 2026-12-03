@@ -1,0 +1,1 @@
+**Experimental**: `timeskipping.FastForwardWorkflow`, `timeskipping.PollWorkflowFastForward`, `FastForwardSchedule` and `PollScheduleFastForward` now return a `timeskipping.FastForwardInterruptedError` when the workflow or schedule ends before the fast-forward reaches its target time, instead of reporting it in `FailedReason`.
