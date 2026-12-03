@@ -95,9 +95,10 @@ func timeSkippingFastForwardInfoFromProto(p *commonpb.TimeSkippingFastForwardInf
 // With a Duration: bounded — sends a [TimeSkippingConfig] carrying a fresh
 // [FastForwardConfig] and long-polls PollWorkflowExecutionTimeSkipping for
 // completion. Returns (true, nil) on FF completion; (false, nil) when the
-// workflow chain terminates, or the fast-forward is reset or cleared by time
-// skipping being disabled; (false, err) only when a different fast-forward has
-// replaced this one, which it can never recover from.
+// fast-forward is reset or cleared by time skipping being disabled;
+// (false, [FastForwardInterruptedError]) when the workflow chain ends first;
+// (false, err) when a different fast-forward has replaced this one, which it
+// can never recover from.
 //
 // Without a Duration: unbounded — enables time skipping (no bounded FF) and
 // waits for the execution to end, following the chain across retry,
@@ -324,10 +325,11 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 // execution to complete.
 //
 // Returns a [FastForwardPollResult] with Completed true once it reaches its
-// target. A fast-forward that stops without completing — the workflow chain
-// terminated, or it was superseded, reset, or time skipping disabled — reports
-// Completed false with the server's FailedReason, not an error. An error means
-// the call itself failed.
+// target. A fast-forward that stops without completing — superseded, reset, or
+// time skipping disabled — reports Completed false with the server's
+// FailedReason, not an error. A workflow chain that ends before the target is
+// reached returns a [FastForwardInterruptedError]; any other error means the
+// call itself failed.
 //
 // The wait is a server long poll, bounded by the caller's context.
 //
@@ -497,8 +499,9 @@ func SetScheduleTimeSkippingConfig(
 //
 // Returns (true, nil) once the fast-forward completes, and (false, nil) if it
 // stopped first — time skipping switched off, or the session's skip budget
-// spent. A fast-forward that a later one replaced returns an error, since it
-// can never complete.
+// spent. A schedule that stops acting before the full duration has been
+// skipped returns a [FastForwardInterruptedError], and a fast-forward that a
+// later one replaced returns an error, since it can never complete.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardSchedule]
 //
@@ -578,8 +581,8 @@ func GetScheduleCurrentTime(
 	return currentTimeFrom(tsi), nil
 }
 
-// If a schedule has nothing left to do, return a string saying why, otherwise
-// return the empty string.
+// scheduleStoppedActing reports why a schedule has nothing left to do, or the
+// empty string if it is still acting.
 func scheduleStoppedActing(desc *ScheduleDescription) string {
 	state := desc.Schedule.State
 	if state != nil && state.Paused {
@@ -608,6 +611,9 @@ func scheduleStoppedActing(desc *ScheduleDescription) string {
 
 // PollScheduleFastForward waits for the identified fast-forward on a schedule to
 // complete, returning (true, nil) when it does.
+//
+// A schedule that stops acting before the full duration has been skipped
+// returns a [FastForwardInterruptedError].
 //
 // "Poll" here is client-side, unlike for workflows.
 //

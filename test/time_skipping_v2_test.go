@@ -586,7 +586,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardIsInterruptedWhenWorkflowTermin
 
 	_, err = timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 2 * time.Hour})
 	var interrupted *timeskipping.FastForwardInterruptedError
-	s.ErrorAs(err, &interrupted,
+	s.Require().ErrorAs(err, &interrupted,
 		"expected an interruption when the workflow terminated first, got %v", err)
 	s.Equal(run.GetID(), interrupted.TargetID)
 	s.Contains(interrupted.Reason, "the execution ended")
@@ -937,7 +937,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardClampedToExecutionTimeout() {
 
 	_, err = timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 1 * time.Hour})
 	var interrupted *timeskipping.FastForwardInterruptedError
-	s.ErrorAs(err, &interrupted,
+	s.Require().ErrorAs(err, &interrupted,
 		"expected an interruption when the workflow timed out first, got %v", err)
 	s.Contains(interrupted.Reason, "the execution ended")
 

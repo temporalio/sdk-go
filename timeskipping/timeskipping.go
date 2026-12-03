@@ -73,8 +73,9 @@ type (
 	FastForwardPollResult = internal.FastForwardPollResult
 
 	// FastForwardInterruptedError reports a fast-forward whose target ended out
-	// from under it: a workflow that completed before the fast-forward reached
-	// its target time, or a schedule that stopped acting — past its EndAt, or
+	// from under it: a workflow that ended — completed, failed, timed out or
+	// terminated — before the fast-forward reached its target time, or a
+	// schedule that stopped acting — past its EndAt, or
 	// out of RemainingActions — before the fast-forward's full duration had
 	// been skipped. Match it with errors.As.
 	//

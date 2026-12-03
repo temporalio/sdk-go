@@ -33,7 +33,7 @@ type (
 		MaxSessionSkipCount int32
 	}
 
-	// FastForwardInterruptedError reports a workflow that completed before the
+	// FastForwardInterruptedError reports a workflow that ended before the
 	// fast-forward reached its target time, or a schedule that stopped acting —
 	// past its EndAt, or out of RemainingActions — before the fast-forward's
 	// full duration had been skipped.
