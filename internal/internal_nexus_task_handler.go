@@ -18,13 +18,16 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/proxy"
 	apinexus "go.temporal.io/api/temporalnexus"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"go.temporal.io/sdk/converter"
+	commonconverter "go.temporal.io/sdk/internal/common/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
 )
@@ -676,8 +679,35 @@ type payloadSerializer struct {
 	payload   *common.Payload
 }
 
+// systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
+// handler error. Only a well-formed but unknown message type is retryable, because a newer worker may know it.
+func systemPayloadErrorToHandlerError(err *proxy.SystemPayloadError) *nexus.HandlerError {
+	var cause error = err
+	if err.Reason == proxy.SystemPayloadErrorUnknownMessageType {
+		if protoreflect.FullName(err.MessageType).IsValid() {
+			return &nexus.HandlerError{
+				Type:          nexus.HandlerErrorTypeInternal,
+				Message:       fmt.Sprintf("unrecognized system Nexus envelope message type %q", err.MessageType),
+				Cause:         err,
+				RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+			}
+		}
+		cause = fmt.Errorf("invalid message type %q: %w", err.MessageType, err)
+	}
+	return &nexus.HandlerError{
+		Type:    nexus.HandlerErrorTypeBadRequest,
+		Message: "invalid system Nexus operation input",
+		Cause:   cause,
+	}
+}
+
 func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
-	err := p.converter.FromPayload(p.payload, v)
+	dc := p.converter
+	// The poller validates the envelope during payload visitation, before the handler reads the input.
+	if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {
+		dc = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dc)
+	}
+	err := dc.FromPayload(p.payload, v)
 	if err == nil {
 		return nil
 	}

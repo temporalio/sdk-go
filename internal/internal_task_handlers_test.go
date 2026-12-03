@@ -25,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	"go.temporal.io/api/proxy"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -3193,7 +3194,7 @@ func TestHeartBeat_NoError(t *testing.T) {
 
 		temporalInvoker := newServiceInvoker(
 			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
-			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, 0,
+			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, nil, 0,
 		)
 		defer temporalInvoker.Close(t.Context(), false)
 
@@ -3228,7 +3229,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 
 	temporalInvoker := newServiceInvoker(
 		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(err error) {}, 0,
-		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
 	t.NoError(err)
@@ -3251,7 +3252,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_DeadlineDoesNotCancelActivity() {
 	defer cancel(nil)
 	invoker := newServiceInvoker(
 		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
-		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 	defer invoker.Close(t.T().Context(), false)
 	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
 	t.Require().NoError(err)
@@ -3273,7 +3274,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 
 	temporalInvoker := newServiceInvoker(
 		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancelHandler,
-		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, 0)
+		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
 	t.NoError(err)
@@ -3425,6 +3426,59 @@ func (t *TaskHandlersTestSuite) TestActivityExecutionWorkerStop() {
 	r := res.response
 	t.NoError(err)
 	t.NotNil(r)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() {
+	activityName := "activityInputRetrievedAfterWorkerShutdown"
+	t.registry.RegisterActivityWithOptions(
+		func(context.Context) (string, error) { return "done", nil },
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrWorkerShutdown)
+	wep := t.getTestWorkerExecutionParams()
+	wep.BackgroundContext = ctx
+	wep.BackgroundContextCancel = cancel
+	visited := false
+	// Behaves like a driver doing I/O: it fails if its context is already canceled.
+	wep.inboundPayloadVisitor = visitorFunc(
+		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			visited = true
+			if err := vpc.Context.Err(); err != nil {
+				return nil, err
+			}
+			return payloads, nil
+		},
+	)
+
+	mockCtrl := gomock.NewController(t.T())
+	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	input, err := converter.GetDefaultDataConverter().ToPayloads("input")
+	t.NoError(err)
+	res, err := activityHandler.Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		Input:                  input,
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Minute),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      "namespace",
+	})
+	t.NoError(err)
+	t.True(visited)
+	t.NoError(res.failureErr)
+	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
 }
 
 func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {

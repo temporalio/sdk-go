@@ -1,0 +1,1 @@
+**Experimental**: `temporalnexus.StartUpdateWorkflow` now fails with a non-retryable `NOT_IMPLEMENTED` handler error when the server is older than 1.32.0, instead of a retryable `INTERNAL` error that was retried until the operation timed out.
