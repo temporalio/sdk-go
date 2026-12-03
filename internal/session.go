@@ -401,12 +401,14 @@ func sessionCreationActivity(ctx context.Context, sessionID string) error {
 		panic("no session environment in context")
 	}
 
+	// doneCh must only be closed by sessionEnv.CompleteSession
 	doneCh, err := sessionEnv.CreateSession(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 
 	defer sessionEnv.AddSessionToken()
+	defer sessionEnv.CompleteSession(sessionID)
 
 	if err := sessionEnv.SignalCreationResponse(ctx, sessionID); err != nil {
 		return err
@@ -424,7 +426,6 @@ func sessionCreationActivity(ctx context.Context, sessionID string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			sessionEnv.CompleteSession(sessionID)
 			// Because of how session creation configures retryPolicy, we need to wrap context cancels that don't
 			// originate from the server as non-retryable errors. See retrypolicy in createSession() above.
 			if !(ctx.Err() == context.Canceled && IsCanceledError(context.Cause(ctx))) {
