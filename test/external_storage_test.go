@@ -1667,6 +1667,220 @@ func (s *ExternalStorageTestSuite) TestTargetContext_CompleteActivityByActivityI
 	}, ctxs[0].Target)
 }
 
+func extStoreHeartbeatActivity(ctx context.Context) error {
+	activity.RecordHeartbeat(ctx, oversized(72))
+	return nil
+}
+
+func extStoreHeartbeatWorkflow(ctx workflow.Context) error {
+	ao := workflow.ActivityOptions{
+		StartToCloseTimeout: 10 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	}
+	return workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, ao), extStoreHeartbeatActivity).Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_ActivityHeartbeat() {
+	s.worker.RegisterWorkflow(extStoreHeartbeatWorkflow)
+	s.worker.RegisterActivity(extStoreHeartbeatActivity)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-heartbeat-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreHeartbeatWorkflow)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+
+	// [0] worker-side: activity heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		WorkflowType: "extStoreHeartbeatWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_StandaloneActivityHeartbeat() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+
+	s.worker.RegisterActivity(extStoreHeartbeatActivity)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	activityID := "ext-target-standalone-heartbeat-" + uuid.NewString()
+	handle, err := s.client.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  activityID,
+		TaskQueue:           s.taskQueueName,
+		StartToCloseTimeout: 10 * time.Second,
+	}, extStoreHeartbeatActivity)
+	s.NoError(err)
+	s.NoError(handle.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+
+	// [0] worker-side: activity heartbeat details
+	s.Equal(converter.StorageDriverActivityInfo{
+		Namespace:    s.config.Namespace,
+		ActivityID:   activityID,
+		RunID:        handle.GetRunID(),
+		ActivityType: "extStoreHeartbeatActivity",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordActivityHeartbeat() {
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncActivity"})
+	s.worker.RegisterWorkflow(extStoreAsyncActivityWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-record-heartbeat-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreAsyncActivityWorkflow)
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for activity task token")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatWithOptions(ctx, client.RecordActivityHeartbeatOptions{
+		TaskToken:    taskToken,
+		WorkflowID:   wfID,
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(run.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordActivityHeartbeatByID() {
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncActivity"})
+	s.worker.RegisterWorkflow(extStoreAsyncActivityWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-record-heartbeat-byid-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreAsyncActivityWorkflow)
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for activity to start")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatByIDWithOptions(ctx, client.RecordActivityHeartbeatByIDOptions{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		ActivityID:   "async-act",
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(run.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordStandaloneActivityHeartbeatByID() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncStandaloneActivity"})
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	activityID := "ext-target-record-standalone-heartbeat-" + uuid.NewString()
+	handle, err := s.client.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  activityID,
+		TaskQueue:           s.taskQueueName,
+		StartToCloseTimeout: 15 * time.Second,
+	}, "extStoreAsyncStandaloneActivity")
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for standalone activity to start")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatByIDWithOptions(ctx, client.RecordActivityHeartbeatByIDOptions{
+		Namespace:    s.config.Namespace,
+		RunID:        handle.GetRunID(),
+		ActivityID:   activityID,
+		ActivityType: "extStoreAsyncStandaloneActivity",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(handle.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverActivityInfo{
+		Namespace:    s.config.Namespace,
+		ActivityID:   activityID,
+		RunID:        handle.GetRunID(),
+		ActivityType: "extStoreAsyncStandaloneActivity",
+	}, ctxs[0].Target)
+}
+
 // extStoreCaNWorkflow continues-as-new on its first run (empty input), passing
 // an oversized payload to the next run, which simply returns that value.
 func extStoreCaNWorkflow(ctx workflow.Context, input string) (string, error) {
@@ -1928,6 +2142,16 @@ func (s *ExternalStorageTestSuite) TestAmbientNamespace() {
 	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
 	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 
-	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	// Neither does a completion addressed only by task token.
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, oversized(72), nil))
+	storeCtxs = s.driver.getStoreContexts()
+	selectCtxs = selector.getAndReset()
+	s.Len(storeCtxs, 1)
+	s.Len(selectCtxs, 1)
+	s.Nil(storeCtxs[0].Target)
+	s.Nil(selectCtxs[0].Target)
+	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
+	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 	s.NoError(run.Get(ctx, nil))
 }

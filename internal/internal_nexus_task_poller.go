@@ -178,18 +178,19 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 		ntp.storageParams)
 	// Worker shutdown is left to the handler, so it doesn't turn into a failed retrieval.
 	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), inboundPayloadVisitor, response, 0); visitErr != nil {
+		// A task that fails before its handler runs counts as processed and failed.
+		nctx.metricsHandler.Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStartTime))
 		var systemPayloadErr *proxy.SystemPayloadError
 		if errors.As(visitErr, &systemPayloadErr) {
-			nctx.log.Warn("Invalid system Nexus operation input", tagError, visitErr)
-			handlerErr := systemPayloadErrorToHandlerError(systemPayloadErr)
-			recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+string(handlerErr.Type))
-			return ntp.respondTaskFailed(
+			return ntp.failTask(
 				response,
-				handlerErr,
-				converter.WithFailureConverterSerializationContext(ntp.taskHandler.failureConverter, nctx.nexusSerializationContext),
+				nctx,
+				systemPayloadErrorToHandlerError(systemPayloadErr),
+				"Invalid system Nexus operation input",
+				visitErr,
 			)
 		}
-		return ntp.reportExternalStorageFailure(response, "retrieve Nexus operation input from external storage", visitErr)
+		return ntp.reportExternalStorageFailure(response, nctx, "retrieve Nexus operation input from external storage", visitErr)
 	}
 
 	// Process the nexus task.
@@ -197,6 +198,21 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 
 	// Execution latency (in-SDK processing time).
 	nctx.metricsHandler.Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStartTime))
+
+	// Offload any large result or failure payloads to external storage before the failure count below. A storage
+	// failure replaces the task outcome, so the task counts as failed only once.
+	if err == nil {
+		outboundCtx := withReferenceSerializationContext(ntp.backgroundContext, nctx.nexusSerializationContext)
+		if res != nil {
+			if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
+				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation result in external storage", visitErr)
+			}
+		} else if failure != nil {
+			if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
+				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation failure in external storage", visitErr)
+			}
+		}
+	}
 
 	// Increment failure in all forms of errors:
 	// Internal error processing the task.
@@ -235,18 +251,6 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// This is only expected due to context deadline errors.
 	if err != nil {
 		return err
-	}
-
-	// Offload any large result or failure payloads to external storage before reporting.
-	outboundCtx := withReferenceSerializationContext(ntp.backgroundContext, nctx.nexusSerializationContext)
-	if res != nil {
-		if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
-			return ntp.reportExternalStorageFailure(response, "store Nexus operation result in external storage", visitErr)
-		}
-	} else if failure != nil {
-		if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
-			return ntp.reportExternalStorageFailure(response, "store Nexus operation failure in external storage", visitErr)
-		}
 	}
 
 	if err := ntp.reportCompletion(res, failure); err != nil {
@@ -305,13 +309,28 @@ func (ntp *nexusTaskPoller) respondTaskFailed(
 // external storage retrieval or offload fails, so the server redelivers the task.
 func (ntp *nexusTaskPoller) reportExternalStorageFailure(
 	response *workflowservice.PollNexusTaskQueueResponse,
+	nctx *NexusOperationContext,
 	action string,
 	cause error,
 ) error {
+	handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause)
+	return ntp.failTask(response, nctx, handlerErr, "Failed to "+action, cause)
+}
+
+// failTask logs the failure, counts it, and fails the task with handlerErr.
+func (ntp *nexusTaskPoller) failTask(
+	response *workflowservice.PollNexusTaskQueueResponse,
+	nctx *NexusOperationContext,
+	handlerErr *nexus.HandlerError,
+	logMessage string,
+	cause error,
+) error {
+	nctx.log.Warn(logMessage, tagError, cause)
+	recordNexusTaskFailure(nctx.metricsHandler, "handler_error_"+string(handlerErr.Type))
 	return ntp.respondTaskFailed(
 		response,
-		nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause),
-		ntp.taskHandler.failureConverter,
+		handlerErr,
+		converter.WithFailureConverterSerializationContext(ntp.taskHandler.failureConverter, nctx.nexusSerializationContext),
 	)
 }
 
