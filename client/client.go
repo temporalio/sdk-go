@@ -1393,6 +1393,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity. If the activity is canceled,
 		// the error returned will be a CanceledError. If the activity is paused by the server, the error returned will be a
 		// ErrActivityPaused. If the activity is reset by the server, the error returned will be a ErrActivityReset.
