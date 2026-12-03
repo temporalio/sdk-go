@@ -121,29 +121,22 @@ func TestReferenceEncodingVisitor_EncodesOnlyReferences(t *testing.T) {
 	require.Equal(t, int64(512), result[1].ExternalPayloads[0].SizeBytes)
 }
 
-func TestReferenceEncodingVisitor_SkipsHeaders(t *testing.T) {
-	codec := &wrapCodec{}
-	visitor := NewReferenceEncodingVisitor(codecProvider(codec))
-	ref := makeReference(t, 512)
-
-	vpc := &proxy.VisitPayloadsContext{Context: t.Context(), Parent: &commonpb.Header{}}
-	result, err := visitor.Visit(vpc, []*commonpb.Payload{ref})
-	require.NoError(t, err)
-
-	require.True(t, proto.Equal(ref, result[0]))
-	require.Equal(t, 0, codec.encodeCount)
-}
-
-func TestReferenceDecodingVisitor_SkipsHeaders(t *testing.T) {
+// References in headers are encoded whether or not a header's own value is, so
+// readers must decode them too.
+func TestReferenceVisitors_RoundTripHeaders(t *testing.T) {
 	codec := &wrapCodec{}
 	ref := makeReference(t, 512)
-	ref.Metadata[metadataReferenceMarker] = []byte("true")
-
 	vpc := &proxy.VisitPayloadsContext{Context: t.Context(), Parent: &commonpb.Header{}}
-	result, err := NewReferenceDecodingVisitor(storageParams(t), codecProvider(codec)).Visit(vpc, []*commonpb.Payload{ref})
+
+	encoded, err := NewReferenceEncodingVisitor(codecProvider(codec)).Visit(vpc, []*commonpb.Payload{ref})
 	require.NoError(t, err)
-	require.True(t, proto.Equal(ref, result[0]))
-	require.Equal(t, 0, codec.decodeCount)
+	require.Equal(t, 1, codec.encodeCount)
+	require.True(t, HasReferenceMarker(encoded[0]))
+
+	decoded, err := NewReferenceDecodingVisitor(storageParams(t), codecProvider(codec)).Visit(vpc, encoded)
+	require.NoError(t, err)
+	require.Equal(t, 1, codec.decodeCount)
+	require.True(t, IsStorageReference(decoded[0]))
 }
 
 func TestReferenceDecodingVisitor_RoundTrip(t *testing.T) {

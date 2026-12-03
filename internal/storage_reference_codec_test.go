@@ -77,3 +77,22 @@ func TestReferenceCodecProvider_DecodesWithDataConverterContext(t *testing.T) {
 	require.True(t, extstore.IsStorageReference(result))
 	require.Equal(t, []converter.SerializationContext{sc}, decoded)
 }
+
+func TestReferenceCodecProvider_LeavesReferencesUnencodedWithoutCodec(t *testing.T) {
+	data, err := protojson.Marshal(&sdkpb.ExternalStorageReference{DriverName: "d", ClaimData: map[string]string{"key": "k"}})
+	require.NoError(t, err)
+	ref := &commonpb.Payload{
+		Metadata: map[string][]byte{
+			converter.MetadataEncoding:    []byte("json/protobuf"),
+			converter.MetadataMessageType: []byte("temporal.api.sdk.v1.ExternalStorageReference"),
+		},
+		Data: data,
+	}
+
+	visitor := extstore.NewReferenceEncodingVisitor(newReferenceCodecProvider(converter.GetDefaultDataConverter()))
+	result, err := visitPayload(t.Context(), visitor, ref)
+	require.NoError(t, err)
+
+	require.True(t, extstore.IsStorageReference(result))
+	require.Equal(t, data, result.Data)
+}

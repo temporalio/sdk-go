@@ -25,14 +25,6 @@ func HasReferenceMarker(p *commonpb.Payload) bool {
 	return string(p.GetMetadata()[metadataReferenceMarker]) == "true"
 }
 
-// isHeaderPayload reports whether the visited payloads are header fields. Header
-// codecs run per header outside the payload visitors, so storage references in
-// headers are neither encoded nor decoded here.
-func isHeaderPayload(ctx *proxy.VisitPayloadsContext) bool {
-	_, ok := ctx.Parent.(*commonpb.Header)
-	return ok
-}
-
 type referenceEncodingVisitor struct {
 	codecFor ReferenceCodecProvider
 }
@@ -44,9 +36,6 @@ func NewReferenceEncodingVisitor(codecFor ReferenceCodecProvider) PayloadVisitor
 }
 
 func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-	if isHeaderPayload(ctx) {
-		return payloads, nil
-	}
 	var indices []int
 	var references []*commonpb.Payload
 	for i, p := range payloads {
@@ -101,9 +90,6 @@ func NewReferenceOnlyDecodingVisitor(codecFor ReferenceCodecProvider) PayloadVis
 }
 
 func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-	if isHeaderPayload(ctx) {
-		return payloads, nil
-	}
 	var indices []int
 	var encoded []*commonpb.Payload
 	for i, p := range payloads {

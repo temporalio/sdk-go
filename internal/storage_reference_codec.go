@@ -33,37 +33,50 @@ func withLazyReferenceSerializationContext(ctx context.Context, sc referenceSeri
 	return context.WithValue(ctx, referenceSerializationContextKey{}, sc)
 }
 
+// newReferenceCodecProvider encodes references with the codec stage of dc, bound
+// to the reference's serialization context. References stay unencoded when dc
+// exposes no codec.
 func newReferenceCodecProvider(dc converter.DataConverter) extstore.ReferenceCodecProvider {
 	if dc == nil {
 		dc = converter.GetDefaultDataConverter()
 	}
 	return func(ctx context.Context) extstore.ReferenceCodec {
-		contextDC := WithContext(ctx, dc)
+		codec := headerCodecFromDataConverter(WithContext(ctx, dc))
+		if codec == nil {
+			return noReferenceCodec{}
+		}
 		switch sc := ctx.Value(referenceSerializationContextKey{}).(type) {
 		case converter.SerializationContext:
-			contextDC = converter.WithDataConverterSerializationContext(contextDC, sc)
+			return bindHeaderCodec(codec, sc)
 		case referenceSerializationContextFunc:
-			return lazyContextReferenceCodec{dataConverter: contextDC, serializationContext: sc}
-		case noReferenceSerializationContext:
+			return lazyContextReferenceCodec{codec: codec, serializationContext: sc}
 		}
-		return dataConverterReferenceCodec{dataConverter: contextDC}
+		return codec
 	}
+}
+
+type noReferenceCodec struct{}
+
+func (noReferenceCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
+func (noReferenceCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
 }
 
 // lazyContextReferenceCodec binds its serialization context on first use.
 type lazyContextReferenceCodec struct {
-	dataConverter        converter.DataConverter
+	codec                converter.PayloadCodec
 	serializationContext referenceSerializationContextFunc
 }
 
-func (c lazyContextReferenceCodec) bound() (dataConverterReferenceCodec, error) {
+func (c lazyContextReferenceCodec) bound() (converter.PayloadCodec, error) {
 	sc, err := c.serializationContext()
 	if err != nil {
-		return dataConverterReferenceCodec{}, err
+		return nil, err
 	}
-	return dataConverterReferenceCodec{
-		dataConverter: converter.WithDataConverterSerializationContext(c.dataConverter, sc),
-	}, nil
+	return bindHeaderCodec(c.codec, sc), nil
 }
 
 func (c lazyContextReferenceCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
@@ -80,40 +93,6 @@ func (c lazyContextReferenceCodec) Decode(payloads []*commonpb.Payload) ([]*comm
 		return nil, err
 	}
 	return codec.Decode(payloads)
-}
-
-// dataConverterReferenceCodec runs references through a DataConverter as raw
-// values, which skips payload conversion but still applies its codecs.
-type dataConverterReferenceCodec struct {
-	dataConverter converter.DataConverter
-}
-
-func (c dataConverterReferenceCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-	values := make([]any, len(payloads))
-	for i, p := range payloads {
-		values[i] = converter.NewRawValue(p)
-	}
-	encoded, err := c.dataConverter.ToPayloads(values...)
-	if err != nil {
-		return nil, err
-	}
-	return encoded.GetPayloads(), nil
-}
-
-func (c dataConverterReferenceCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-	rawValues := make([]converter.RawValue, len(payloads))
-	valuePtrs := make([]any, len(payloads))
-	for i := range rawValues {
-		valuePtrs[i] = &rawValues[i]
-	}
-	if err := c.dataConverter.FromPayloads(&commonpb.Payloads{Payloads: payloads}, valuePtrs...); err != nil {
-		return nil, err
-	}
-	decoded := make([]*commonpb.Payload, len(rawValues))
-	for i, v := range rawValues {
-		decoded[i] = v.Payload()
-	}
-	return decoded, nil
 }
 
 func newInboundPayloadVisitor(dc converter.DataConverter, params extstore.StorageParameters) PayloadVisitor {
