@@ -66,10 +66,20 @@ type (
 
 	// FastForwardPollResult is the outcome of waiting for a fast-forward. A
 	// fast-forward that stops without completing is reported in FailedReason
-	// rather than as an error; errors mean the call itself failed.
+	// rather than as an error, except for an interruption, which is returned as
+	// a [FastForwardInterruptedError].
 	//
 	// NOTE: Experimental
 	FastForwardPollResult = internal.FastForwardPollResult
+
+	// FastForwardInterruptedError reports a fast-forward whose target ended out
+	// from under it: a workflow that completed before the fast-forward reached
+	// its target time, or a schedule that stopped acting — past its EndAt, or
+	// out of RemainingActions — before the fast-forward's full duration had
+	// been skipped. Match it with errors.As.
+	//
+	// NOTE: Experimental
+	FastForwardInterruptedError = internal.FastForwardInterruptedError
 )
 
 // FastForwardWorkflow advances a running workflow's virtual clock and waits
@@ -77,10 +87,12 @@ type (
 //
 // With a Duration the fast-forward is bounded: it completes once virtual time
 // reaches the target, and time skipping switches itself off there. Returns true
-// on completion, and false if the workflow ends or the fast-forward is cleared
-// first. A fast-forward that a later one replaced returns an error, since it
-// can never complete. Without a Duration it is unbounded: skipping stays on and
-// the call waits for the workflow to end, always returning false.
+// on completion, and false if the fast-forward is cleared first. A workflow
+// that ends before the target is reached returns a
+// [FastForwardInterruptedError], and one that a later fast-forward replaced
+// returns an error, since it can never complete. Without a Duration it is
+// unbounded: skipping stays on and the call waits for the workflow to end,
+// always returning false.
 //
 // If time skipping is not already enabled on the workflow, this enables it,
 // preserving any DisablePropagation and MaxSessionSkipCount already set.
@@ -100,9 +112,10 @@ func FastForwardWorkflow(
 // server rejects unbounded time skipping on one.
 //
 // Returns true on completion, and false if the fast-forward stopped first —
-// time skipping switched off, or the session's skip budget spent. A
-// fast-forward that a later one replaced returns an error, since it can never
-// complete.
+// time skipping switched off, or the session's skip budget spent. A schedule
+// that stops acting before the full duration has been skipped returns a
+// [FastForwardInterruptedError], and a fast-forward that a later one replaced
+// returns an error, since it can never complete.
 //
 // NOTE: Experimental
 func FastForwardSchedule(

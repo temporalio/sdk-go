@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -247,6 +248,8 @@ func applyTimeSkippingConfig(
 		workflowID, applyTimeSkippingConfigAttempts)
 }
 
+const executionEndedReason = "the execution ended before the fast-forward completed"
+
 func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 	ctx context.Context, workflowID, fastForwardID string,
 ) (FastForwardPollResult, error) {
@@ -290,14 +293,18 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED:
 			return FastForwardPollResult{Completed: true}, nil
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED:
-			// The server's own reason is handed back rather than interpreted. It
-			// distinguishes an id mismatch — a later fast-forward replaced this
-			// one, so it can never complete — from benign endings such as the
-			// execution finishing first, and callers differ on which of those
-			// deserve to be errors.
 			reason := resp.GetFailedReason()
 			if reason == "" {
 				reason = "the server reported the fast-forward as failed without a reason"
+			}
+			// The execution finished before the fast-forward reached its
+			// target, so the time that was asked for was never skipped.
+			if strings.Contains(reason, executionEndedReason) {
+				return FastForwardPollResult{}, &FastForwardInterruptedError{
+					FastForwardID: fastForwardID,
+					TargetID:      workflowID,
+					Reason:        reason,
+				}
 			}
 			return FastForwardPollResult{
 				FailedReason:    reason,
@@ -571,6 +578,34 @@ func GetScheduleCurrentTime(
 	return currentTimeFrom(tsi), nil
 }
 
+// If a schedule has nothing left to do, return a string saying why, otherwise
+// return the empty string.
+func scheduleStoppedActing(desc *ScheduleDescription) string {
+	state := desc.Schedule.State
+	if state != nil && state.Paused {
+		return ""
+	}
+	if state != nil && state.LimitedActions && state.RemainingActions == 0 {
+		return "the schedule ran out of actions (RemainingActions reached 0) " +
+			"before the fast-forward's full duration had been skipped"
+	}
+	var currentTime time.Time
+	if tsi := desc.Info.TimeSkippingInfo; tsi != nil {
+		currentTime = tsi.CurrentTime
+	}
+	if spec := desc.Schedule.Spec; spec != nil && !spec.EndAt.IsZero() &&
+		!currentTime.IsZero() && !currentTime.Before(spec.EndAt) {
+		return fmt.Sprintf(
+			"the schedule passed its EndAt (%v) before the fast-forward's full "+
+				"duration had been skipped", spec.EndAt)
+	}
+	if len(desc.Info.NextActionTimes) == 0 {
+		return "the schedule has no further actions scheduled, so it stopped " +
+			"before the fast-forward's full duration had been skipped"
+	}
+	return ""
+}
+
 // PollScheduleFastForward waits for the identified fast-forward on a schedule to
 // complete, returning (true, nil) when it does.
 //
@@ -624,6 +659,16 @@ func PollScheduleFastForward(
 			switch {
 			case ffi.ID == ffID:
 				if ffi.HasCompleted {
+					// The clock reached the target, but the schedule may have
+					// stopped acting partway: the remaining time was skipped
+					// with nothing left to fire into.
+					if reason := scheduleStoppedActing(desc); reason != "" {
+						return FastForwardPollResult{}, &FastForwardInterruptedError{
+							FastForwardID: ffID,
+							TargetID:      handle.GetID(),
+							Reason:        reason,
+						}
+					}
 					return FastForwardPollResult{Completed: true}, nil
 				}
 			case ffi.ID != "":

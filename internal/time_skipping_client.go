@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -30,6 +31,25 @@ type (
 		// which runs from one configuration update to the next. Reaching it disables time
 		// skipping. Zero means use the server default.
 		MaxSessionSkipCount int32
+	}
+
+	// FastForwardInterruptedError reports a workflow that completed before the
+	// fast-forward reached its target time, or a schedule that stopped acting —
+	// past its EndAt, or out of RemainingActions — before the fast-forward's
+	// full duration had been skipped.
+	//
+	// Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardInterruptedError]
+	//
+	// NOTE: Experimental
+	FastForwardInterruptedError struct {
+		// FastForwardID is the fast-forward that was interrupted.
+		FastForwardID string
+
+		// TargetID is the workflow ID or schedule ID it was running against.
+		TargetID string
+
+		// Reason says what ended first, in caller terms.
+		Reason string
 	}
 
 	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig]. Both
@@ -181,3 +201,9 @@ type (
 		Config *TimeSkippingConfig
 	}
 )
+
+// Error implements the error interface.
+func (e *FastForwardInterruptedError) Error() string {
+	return fmt.Sprintf("fast-forward %q on %q was interrupted: %s",
+		e.FastForwardID, e.TargetID, e.Reason)
+}
