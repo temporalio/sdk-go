@@ -726,6 +726,26 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 		return startErr == nil
 	}, 5*time.Second, 200*time.Millisecond)
 	ts.Require().NotNil(handle1)
+	defer func() {
+		t := ts.T()
+		if !t.Failed() {
+			return
+		}
+		historyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		workflowID, runID := handle1.GetID(), handle1.GetRunID()
+		t.Logf("Workflow history for workflow %s, run %s, pinned to build %s:", workflowID, runID, v2.BuildID)
+		history := ts.client.GetWorkflowHistory(historyCtx, workflowID, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for history.HasNext() {
+			event, err := history.Next()
+			if err != nil {
+				t.Logf("Read workflow history: %v", err)
+				return
+			}
+			t.Logf("%v", event)
+		}
+	}()
+
 	// No override
 	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("2"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
