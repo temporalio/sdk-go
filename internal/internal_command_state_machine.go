@@ -1175,14 +1175,26 @@ func (h *commandsHelper) handleActivityTaskClosed(activityID string, scheduledEv
 	return command
 }
 
-func (h *commandsHelper) handleActivityTaskScheduled(activityID string, scheduledEventID int64) {
-	if _, ok := h.scheduledEventIDToActivityID[scheduledEventID]; !ok {
+func (h *commandsHelper) handleActivityTaskScheduled(activityID string, scheduledEventID int64, recordedType string) {
+	// Validate here because a live worker skips the batch replay check if the workflow
+	// returns on this task. Otherwise, replay can deliver a result to the wrong activity future.
+	replayedID, ok := h.scheduledEventIDToActivityID[scheduledEventID]
+	if !ok {
 		panicMsg := fmt.Sprintf("[TMPRL1100] lookup failed for scheduledEventID to activityID: scheduleEventID: %v, activityID: %v",
 			scheduledEventID, activityID)
 		panicIllegalState(panicMsg)
 	}
+	if replayedID != activityID {
+		panicIllegalState(fmt.Sprintf("[TMPRL1100] activity ID mismatch at scheduled event %d: history recorded %q, workflow scheduled %q",
+			scheduledEventID, activityID, replayedID))
+	}
 
-	command := h.getCommand(makeCommandID(commandTypeActivity, activityID))
+	command := h.getCommand(makeCommandID(commandTypeActivity, replayedID)).(*activityCommandStateMachine)
+	replayedType := command.attributes.GetActivityType().GetName()
+	if !activityTypesMatch(recordedType, replayedType) {
+		panicIllegalState(fmt.Sprintf("[TMPRL1100] activity type mismatch at scheduled event %d (activity ID %q): history recorded %q, workflow scheduled %q",
+			scheduledEventID, activityID, recordedType, replayedType))
+	}
 	command.handleInitiatedEvent()
 }
 

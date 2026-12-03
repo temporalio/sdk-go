@@ -1262,6 +1262,158 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_ActivityTaskScheduled() {
 	t.NotNil(response.Commands[0].GetCompleteWorkflowExecutionCommandAttributes())
 }
 
+func (t *TaskHandlersTestSuite) TestWorkflowTask_ValidateActivityTypeOnSchedule() {
+	for _, tc := range []struct {
+		name         string
+		recordedType string
+		wantMismatch bool
+	}{
+		{"same type", "Greeter_Activity", false},
+		{"changed prefix", "old.package.Greeter_Activity", false},
+		{"different type", "Other_Activity", true},
+	} {
+		t.Run(tc.name, func() {
+			taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
+			events := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+				createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+				createTestEventWorkflowTaskStarted(3),
+				createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+				createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+					ActivityId: "0", ActivityType: &commonpb.ActivityType{Name: tc.recordedType}, TaskQueue: taskQueue,
+				}),
+				createTestEventActivityTaskStarted(6, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5}),
+				createTestEventActivityTaskCompleted(7, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5}),
+			}
+			wftask := workflowTask{task: createWorkflowTask(events, 3, "HelloWorld_Workflow")}
+			handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, t.registry)
+			wfctx := t.mustWorkflowContextImpl(&wftask, handler)
+			completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			if tc.wantMismatch {
+				t.Require().ErrorContains(err, `[TMPRL1100] activity type mismatch at scheduled event 5 (activity ID "0"): history recorded "Other_Activity", workflow scheduled "Greeter_Activity"`)
+				t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
+				t.Nil(completion)
+				return
+			}
+			t.Require().NoError(err)
+			response := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			t.Require().Len(response.Commands, 1)
+			t.Equal(enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, response.Commands[0].GetCommandType())
+		})
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_ReorderedActivitiesWithExplicitIDs() {
+	const workflowName = "reorderedActivitiesWithExplicitIDs"
+	registry := newRegistry()
+	registry.RegisterWorkflowWithOptions(func(ctx Context) (string, error) {
+		// History scheduled A then B in the same task; replay schedules B then A.
+		futureB := ExecuteActivity(WithActivityOptions(ctx, ActivityOptions{ActivityID: "id-b", StartToCloseTimeout: time.Minute}), "ActivityB")
+		futureA := ExecuteActivity(WithActivityOptions(ctx, ActivityOptions{ActivityID: "id-a", StartToCloseTimeout: time.Minute}), "ActivityA")
+		var a, b string
+		if err := futureB.Get(ctx, &b); err != nil {
+			return "", err
+		}
+		if err := futureA.Get(ctx, &a); err != nil {
+			return "", err
+		}
+		return a + b, nil
+	}, RegisterWorkflowOptions{Name: workflowName})
+	dc := converter.GetDefaultDataConverter()
+	resultA, err := dc.ToPayloads("A")
+	t.Require().NoError(err)
+	resultB, err := dc.ToPayloads("B")
+	t.Require().NoError(err)
+	taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
+	events := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+		createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId: "id-a", ActivityType: &commonpb.ActivityType{Name: "ActivityA"}, TaskQueue: taskQueue,
+		}),
+		createTestEventActivityTaskScheduled(6, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId: "id-b", ActivityType: &commonpb.ActivityType{Name: "ActivityB"}, TaskQueue: taskQueue,
+		}),
+		createTestEventActivityTaskStarted(7, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5}),
+		createTestEventActivityTaskCompleted(8, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5, StartedEventId: 7, Result: resultA}),
+		createTestEventActivityTaskStarted(9, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 6}),
+		createTestEventActivityTaskCompleted(10, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 6, StartedEventId: 9, Result: resultB}),
+	}
+	wftask := workflowTask{task: createWorkflowTask(events, 3, workflowName)}
+	handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, registry)
+	wfctx := t.mustWorkflowContextImpl(&wftask, handler)
+	completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	t.Require().ErrorContains(err, `[TMPRL1100] activity ID mismatch at scheduled event 5: history recorded "id-a", workflow scheduled "id-b"`)
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
+	t.Nil(completion)
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CloseAfterLegacyUpdate() {
+	// Historical Updates had no protocol commands. A live Update enables the flag,
+	// but must not make the closing task demand those commands from earlier tasks.
+	original := sdkFlagsAllowed[SDKFlagProtocolMessageCommand]
+	sdkFlagsAllowed[SDKFlagProtocolMessageCommand] = true
+	t.T().Cleanup(func() { sdkFlagsAllowed[SDKFlagProtocolMessageCommand] = original })
+
+	const workflowName = "closeAfterLegacyUpdate"
+	r := newRegistry()
+	r.RegisterWorkflowWithOptions(func(ctx Context) (int, error) {
+		count, finished := 0, false
+		if err := SetUpdateHandler(ctx, "increment", func(Context) error { count++; return nil }, UpdateHandlerOptions{}); err != nil {
+			return 0, err
+		}
+		if err := SetUpdateHandler(ctx, "finish", func(Context) error { finished = true; return nil }, UpdateHandlerOptions{}); err != nil {
+			return 0, err
+		}
+		if err := Await(ctx, func() bool { return finished }); err != nil {
+			return 0, err
+		}
+		return count, nil
+	}, RegisterWorkflowOptions{Name: workflowName})
+	taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
+	events := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+		createTestEventWorkflowExecutionUpdateAccepted(5, &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+			AcceptedRequestSequencingEventId: 2,
+			AcceptedRequestMessageId:         "increment/request",
+			ProtocolInstanceId:               "increment",
+			AcceptedRequest: &updatepb.Request{
+				Meta: &updatepb.Meta{UpdateId: "increment"}, Input: &updatepb.Input{Name: "increment"},
+			},
+		}),
+		{EventId: 6, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{
+				WorkflowExecutionUpdateCompletedEventAttributes: &historypb.WorkflowExecutionUpdateCompletedEventAttributes{AcceptedEventId: 5},
+			},
+		},
+	}
+	task := createWorkflowTask(events, 3, workflowName)
+	task.Messages = []*protocolpb.Message{createTestProtocolMessageUpdateRequest("finish", 7, &updatepb.Request{
+		Meta: &updatepb.Meta{UpdateId: "finish"}, Input: &updatepb.Input{Name: "finish"},
+	})}
+	wftask := workflowTask{task: task}
+	handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, r)
+	wfctx := t.mustWorkflowContextImpl(&wftask, handler)
+	completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	t.Require().NoError(err)
+	response := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	t.Contains(response.GetSdkMetadata().GetLangUsedFlags(), uint32(SDKFlagProtocolMessageCommand))
+	t.Require().NotEmpty(response.Commands)
+	completed := response.Commands[len(response.Commands)-1].GetCompleteWorkflowExecutionCommandAttributes()
+	t.Require().NotNil(completed)
+	var count int
+	t.Require().NoError(converter.GetDefaultDataConverter().FromPayloads(completed.GetResult(), &count))
+	t.Equal(1, count)
+}
+
 func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_Sticky() {
 	// Schedule an activity and see if we complete workflow.
 	taskQueue := "sticky-tq"
@@ -1450,7 +1602,7 @@ func (t *TaskHandlersTestSuite) TestCacheEvictionWhenErrorOccurs() {
 
 	t.Error(err)
 	t.Nil(request)
-	t.Contains(err.Error(), "nondeterministic")
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
 
 	// There should be nothing in the cache.
 	t.EqualValues(params.cache.getWorkflowCache().Size(), 0)
@@ -1652,7 +1804,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_NondeterministicDetection() {
 	wfctx.Unlock(err)
 	t.Error(err)
 	t.Nil(request)
-	t.Contains(err.Error(), "nondeterministic")
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
 
 	// now, create a new task handler with fail nondeterministic workflow policy
 	// and verify that it handles the mismatching history correctly.
