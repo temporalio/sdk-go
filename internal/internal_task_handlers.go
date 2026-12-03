@@ -2244,6 +2244,7 @@ type temporalInvoker struct {
 	namespace                string
 	excludeInternalFromRetry *atomic.Bool // borrowed from client in order to tell if internal errors are retriable
 	outboundPayloadVisitor   PayloadVisitor
+	storageTarget            converter.StorageDriverTargetInfo
 	failureConverter         converter.FailureConverter
 }
 
@@ -2320,7 +2321,7 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		ResourceId: getActivityResourceIdFromCtx(ctx),
 	}
 	var err error
-	if visitErr := visitProtoPayloads(ctx, i.outboundPayloadVisitor, request, 0); visitErr != nil {
+	if visitErr := visitProtoPayloads(extstore.WithStorageTarget(ctx, i.storageTarget), i.outboundPayloadVisitor, request, 0); visitErr != nil {
 		// Proactively fail the task so the server can retry immediately rather than
 		// waiting for the heartbeat timeout. Errors are ignored — if the RPC fails the
 		// activity will still be timed out by the server.
@@ -2407,6 +2408,7 @@ func newServiceInvoker(
 	namespace string,
 	excludeInternalFromRetry *atomic.Bool,
 	outboundPayloadVisitor PayloadVisitor,
+	storageTarget converter.StorageDriverTargetInfo,
 	failureConverter converter.FailureConverter,
 	rpcTimeout time.Duration,
 ) ServiceInvoker {
@@ -2422,6 +2424,7 @@ func newServiceInvoker(
 		namespace:                 namespace,
 		excludeInternalFromRetry:  excludeInternalFromRetry,
 		outboundPayloadVisitor:    outboundPayloadVisitor,
+		storageTarget:             storageTarget,
 		failureConverter:          failureConverter,
 		rpcTimeout:                rpcTimeout,
 	}
@@ -2481,11 +2484,12 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		}, nil
 	}
 
+	storageTarget := activityTaskStorageTarget(ath.namespace, t)
 	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
 	invoker := newServiceInvoker(
 		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
-		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, failureConverter,
-		ath.client.rpcTimeout)
+		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, storageTarget,
+		failureConverter, ath.client.rpcTimeout)
 
 	workflowType := t.WorkflowType.GetName()
 	activityType := t.ActivityType.GetName()
@@ -2591,22 +2595,6 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		t.WorkflowExecution.GetWorkflowId(), t.ActivityId)
 
 	if msg, ok := response.(proto.Message); ok {
-		var storageTarget converter.StorageDriverTargetInfo
-		if t.WorkflowExecution.GetWorkflowId() != "" {
-			storageTarget = converter.StorageDriverWorkflowInfo{
-				Namespace:    ath.namespace,
-				WorkflowID:   t.WorkflowExecution.GetWorkflowId(),
-				RunID:        t.WorkflowExecution.GetRunId(),
-				WorkflowType: t.WorkflowType.GetName(),
-			}
-		} else {
-			storageTarget = converter.StorageDriverActivityInfo{
-				Namespace:    ath.namespace,
-				ActivityID:   t.ActivityId,
-				RunID:        t.ActivityRunId,
-				ActivityType: t.ActivityType.GetName(),
-			}
-		}
 		// Use backgroundContext as base so a cancelled activity context (e.g. pause/reset)
 		// does not prevent the outbound storage visitor from making HTTP calls.
 		outboundBase := ath.backgroundContext
@@ -2710,6 +2698,23 @@ func createNewCommandWithMetadata(commandType enumspb.CommandType, metadata *sdk
 	return &commandpb.Command{
 		CommandType:  commandType,
 		UserMetadata: metadata,
+	}
+}
+
+func activityTaskStorageTarget(namespace string, t *workflowservice.PollActivityTaskQueueResponse) converter.StorageDriverTargetInfo {
+	if t.WorkflowExecution.GetWorkflowId() != "" {
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    namespace,
+			WorkflowID:   t.WorkflowExecution.GetWorkflowId(),
+			RunID:        t.WorkflowExecution.GetRunId(),
+			WorkflowType: t.WorkflowType.GetName(),
+		}
+	}
+	return converter.StorageDriverActivityInfo{
+		Namespace:    namespace,
+		ActivityID:   t.ActivityId,
+		RunID:        t.ActivityRunId,
+		ActivityType: t.ActivityType.GetName(),
 	}
 }
 

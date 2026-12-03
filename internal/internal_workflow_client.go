@@ -761,7 +761,12 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
 		ResourceId: getWorkflowResourceId(opts.WorkflowID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
+	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+		Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+		WorkflowID:   opts.WorkflowID,
+		WorkflowType: opts.WorkflowType,
+	})
+	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request, wc.rpcTimeout)
@@ -808,7 +813,21 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 		Identity:   wc.identity,
 		ResourceId: getActivityResourceId(opts.WorkflowID, opts.ActivityID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
+	var storageTarget extstore.StorageDriverTargetInfo = extstore.StorageDriverWorkflowInfo{
+		Namespace:    byIDRequest.Namespace,
+		WorkflowID:   opts.WorkflowID,
+		RunID:        opts.RunID,
+		WorkflowType: opts.WorkflowType,
+	}
+	if opts.WorkflowID == "" {
+		storageTarget = extstore.StorageDriverActivityInfo{
+			Namespace:    byIDRequest.Namespace,
+			ActivityID:   opts.ActivityID,
+			RunID:        opts.RunID,
+			ActivityType: opts.ActivityType,
+		}
+	}
+	if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, storageTarget), wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest, wc.rpcTimeout)
