@@ -89,6 +89,15 @@ func TestNotificationModels(t *testing.T) {
 		require.Equal(t, request, decoded)
 	})
 
+	// The server returns the source context as the source invocation encoded it, so the model must decode
+	// the user converter's type-specific encodings, not only JSON.
+	t.Run("source context bytes", func(t *testing.T) {
+		testSourceContextEncoding(t, dc, systemDC, userDC, []byte("source"), converter.MetadataEncodingBinary)
+	})
+	t.Run("source context proto message", func(t *testing.T) {
+		testSourceContextEncoding(t, dc, systemDC, userDC, &commonpb.WorkflowType{Name: "source"}, converter.MetadataEncodingProtoJSON)
+	})
+
 	t.Run("acknowledgement", func(t *testing.T) {
 		payload, err := dc.ToPayload(temporalnexus.OnCompleteResponse{})
 		require.NoError(t, err)
@@ -97,4 +106,43 @@ func TestNotificationModels(t *testing.T) {
 		var response temporalnexus.OnCompleteResponse
 		require.NoError(t, dc.FromPayload(payload, &response))
 	})
+}
+
+func testSourceContextEncoding[SourceContextT any](
+	t *testing.T,
+	dc, systemDC, userDC converter.DataConverter,
+	sourceContext SourceContextT,
+	encoding string,
+) {
+	t.Helper()
+	contextPayload, err := userDC.ToPayload(sourceContext)
+	require.NoError(t, err)
+	require.Equal(t, encoding, codecInnerEncoding(t, contextPayload))
+	result, err := userDC.ToPayload(42)
+	require.NoError(t, err)
+	payload, err := systemDC.ToPayload(&notificationpb.OnCompleteRequest{
+		Result:        &notificationpb.OnCompleteRequest_Success{Success: result},
+		SourceContext: contextPayload,
+	})
+	require.NoError(t, err)
+
+	var decoded temporalnexus.OnCompleteRequest[int, SourceContextT]
+	require.NoError(t, dc.FromPayload(payload, &decoded))
+	require.NotNil(t, decoded.SourceContext)
+	require.Equal(t, sourceContext, *decoded.SourceContext)
+
+	encoded, err := dc.ToPayload(decoded)
+	require.NoError(t, err)
+	var wire notificationpb.OnCompleteRequest
+	require.NoError(t, systemDC.FromPayload(encoded, &wire))
+	require.Equal(t, encoding, codecInnerEncoding(t, wire.GetSourceContext()))
+}
+
+// codecInnerEncoding returns the payload converter encoding under the zlib codec.
+func codecInnerEncoding(t *testing.T, payload *commonpb.Payload) string {
+	t.Helper()
+	decoded, err := converter.NewZlibCodec(converter.ZlibCodecOptions{}).Decode([]*commonpb.Payload{payload})
+	require.NoError(t, err)
+	require.Len(t, decoded, 1)
+	return string(decoded[0].GetMetadata()[converter.MetadataEncoding])
 }
