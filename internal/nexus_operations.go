@@ -154,7 +154,7 @@ type temporalOperationClient struct {
 
 func (c *temporalOperationClient) claimSignal() error {
 	if !c.signaled.CompareAndSwap(false, true) {
-		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			"only one signal can be sent per Nexus operation invocation")
 	}
 	return nil
@@ -177,7 +177,7 @@ func (c *temporalOperationClient) SignalWithStartWorkflow(ctx context.Context, w
 	// An empty ID is defaulted to a fresh UUID per call, so the server has no record to dedupe
 	// against and every retried Nexus task starts another workflow.
 	if workflowID == "" {
-		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			"signalWithStart from a Nexus operation handler requires a workflow ID")
 	}
 	if err := c.claimSignal(); err != nil {

@@ -58,6 +58,7 @@ const (
 	defaultGetHistoryTimeout       = 65 * time.Second
 	defaultGetSystemInfoTimeout    = 5 * time.Second
 	pollUpdateTimeout              = 60 * time.Second
+	pollTimeSkippingTimeout        = 60 * time.Second
 	maxListArchivedWorkflowTimeout = 3 * time.Minute
 )
 
@@ -312,7 +313,7 @@ func (wc *WorkflowClient) getWorkflow(ctx context.Context, workflowID string, ru
 		dataConverter:         converter.WithDataConverterSerializationContext(wc.dataConverter, gwCtx),
 		failureConverter:      converter.WithFailureConverterSerializationContext(wc.failureConverter, gwCtx),
 		registry:              wc.registry,
-		inboundPayloadVisitor: extstore.NewExternalRetrievalVisitor(wc.storageParams.WithLogger(wc.logger)),
+		inboundPayloadVisitor: wc.newInboundPayloadVisitor(),
 	}
 }
 
@@ -588,11 +589,16 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 		data, opts.Err, dataConverter, failureConverter, wc.namespace, cancelAllowed, nil, nil, nil,
 		opts.WorkflowID, "")
 	if msg, ok := request.(proto.Message); ok {
-		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
-			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
-			WorkflowID:   opts.WorkflowID,
-			WorkflowType: opts.WorkflowType,
-		})
+		// A task token alone doesn't identify the activity, so the result is left
+		// untargeted unless the caller names the workflow.
+		storeCtx := ctx
+		if opts.WorkflowID != "" {
+			storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+				Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+				WorkflowID:   opts.WorkflowID,
+				WorkflowType: opts.WorkflowType,
+			})
+		}
 		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
 			return err
 		}
@@ -760,7 +766,17 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
 		ResourceId: getWorkflowResourceId(opts.WorkflowID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
+	// A task token alone doesn't identify the activity, so the details are left
+	// untargeted unless the caller names the workflow.
+	storeCtx := ctx
+	if opts.WorkflowID != "" {
+		storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+			WorkflowID:   opts.WorkflowID,
+			WorkflowType: opts.WorkflowType,
+		})
+	}
+	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request, wc.rpcTimeout)
@@ -807,7 +823,21 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 		Identity:   wc.identity,
 		ResourceId: getActivityResourceId(opts.WorkflowID, opts.ActivityID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
+	var storageTarget extstore.StorageDriverTargetInfo = extstore.StorageDriverWorkflowInfo{
+		Namespace:    byIDRequest.Namespace,
+		WorkflowID:   opts.WorkflowID,
+		RunID:        opts.RunID,
+		WorkflowType: opts.WorkflowType,
+	}
+	if opts.WorkflowID == "" {
+		storageTarget = extstore.StorageDriverActivityInfo{
+			Namespace:    byIDRequest.Namespace,
+			ActivityID:   opts.ActivityID,
+			RunID:        opts.RunID,
+			ActivityType: opts.ActivityType,
+		}
+	}
+	if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, storageTarget), wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest, wc.rpcTimeout)
@@ -1794,8 +1824,7 @@ func (wc *WorkflowClient) ensureInitialized(ctx context.Context) error {
 // ScheduleClient implements Client.ScheduleClient.
 func (wc *WorkflowClient) ScheduleClient() ScheduleClient {
 	return &scheduleClient{
-		workflowClient:         wc,
-		outboundPayloadVisitor: wc.newOutboundPayloadVisitor(),
+		workflowClient: wc,
 	}
 }
 
@@ -1852,12 +1881,21 @@ func (wc *WorkflowClient) Close() {
 	}
 }
 
+func (wc *WorkflowClient) newInboundPayloadVisitor() PayloadVisitor {
+	return extstore.NewExternalRetrievalVisitor(wc.storageParams.WithLogger(wc.logger))
+}
+
 func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
+	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(), wc.newPayloadLimitsCheckVisitor())
+}
+
+func (wc *WorkflowClient) newStoragePayloadVisitor() PayloadVisitor {
+	return extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger))
+}
+
+func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
 	payloadLimitVisitor, _ := newPayloadLimitsVisitor(wc.payloadWarningLimits, wc.logger)
-	return newCompositePayloadVisitor(
-		extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger)),
-		payloadLimitVisitor,
-	)
+	return payloadLimitVisitor
 }
 
 // Register a namespace with temporal server
@@ -2257,6 +2295,7 @@ func (w *workflowClientInterceptor) createStartWorkflowRequest(
 		OnConflictOptions:                   in.Options.onConflictOptions.ToProto(),
 		Priority:                            ConvertToPBPriority(in.Options.Priority),
 		PropagatedNexusSerializationContext: propagatedNexusSerializationContextFromGoContext(ctx),
+		TimeSkippingConfig:                  in.Options.TimeSkippingConfig.toProto(),
 	}
 
 	startRequest.UserMetadata, err = BuildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
@@ -2720,6 +2759,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		Header:                   header,
 		VersioningOverride:       VersioningOverrideToProto(in.Options.VersioningOverride),
 		Priority:                 ConvertToPBPriority(in.Options.Priority),
+		TimeSkippingConfig:       in.Options.TimeSkippingConfig.toProto(),
 	}
 
 	// If this signalWithStart was issued from inside a Nexus operation handler, forward the inbound
