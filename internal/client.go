@@ -309,6 +309,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity.
 		// The errors it can return:
 		//  - serviceerror.NotFound
@@ -691,19 +692,19 @@ type (
 	//
 	// Exposed as: [go.temporal.io/sdk/client.RecordActivityHeartbeatByIDOptions]
 	RecordActivityHeartbeatByIDOptions struct {
-		// Namespace is the Temporal Namespace containing the Workflow Execution.
+		// Namespace is the Temporal Namespace containing the Activity.
 		// If empty, the Client's Namespace is used.
 		// This is the request Namespace used to locate the Activity, matching the
 		// namespace parameter on RecordActivityHeartbeatByID.
 		Namespace string
 
 		// WorkflowID is the ID of the Workflow Execution that scheduled the Activity.
-		//
-		// This field is required.
+		// Leave empty to heartbeat a Standalone Activity.
 		WorkflowID string
 
-		// RunID is the Run ID of the Workflow Execution that scheduled the Activity.
-		// Leave empty to target the latest run for WorkflowID.
+		// RunID is the Run ID of the Workflow Execution that scheduled the Activity,
+		// or the Run ID of the Activity itself for a Standalone Activity.
+		// Leave empty to target the latest run.
 		RunID string
 
 		// ActivityID is the ID of the Activity to heartbeat.
