@@ -713,10 +713,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 			tagAttempt, task.Attempt,
 			tagError, taskErr)
 		emitFailMetric = true
-		failureReason = metrics.FailureReasonWorkflowError
-		if workflowTaskFailureCause(taskErr) == enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR {
-			failureReason = metrics.FailureReasonNonDeterminismError
-		}
+		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
 
@@ -762,10 +759,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		}
 		wtp.logger.Warn("Workflow task postprocess error: "+taskErr.Error(), keyvals...)
 		emitFailMetric = true
-		failureReason = metrics.FailureReasonWorkflowError
-		if errors.As(taskErr, new(payloadSizeError)) {
-			failureReason = metrics.FailureReasonPayloadsTooLarge
-		}
+		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
 
@@ -1095,6 +1089,9 @@ func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservic
 			tagPayloadSizeLimit, errPayloadSize.limit)
 	}
 	wtp.logger.Warn("Workflow task preprocess error: "+visitErr.Error(), keyvals...)
+	incrementWorkflowTaskFailureCounter(
+		wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName())),
+		workflowTaskFailureReason(visitErr))
 	// Submit an explicit failure so the server records the error immediately
 	// rather than waiting for the task to time out.
 	failCompletion := wtp.taskFailureCompletion(task, visitErr)
@@ -1145,6 +1142,9 @@ func workflowQueryFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 	if errors.As(err, new(payloadSizeError)) {
 		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
 	}
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+	}
 	if panicErr, _ := err.(*workflowPanicError); panicErr != nil {
 		if _, badStateMachine := panicErr.value.(stateMachineIllegalStatePanic); badStateMachine {
 			return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
@@ -1174,8 +1174,24 @@ func workflowTaskFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
 	} else if errors.As(err, new(payloadSizeError)) {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	} else if errors.As(err, new(*extstore.ExternalStorageError)) {
+		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
 	}
 	return cause
+}
+
+// workflowTaskFailureReason is the failure_reason a failed workflow task is counted with.
+func workflowTaskFailureReason(err error) string {
+	switch workflowTaskFailureCause(err) {
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR:
+		return metrics.FailureReasonNonDeterminismError
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE:
+		return metrics.FailureReasonPayloadsTooLarge
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE:
+		return metrics.FailureReasonExternalStorageError
+	default:
+		return metrics.FailureReasonWorkflowError
+	}
 }
 
 func (wtp *workflowTaskProcessor) errorToFailWorkflowTaskWithCause(taskToken []byte, workflowId string, err error, cause enumspb.WorkflowTaskFailedCause) *workflowservice.RespondWorkflowTaskFailedRequest {
@@ -1998,6 +2014,8 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 			failureReason := metrics.FailureReasonActivityError
 			if errors.As(result.failureErr, new(payloadSizeError)) {
 				failureReason = metrics.FailureReasonPayloadsTooLarge
+			} else if errors.As(result.failureErr, new(*extstore.ExternalStorageError)) {
+				failureReason = metrics.FailureReasonExternalStorageError
 			}
 			activityMetricsHandler.
 				WithTags(metrics.ActivityTaskFailedTags(failureReason)).
