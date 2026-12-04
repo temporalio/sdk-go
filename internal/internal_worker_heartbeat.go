@@ -323,7 +323,7 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 			task, err := hw.pollWorkerCommand(pollCtx, admission.groupLease)
 			if err != nil {
 				if hw.workerCtx.Err() == nil {
-					hw.logger.Warn("Failed polling worker command task", "Error", err)
+					hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 				}
 				timer := time.NewTimer(time.Second)
 				defer timer.Stop()
@@ -339,7 +339,7 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 			}
 
 			if err := hw.handleWorkerCommandTask(task); err != nil {
-				hw.logger.Warn("Failed handling worker command task", "Error", err)
+				hw.logger.Warn("Failed handling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 			}
 		})
 	}
@@ -373,11 +373,11 @@ func (hw *sharedNamespaceWorker) pollWorkerCommandTask(
 	ctx context.Context,
 	pollerGroupID string,
 ) (*workflowservice.PollNexusTaskQueueResponse, error) {
-	rpcMetricsHandler := hw.metricsHandler.WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue))
 	grpcCtx, cancel := newGRPCContext(
 		ctx,
 		hw.client.rpcTimeout,
-		grpcMetricsHandler(rpcMetricsHandler),
+		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		grpcLongPoll(true),
 		grpcTimeout(pollTaskServiceTimeOut),
 		defaultGrpcRetryParameters(ctx),
@@ -439,6 +439,7 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 		context.Background(),
 		hw.client.rpcTimeout,
 		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		defaultGrpcRetryParameters(context.Background()),
 	)
 	defer cancel()
