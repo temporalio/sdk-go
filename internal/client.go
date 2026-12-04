@@ -1770,7 +1770,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	}
 	payloadCache := resolvePayloadCache(options.PayloadCache, options.DisablePayloadCache)
 	storageParams = storageParams.WithNamespace(options.Namespace).
-		WithPayloadCache(payloadCache, options.MetricsHandler)
+		WithPayloadCache(payloadCache, options.Namespace, options.MetricsHandler)
 
 	storageDriverTypes := collectStorageDriverTypes(options.ExternalStorage.Drivers)
 

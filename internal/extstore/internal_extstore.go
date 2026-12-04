@@ -40,6 +40,8 @@ type StorageParameters struct {
 
 	// payloadCache is nil when payload caching is off.
 	payloadCache PayloadCache
+	// payloadCacheNamespace is the namespace in every payload cache key.
+	payloadCacheNamespace string
 }
 
 // WithOwnDriverOperationLimit returns a copy of p with its own MaxDriverOperations limit,
@@ -66,9 +68,10 @@ func (p StorageParameters) WithNamespace(namespace string) StorageParameters {
 	return p
 }
 
-// WithPayloadCache returns a copy of p that uses cache and reports its metrics to
-// handler, or uses no cache when cache is nil.
-func (p StorageParameters) WithPayloadCache(cache PayloadCache, handler metrics.Handler) StorageParameters {
+// WithPayloadCache returns a copy of p that uses cache with keys for namespace and
+// reports its metrics to handler, or uses no cache when cache is nil.
+func (p StorageParameters) WithPayloadCache(cache PayloadCache, namespace string, handler metrics.Handler) StorageParameters {
+	p.payloadCacheNamespace = namespace
 	p.payloadCache = nil
 	if cache != nil {
 		p.payloadCache = withPayloadCacheMetrics(cache, handler)
@@ -398,7 +401,7 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 			claim:      StorageDriverClaim{ClaimData: ref.ClaimData},
 		})
 		if v.params.payloadCache != nil {
-			cacheKeys = append(cacheKeys, claimCacheKey(ref.DriverName, ref.ClaimData))
+			cacheKeys = append(cacheKeys, claimCacheKey(v.params.payloadCacheNamespace, ref.DriverName, ref.ClaimData))
 		}
 	}
 
@@ -604,7 +607,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 				}
 				result[batch.indices[j]] = refPayload
 				if v.params.payloadCache != nil {
-					v.params.cacheSet(ctx.Context, claimCacheKey(name, claim.ClaimData), batch.payloads[j])
+					v.params.cacheSet(ctx.Context, claimCacheKey(v.params.payloadCacheNamespace, name, claim.ClaimData), batch.payloads[j])
 				}
 			}
 			sizes[i] = batchSize

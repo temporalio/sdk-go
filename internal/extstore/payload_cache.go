@@ -26,13 +26,12 @@ type PayloadCache interface {
 	Set(ctx context.Context, key string, payload *commonpb.Payload) (accepted bool, err error)
 }
 
-// claimCacheKeyPrefix starts every key from claimCacheKey. The key format is
-// the same in every SDK.
+// claimCacheKeyPrefix starts every key from claimCacheKey.
 const claimCacheKeyPrefix = "v0/temporal/extstore/"
 
-// claimCacheKey returns the cache key for an External Storage claim. Claim
-// entries are ordered by the bytes of their keys.
-func claimCacheKey(driverName string, claimData map[string]string) string {
+// claimCacheKey returns the cache key for an External Storage claim in
+// namespace. Claim entries are ordered by the bytes of their keys.
+func claimCacheKey(namespace string, driverName string, claimData map[string]string) string {
 	keys := make([]string, 0, len(claimData))
 	for key := range claimData {
 		keys = append(keys, key)
@@ -41,6 +40,7 @@ func claimCacheKey(driverName string, claimData map[string]string) string {
 
 	var builder strings.Builder
 	builder.WriteString(claimCacheKeyPrefix)
+	writeLengthPrefixed(&builder, namespace)
 	writeLengthPrefixed(&builder, driverName)
 	for _, key := range keys {
 		writeLengthPrefixed(&builder, key)

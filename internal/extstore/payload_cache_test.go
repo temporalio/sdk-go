@@ -78,7 +78,7 @@ func cachedStorageParams(t *testing.T, cache PayloadCache, drivers ...StorageDri
 		PayloadSizeThreshold: 10,
 	})
 	require.NoError(t, err)
-	return params.WithPayloadCache(cache, metrics.NopHandler)
+	return params.WithPayloadCache(cache, "ns", metrics.NopHandler)
 }
 
 func storeOne(t *testing.T, params StorageParameters, payload *commonpb.Payload) *commonpb.Payload {
@@ -89,23 +89,23 @@ func storeOne(t *testing.T, params StorageParameters, payload *commonpb.Payload)
 	return stored[0]
 }
 
-// These expected keys are shared with the other SDKs and must not change.
-func TestClaimCacheKey_MatchesOtherSDKs(t *testing.T) {
-	require.Equal(t, "v0/temporal/extstore/6:aws-s36:bucket3:abc3:key1:1",
-		claimCacheKey("aws-s3", map[string]string{"key": "1", "bucket": "abc"}))
-	require.Equal(t, "v0/temporal/extstore/1:d1:k2:é",
-		claimCacheKey("d", map[string]string{"k": "é"}))
-	require.Equal(t, "v0/temporal/extstore/1:d3:！1:a4:𝄞1:b",
-		claimCacheKey("d", map[string]string{"\U0001D11E": "b", "！": "a"}))
+func TestClaimCacheKey_Format(t *testing.T) {
+	require.Equal(t, "v0/temporal/extstore/5:my-ns6:aws-s36:bucket3:abc3:key1:1",
+		claimCacheKey("my-ns", "aws-s3", map[string]string{"key": "1", "bucket": "abc"}))
+	require.Equal(t, "v0/temporal/extstore/2:ns1:d1:k2:é",
+		claimCacheKey("ns", "d", map[string]string{"k": "é"}))
+	require.Equal(t, "v0/temporal/extstore/2:ns1:d3:！1:a4:𝄞1:b",
+		claimCacheKey("ns", "d", map[string]string{"\U0001D11E": "b", "！": "a"}))
 }
 
 func TestClaimCacheKey_Distinguishes(t *testing.T) {
-	base := claimCacheKey("s3", map[string]string{"bucket": "abc", "key": "1"})
-	require.NotEqual(t, base, claimCacheKey("gcs", map[string]string{"bucket": "abc", "key": "1"}))
-	require.NotEqual(t, base, claimCacheKey("s3", map[string]string{"bucket": "abc", "key": "2"}))
+	base := claimCacheKey("ns", "s3", map[string]string{"bucket": "abc", "key": "1"})
+	require.NotEqual(t, base, claimCacheKey("other-ns", "s3", map[string]string{"bucket": "abc", "key": "1"}))
+	require.NotEqual(t, base, claimCacheKey("ns", "gcs", map[string]string{"bucket": "abc", "key": "1"}))
+	require.NotEqual(t, base, claimCacheKey("ns", "s3", map[string]string{"bucket": "abc", "key": "2"}))
 	require.NotEqual(t,
-		claimCacheKey("s3", map[string]string{"a": "1:b1:2"}),
-		claimCacheKey("s3", map[string]string{"a": "1", "b": "2"}))
+		claimCacheKey("ns", "s3", map[string]string{"a": "1:b1:2"}),
+		claimCacheKey("ns", "s3", map[string]string{"a": "1", "b": "2"}))
 }
 
 func TestStoreVisitor_WritesStoredPayloadToCache(t *testing.T) {
@@ -118,7 +118,7 @@ func TestStoreVisitor_WritesStoredPayloadToCache(t *testing.T) {
 
 	decoded, err := payloadToStorageReference(ref)
 	require.NoError(t, err)
-	cachedPayload, found, err := cache.Get(t.Context(), claimCacheKey("d", decoded.ClaimData))
+	cachedPayload, found, err := cache.Get(t.Context(), claimCacheKey("ns", "d", decoded.ClaimData))
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, proto.Equal(payload, cachedPayload))
@@ -152,6 +152,20 @@ func TestRetrievalVisitor_CacheMissDownloadsAndFillsCache(t *testing.T) {
 	require.Len(t, cache.keys(), 1)
 
 	retrieved, err = visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{ref})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(payload, retrieved[0]))
+	require.Equal(t, 1, driver.retrieveCount)
+}
+
+func TestRetrievalVisitor_OtherNamespaceMissesCache(t *testing.T) {
+	driver := newTestDriver("d")
+	cache := newRecordingPayloadCache()
+	payload := makeOversizedPayload(t, 10)
+	ref := storeOne(t, cachedStorageParams(t, nil, driver).WithPayloadCache(cache, "ns-a", metrics.NopHandler), payload)
+	otherNamespaceParams := cachedStorageParams(t, nil, driver).WithPayloadCache(cache, "ns-b", metrics.NopHandler)
+
+	retrieved, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(otherNamespaceParams), []*commonpb.Payload{ref})
+
 	require.NoError(t, err)
 	require.True(t, proto.Equal(payload, retrieved[0]))
 	require.Equal(t, 1, driver.retrieveCount)
@@ -274,7 +288,7 @@ func TestPayloadCacheMetrics(t *testing.T) {
 }
 
 func TestWithPayloadCache_NoCacheStaysOff(t *testing.T) {
-	params := StorageParameters{}.WithPayloadCache(nil, metrics.NewCapturingHandler())
+	params := StorageParameters{}.WithPayloadCache(nil, "ns", metrics.NewCapturingHandler())
 	require.Nil(t, params.payloadCache)
 }
 
@@ -283,8 +297,8 @@ func TestWithPayloadCache_ReplacesEarlierCache(t *testing.T) {
 	handler := metrics.NewCapturingHandler()
 	cache := newRecordingPayloadCache()
 	params := StorageParameters{}.
-		WithPayloadCache(cache, handler.WithTags(map[string]string{metrics.TaskQueueTagName: "first"})).
-		WithPayloadCache(cache, handler.WithTags(map[string]string{metrics.TaskQueueTagName: "second"}))
+		WithPayloadCache(cache, "ns", handler.WithTags(map[string]string{metrics.TaskQueueTagName: "first"})).
+		WithPayloadCache(cache, "ns", handler.WithTags(map[string]string{metrics.TaskQueueTagName: "second"}))
 
 	params.cacheSet(ctx, "k", makeOversizedPayload(t, 10))
 	_, found := params.cacheGet(ctx, "k")
