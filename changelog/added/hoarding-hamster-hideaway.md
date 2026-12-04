@@ -1,0 +1,1 @@
+**Experimental**: Opt-in payload caching is now available. External Storage is the only feature currently using it. To enable it, set `client.Options.PayloadCache` to a cache (e.g. `converter.NewInMemoryPayloadCache`) or set `client.Options.DisablePayloadCache` to true to disable caching.

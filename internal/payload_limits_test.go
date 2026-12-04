@@ -489,9 +489,10 @@ func TestPayloadLimitsVisitorSpecializations(t *testing.T) {
 // TestPayloadLimitsVisitorQueryResultConcurrentVisit's offload subtest, so
 // storeCount and data are guarded by mu rather than left as plain fields.
 type countingStorageDriver struct {
-	mu         sync.Mutex
-	storeCount int
-	data       map[string]*commonpb.Payload
+	mu            sync.Mutex
+	storeCount    int
+	retrieveCount int
+	data          map[string]*commonpb.Payload
 }
 
 func newCountingStorageDriver() *countingStorageDriver {
@@ -517,6 +518,7 @@ func (d *countingStorageDriver) Store(_ extstore.StorageDriverStoreContext, payl
 func (d *countingStorageDriver) Retrieve(_ extstore.StorageDriverRetrieveContext, claims []extstore.StorageDriverClaim) ([]*commonpb.Payload, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.retrieveCount++
 	out := make([]*commonpb.Payload, len(claims))
 	for i, c := range claims {
 		out[i] = d.data[c.ClaimData["key"]]
@@ -528,6 +530,12 @@ func (d *countingStorageDriver) storeCalls() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.storeCount
+}
+
+func (d *countingStorageDriver) retrieveCalls() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.retrieveCount
 }
 
 // decliningSelector is an extstore.StorageDriverSelector that always leaves the
