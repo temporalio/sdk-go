@@ -78,6 +78,7 @@ const (
 	NexusOperationTagName   = "nexus_operation"
 	FailureReasonTagName    = "failure_reason"
 	TaskQueueTagName        = "task_queue"
+	WorkerCommandsTagName   = "worker_commands"
 	OperationTagName        = "operation"
 	CauseTagName            = "cause"
 	RequestFailureCode      = "status_code"
