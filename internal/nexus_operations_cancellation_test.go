@@ -25,19 +25,13 @@ func TestNexusTestClientCancellationCause(t *testing.T) {
 			env := suite.NewTestWorkflowEnvironment()
 			client := &testSuiteClientForNexusOperations{env: env.impl}
 			ctx := context.WithValue(t.Context(), IsWorkflowRunOpContextKey, true)
-			result := make(chan error, 1)
+			var result <-chan error
 			env.SetOnChildWorkflowStartedListener(func(*WorkflowInfo, Context, converter.EncodedValues) {
-				// The client waits for a callback on the test environment's event loop.
-				go func() {
-					if tc.legacy {
-						result <- client.CancelWorkflow(ctx, "nexus-cancel-target", "")
-					} else {
-						result <- client.CancelWorkflowWithOptions(ctx, CancelWorkflowOptions{
-							WorkflowID: "nexus-cancel-target",
-							Reason:     tc.reason,
-						})
-					}
-				}()
+				options := CancelWorkflowOptions{WorkflowID: "nexus-cancel-target"}
+				if !tc.legacy {
+					options.Reason = tc.reason
+				}
+				result = client.requestCancelWorkflowWithOptions(ctx, options)
 			})
 			child := func(ctx Context) (string, error) {
 				_ = Await(ctx, func() bool { return false })

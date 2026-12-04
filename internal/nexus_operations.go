@@ -601,14 +601,21 @@ func (t *testSuiteClientForNexusOperations) CancelWorkflow(ctx context.Context, 
 
 // CancelWorkflowWithOptions implements Client.
 func (t *testSuiteClientForNexusOperations) CancelWorkflowWithOptions(ctx context.Context, options CancelWorkflowOptions) error {
+	return <-t.requestCancelWorkflowWithOptions(ctx, options)
+}
+
+func (t *testSuiteClientForNexusOperations) requestCancelWorkflowWithOptions(
+	ctx context.Context,
+	options CancelWorkflowOptions,
+) <-chan error {
 	if set, ok := ctx.Value(IsWorkflowRunOpContextKey).(bool); !ok || !set {
 		panic("not implemented in the test environment")
 	}
-	doneCh := make(chan error)
+	doneCh := make(chan error, 1)
 	t.env.cancelWorkflowByIDWithReason(options.WorkflowID, options.RunID, options.Reason, func(result *commonpb.Payloads, err error) {
 		doneCh <- err
 	})
-	return <-doneCh
+	return doneCh
 }
 
 // CheckHealth implements Client.
