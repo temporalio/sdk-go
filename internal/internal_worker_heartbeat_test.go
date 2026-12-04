@@ -287,67 +287,111 @@ func TestWorkerCommandPollUsesWorkerCommandsQueue(t *testing.T) {
 	}
 }
 
-func TestWorkerCommandRPCMetrics(t *testing.T) {
+func TestWorkerCommandFailureDiagnostics(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const queue = "temporal-sys/worker-commands/test-ns/grouping-key"
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		handler := metrics.NewCapturingHandler()
+		logger := ilog.NewMemoryLogger()
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+		interceptors := requiredInterceptors(&ClientOptions{}, &atomic.Bool{})
+		runRPC := func(ctx context.Context, method string, req any, attempt func() error) error {
+			invoke := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				return attempt()
+			}
+			for i := len(interceptors) - 1; i >= 0; i-- {
+				interceptor, next := interceptors[i], invoke
+				invoke = func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, opts ...grpc.CallOption) error {
+					return interceptor(ctx, method, req, reply, cc, next, opts...)
+				}
+			}
+			return invoke(ctx, workflowservice.WorkflowService_ServiceDesc.ServiceName+"/"+method, req, nil, nil)
+		}
 
-	const (
-		namespace    = "test-ns"
-		controlQueue = "temporal-sys/worker-commands/test-ns/grouping-key"
-	)
-	ctrl := gomock.NewController(t)
-	mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
-	handler := metrics.NewCapturingHandler()
-	interceptor := metrics.NewGRPCInterceptor(metrics.NopHandler, "", false)
-	rpcErr := status.Error(codes.Unavailable, "unavailable")
-	invoke := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
-		return rpcErr
-	}
-	mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
-			require.Equal(t, controlQueue, req.GetTaskQueue().GetName())
-			return nil, interceptor(ctx, "PollNexusTaskQueue", req, nil, nil, invoke)
-		})
-	mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(func(ctx context.Context, req *workflowservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
-			return nil, interceptor(ctx, "RespondNexusTaskCompleted", req, nil, nil, invoke)
-		})
-	hw := &sharedNamespaceWorker{
-		client:                 &WorkflowClient{workflowService: mockService},
-		namespace:              namespace,
-		workerControlTaskQueue: controlQueue,
-		metricsHandler:         handler.WithTags(metrics.RootTags(namespace)),
-	}
+		var pollAttempts, replyAttempts int
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				require.Equal(t, queue, req.GetTaskQueue().GetName())
+				err := runRPC(ctx, "PollNexusTaskQueue", req, func() error {
+					pollAttempts++
+					switch pollAttempts {
+					case 1:
+						return status.Error(codes.PermissionDenied, "terminal poll failure")
+					case 2:
+						return status.Error(codes.Unavailable, "retryable poll failure")
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				if pollAttempts == 5 {
+					cancel()
+					return nil, nil
+				}
+				return &workflowservice.PollNexusTaskQueueResponse{
+					TaskToken: []byte("task"),
+					Request: &nexuspb.Request{Variant: &nexuspb.Request_StartOperation{
+						StartOperation: &nexuspb.StartOperationRequest{},
+					}},
+				}, nil
+			}).AnyTimes()
+		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *workflowservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
+				err := runRPC(ctx, "RespondNexusTaskCompleted", req, func() error {
+					replyAttempts++
+					switch replyAttempts {
+					case 1:
+						return status.Error(codes.Unavailable, "retryable reply failure")
+					case 3:
+						return status.Error(codes.PermissionDenied, "terminal reply failure")
+					}
+					return nil
+				})
+				return &workflowservice.RespondNexusTaskCompletedResponse{}, err
+			}).Times(2)
+		hw := &sharedNamespaceWorker{
+			client:                 &WorkflowClient{workflowService: mockService},
+			namespace:              "test-ns",
+			workerCtx:              ctx,
+			workerControlTaskQueue: queue,
+			metricsHandler:         handler.WithTags(metrics.RootTags("test-ns")),
+			pollerGroups:           newTestPollerGroupManager(),
+			logger:                 logger,
+		}
+		hw.runWorkerCommands(ctx)
 
-	_, err := hw.pollWorkerCommandTask(t.Context(), "")
-	require.ErrorIs(t, err, rpcErr)
-	err = hw.handleWorkerCommandTask(&workflowservice.PollNexusTaskQueueResponse{
-		Request: &nexuspb.Request{
-			Variant: &nexuspb.Request_StartOperation{
-				StartOperation: &nexuspb.StartOperationRequest{},
-			},
-		},
+		require.Equal(t, 5, pollAttempts)
+		require.Equal(t, 3, replyAttempts)
+		lines := logger.Lines()
+		require.Len(t, lines, 2)
+		require.Regexp(t, "^WARN +Failed polling worker command task TaskQueue "+queue, lines[0])
+		require.Regexp(t, "^WARN +Failed handling worker command task TaskQueue "+queue, lines[1])
+
+		counts := map[string]int64{}
+		for _, counter := range handler.Counters() {
+			require.Equal(t, "true", counter.Tags[metrics.WorkerCommandsTagName])
+			require.Equal(t, metrics.NoneTagValue, counter.Tags[metrics.TaskQueueTagName])
+			counts[counter.Name] += counter.Value()
+		}
+		require.EqualValues(t, 4, counts[metrics.TemporalLongRequest])
+		require.EqualValues(t, 2, counts[metrics.TemporalRequest])
+		require.EqualValues(t, 1, counts[metrics.TemporalLongRequestFailure])
+		require.EqualValues(t, 1, counts[metrics.TemporalRequestFailure])
+		require.EqualValues(t, 2, counts[metrics.TemporalLongRequestFailure+attemptSuffix])
+		require.EqualValues(t, 2, counts[metrics.TemporalRequestFailure+attemptSuffix])
+
+		timerNames := map[string]bool{}
+		for _, timer := range handler.Timers() {
+			require.Equal(t, "true", timer.Tags[metrics.WorkerCommandsTagName])
+			require.Equal(t, metrics.NoneTagValue, timer.Tags[metrics.TaskQueueTagName])
+			timerNames[timer.Name] = true
+		}
+		require.True(t, timerNames[metrics.TemporalLongRequestLatency])
+		require.True(t, timerNames[metrics.TemporalRequestLatency])
 	})
-	require.ErrorIs(t, err, rpcErr)
-
-	counters := handler.Counters()
-	require.Len(t, counters, 4)
-	require.Equal(t, metrics.TemporalLongRequest, counters[0].Name)
-	require.Equal(t, metrics.TemporalLongRequestFailure, counters[1].Name)
-	require.Equal(t, metrics.TemporalRequest, counters[2].Name)
-	require.Equal(t, metrics.TemporalRequestFailure, counters[3].Name)
-	for _, counter := range counters {
-		require.Equal(t, "true", counter.Tags["worker_commands"])
-		require.Equal(t, metrics.NoneTagValue, counter.Tags[metrics.TaskQueueTagName])
-		require.EqualValues(t, 1, counter.Value())
-	}
-	timers := handler.Timers()
-	require.Len(t, timers, 2)
-	require.Equal(t, metrics.TemporalLongRequestLatency, timers[0].Name)
-	require.Equal(t, metrics.TemporalRequestLatency, timers[1].Name)
-	for _, timer := range timers {
-		require.Equal(t, "true", timer.Tags["worker_commands"])
-		require.Equal(t, metrics.NoneTagValue, timer.Tags[metrics.TaskQueueTagName])
-	}
 }
 
 func TestWorkerCommandFirstPollUsesDescribeNamespacePollerGroups(t *testing.T) {
