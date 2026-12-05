@@ -413,15 +413,24 @@ func TestNexusBackedUpdateOutcomeSerializationContext(t *testing.T) {
 		propagated        *nexuspb.PropagatedSerializationContext
 		expectedContext   converter.SerializationContext
 		expectedSignature string
+		expectedTargets   map[string]converter.StorageDriverNexusInfo
 	}{
 		// A Nexus handler returns the update's outcome to its caller.
-		{name: "nexus-backed", propagated: nexusSerializationContextToProto(nexusContext), expectedContext: nexusContext, expectedSignature: "endpoint:service:operation"},
+		{
+			name: "nexus-backed", propagated: nexusSerializationContextToProto(nexusContext), expectedContext: nexusContext, expectedSignature: "endpoint:service:operation",
+			expectedTargets: map[string]converter.StorageDriverNexusInfo{
+				"succeeded": nexusStorageTarget(nexusContext),
+				"failed":    nexusStorageTarget(nexusContext),
+				"rejected":  nexusStorageTarget(nexusContext),
+			},
+		},
 		{name: "not nexus-backed", expectedContext: workflowContext, expectedSignature: "workflow-id"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dataConverter := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &serCtxSigningCodec{})
 			failureConverter := newNexusCapturingFailureConverter()
 			env := &workflowEnvironmentImpl{
+				workflowInfo:         &WorkflowInfo{},
 				sdkFlags:             testSDKFlags,
 				commandsHelper:       newCommandsHelper(),
 				rootDataConverter:    dataConverter,
@@ -454,6 +463,7 @@ func TestNexusBackedUpdateOutcomeSerializationContext(t *testing.T) {
 				{context: tc.expectedContext, direction: "encode"},
 				{context: tc.expectedContext, direction: "encode"},
 			}, failureConverter.captured())
+			require.Equal(t, tc.expectedTargets, env.workflowInfo.nexusUpdateStorageTargets)
 		})
 	}
 }

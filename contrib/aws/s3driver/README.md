@@ -60,7 +60,7 @@ Credentials and region are resolved automatically from the standard AWS credenti
 
 ## Key Structure
 
-Payloads are stored under content-addressable keys derived from a SHA-256 hash of the serialized payload bytes, segmented by Namespace and Workflow/Standalone Activity identifiers when the target is available:
+Payloads are stored under content-addressable keys derived from a SHA-256 hash of the serialized payload bytes, segmented by Namespace and Workflow/Standalone Activity identifiers, or by Nexus Endpoint, Service and Operation, when the target is available:
 
 ```
 # Workflow payload
@@ -69,7 +69,10 @@ v0/ns/<namespace>/wt/<workflow-type>/wi/<workflow-id>/ri/<run-id>/d/sha256/<hash
 # Standalone Activity payload
 v0/ns/<namespace>/at/<activity-type>/ai/<activity-id>/ri/<run-id>/d/sha256/<hash>
 
-# No target: namespace of the client or worker
+# Nexus Operation payload
+v0/ep/<endpoint>/sv/<service>/op/<operation>/d/sha256/<hash>
+
+# No target, or a Nexus target without an Endpoint: namespace of the client or worker
 v0/ns/<namespace>/d/sha256/<hash>
 ```
 
@@ -77,6 +80,7 @@ Characters outside S3's safe set (alphanumerics and `!-_.*'()`) are percent-enco
 
 ## Notes
 
+- Nexus Operation payloads are scoped by Endpoint, not Namespace: the caller and the handler of an Operation can run in different Namespaces, and each reads what the other stores. Grant both access to the `v0/ep/<endpoint>/` prefix.
 - Any driver used to store payloads must also be configured on the component that retrieves them. If the client stores Workflow inputs using this driver, the worker must include it in its `ExternalStorage.Drivers` list to retrieve them.
 - The target S3 bucket must already exist; the driver will not create it.
 - Identical serialized bytes within the same Namespace and Workflow (or Standalone Activity) share the same S3 object — the key is content-addressable within that scope. The same bytes used across different Workflows or Namespaces produce distinct S3 objects because the key includes the Namespace and Workflow/Standalone Activity identifiers.

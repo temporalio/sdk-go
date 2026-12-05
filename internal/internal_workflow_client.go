@@ -590,9 +590,11 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 		opts.WorkflowID, "")
 	if msg, ok := request.(proto.Message); ok {
 		// A task token alone doesn't identify the activity, so the result is left
-		// untargeted unless the caller names the workflow.
+		// untargeted unless the caller names the workflow or the Nexus operation.
 		storeCtx := ctx
-		if opts.WorkflowID != "" {
+		if opts.NexusSerializationContext != nil {
+			storeCtx = extstore.WithStorageTarget(ctx, nexusStorageTarget(*opts.NexusSerializationContext))
+		} else if opts.WorkflowID != "" {
 			storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
 				Namespace:    cmp.Or(opts.Namespace, wc.namespace),
 				WorkflowID:   opts.WorkflowID,
@@ -715,13 +717,16 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 	request := convertActivityResultToRespondRequestByID(wc.identity, opts.Namespace, "", opts.ActivityRunID, opts.ActivityID,
 		data, opts.Err, dataConverter, failureConverter, cancelAllowed)
 	if msg, ok := request.(proto.Message); ok {
-		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverActivityInfo{
+		var target extstore.StorageDriverTargetInfo = extstore.StorageDriverActivityInfo{
 			Namespace:    opts.Namespace,
 			ActivityID:   opts.ActivityID,
 			RunID:        opts.ActivityRunID,
 			ActivityType: opts.ActivityType,
-		})
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		}
+		if opts.NexusSerializationContext != nil {
+			target = nexusStorageTarget(*opts.NexusSerializationContext)
+		}
+		if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, target), wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
 			return err
 		}
 	}

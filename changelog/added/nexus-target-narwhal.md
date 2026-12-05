@@ -1,0 +1,1 @@
+**Experimental**: Added `converter.StorageDriverNexusInfo`, an external storage target that identifies a Nexus operation by endpoint, service and operation. A workflow scheduling a Nexus operation, a standalone Nexus client starting one, and the Nexus handler now store the operation's payloads with this target.

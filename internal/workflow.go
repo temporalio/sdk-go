@@ -1626,6 +1626,9 @@ type WorkflowInfo struct {
 	// currentRunID is the current run ID of the workflow task, deterministic over reset
 	currentRunID                        string
 	propagatedNexusSerializationContext *nexuspb.PropagatedSerializationContext
+	// nexusUpdateStorageTargets is keyed by update ID. It holds the storage target for the outcome
+	// of each update that a Nexus handler sent, which outlives the update's protocol instance.
+	nexusUpdateStorageTargets map[string]converter.StorageDriverNexusInfo
 }
 
 // UpdateInfo information about a currently running update

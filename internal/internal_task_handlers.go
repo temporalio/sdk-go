@@ -2601,7 +2601,11 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		if outboundBase == nil {
 			outboundBase = context.Background()
 		}
-		outboundCtx := extstore.WithStorageTarget(outboundBase, storageTarget)
+		completionTarget := storageTarget
+		if propagated := t.GetPropagatedNexusSerializationContext(); propagated != nil {
+			completionTarget = nexusStorageTarget(nexusSerializationContextFromProto(propagated))
+		}
+		outboundCtx := extstore.WithStorageTarget(outboundBase, completionTarget)
 		if err := visitProtoPayloads(outboundCtx, ath.outboundPayloadVisitor, msg, ath.storageParams.MaxOperationsPerMessage()); err != nil {
 			return activityTaskResult{
 				response:   ath.visitorErrorToActivityFailure("Activity task postprocess error: ", t, err),

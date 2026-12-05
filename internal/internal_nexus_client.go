@@ -16,6 +16,7 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/extstore"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -723,7 +724,12 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 	if in.Options.StartToCloseTimeout > 0 {
 		request.StartToCloseTimeout = durationpb.New(in.Options.StartToCloseTimeout)
 	}
-	if err := visitProtoPayloads(ctx, w.outboundPayloadVisitor, request, 0); err != nil {
+	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverNexusInfo{
+		Endpoint:  in.Endpoint,
+		Service:   in.Service,
+		Operation: in.OperationType,
+	})
+	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
 		return nil, err
 	}
 

@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	"go.temporal.io/sdk/log"
 )
 
@@ -198,12 +199,17 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// Offload any large result or failure payloads to external storage before the failure count below. A storage
 	// failure replaces the task outcome, so the task counts as failed only once.
 	if err == nil {
+		storeCtx := extstore.WithStorageTarget(ntp.backgroundContext, converter.StorageDriverNexusInfo{
+			Endpoint:  nctx.nexusSerializationContext.Endpoint,
+			Service:   nctx.nexusSerializationContext.Service,
+			Operation: nctx.nexusSerializationContext.Operation,
+		})
 		if res != nil {
-			if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
+			if visitErr := visitProtoPayloads(storeCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
 				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation result in external storage", visitErr)
 			}
 		} else if failure != nil {
-			if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
+			if visitErr := visitProtoPayloads(storeCtx, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
 				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation failure in external storage", visitErr)
 			}
 		}
