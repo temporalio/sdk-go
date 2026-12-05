@@ -58,6 +58,16 @@ func extStoreNexusBigResultCaller(ctx workflow.Context, endpoint string) (int, e
 	return len(res), err
 }
 
+func extStoreNexusSummaryCaller(ctx workflow.Context, endpoint string) (int, error) {
+	c := workflow.NewNexusClient(endpoint, extStoreNexusServiceName)
+	var res int
+	err := c.ExecuteOperation(ctx, extStoreNexusSizeOp, "small", workflow.NexusOperationOptions{
+		ScheduleToCloseTimeout: 20 * time.Second,
+		Summary:                oversized(1),
+	}).Get(ctx, &res)
+	return res, err
+}
+
 // transientFailDriver fails the first store and/or retrieve call, then delegates to
 // the embedded in-memory driver. It simulates a transient storage-driver outage.
 type transientFailDriver struct {
@@ -153,6 +163,15 @@ func startNexusExtStoreCaller(t *testing.T, ctx context.Context, c client.Client
 	return run
 }
 
+func requireNexusStoreTargets(t *testing.T, driver *memStorageDriver, want converter.StorageDriverNexusInfo) {
+	t.Helper()
+	ctxs := driver.getStoreContexts()
+	require.NotEmpty(t, ctxs)
+	for _, ctx := range ctxs {
+		require.Equal(t, want, ctx.Target)
+	}
+}
+
 // TestNexusExternalStorageOperationInput verifies that an operation input offloaded to
 // external storage by the caller is retrieved before the handler runs.
 func TestNexusExternalStorageOperationInput(t *testing.T) {
@@ -174,6 +193,74 @@ func TestNexusExternalStorageOperationInput(t *testing.T) {
 	store, retrieve := driver.getStoreCounts()
 	require.Greater(t, store, 0, "caller should have offloaded the large input")
 	require.Greater(t, retrieve, 0, "handler should have retrieved the offloaded input")
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: extStoreNexusSizeOp.Name(),
+	})
+}
+
+// TestNexusExternalStorageOperationSummary verifies that the caller stores an
+// operation's summary against the operation, not the calling workflow.
+func TestNexusExternalStorageOperationSummary(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+	w := newNexusExtStoreWorker(t, c, taskQueue, extStoreNexusSummaryCaller)
+	defer w.Stop()
+
+	run := startNexusExtStoreCaller(t, ctx, c, taskQueue, extStoreNexusSummaryCaller, endpoint)
+	require.NoError(t, run.Get(ctx, nil))
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: extStoreNexusSizeOp.Name(),
+	})
+}
+
+// TestNexusExternalStorageStandaloneOperation verifies that a standalone Nexus
+// client stores the operation's input and summary against the operation.
+func TestNexusExternalStorageStandaloneOperation(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+	w := newNexusExtStoreWorker(t, c, taskQueue, extStoreNexusSizeCaller)
+	defer w.Stop()
+
+	nexusClient, err := c.NewNexusClient(client.NexusClientOptions{
+		Endpoint: endpoint,
+		Service:  extStoreNexusServiceName,
+	})
+	require.NoError(t, err)
+	// Standalone starts fail while the endpoint registry propagates.
+	var handle client.NexusOperationHandle
+	require.Eventually(t, func() bool {
+		var executeErr error
+		handle, executeErr = nexusClient.ExecuteOperation(ctx, extStoreNexusSizeOp, oversized(72), client.StartNexusOperationOptions{
+			ID:                     "nexus-ext-standalone-" + uuid.NewString(),
+			ScheduleToCloseTimeout: 20 * time.Second,
+			Summary:                oversized(1),
+		})
+		return executeErr == nil
+	}, 10*time.Second, 100*time.Millisecond, "timed out waiting for endpoint to propagate")
+	var res int
+	require.NoError(t, handle.Get(ctx, &res))
+	require.Equal(t, len(oversized(72)), res)
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: extStoreNexusSizeOp.Name(),
+	})
 }
 
 // TestNexusExternalStorageOperationResult verifies that a large synchronous result is
@@ -197,6 +284,11 @@ func TestNexusExternalStorageOperationResult(t *testing.T) {
 	store, retrieve := driver.getStoreCounts()
 	require.Greater(t, store, 0, "handler should have offloaded the large result")
 	require.Greater(t, retrieve, 0, "caller should have retrieved the offloaded result")
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: extStoreNexusBigResultOp.Name(),
+	})
 }
 
 // TestNexusExternalStorageTransientStoreFailureRecovers verifies that a transient

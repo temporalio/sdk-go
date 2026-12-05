@@ -2057,6 +2057,40 @@ func (s *ExternalStorageTestSuite) TestTargetContext_StartChildWorkflow() {
 	}, ctxs[3].Target)
 }
 
+// extStoreTargetSummaryParentWorkflow starts a child workflow with a large
+// summary and a small input.
+func extStoreTargetSummaryParentWorkflow(ctx workflow.Context) error {
+	info := workflow.GetInfo(ctx)
+	childOpts := workflow.ChildWorkflowOptions{
+		WorkflowID:    info.WorkflowExecution.ID + "/child",
+		StaticSummary: oversized(1),
+	}
+	return workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, childOpts), extStoreTargetWorkflow, "small").Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_StartChildWorkflowSummary() {
+	s.worker.RegisterWorkflow(extStoreTargetSummaryParentWorkflow)
+	s.worker.RegisterWorkflow(extStoreTargetWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	parentWFID := "ext-target-child-summary-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(parentWFID), extStoreTargetSummaryParentWorkflow)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+
+	// The summary is the only large payload, and it is stored for the child.
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   parentWFID + "/child",
+		WorkflowType: "extStoreTargetWorkflow",
+	}, ctxs[0].Target)
+}
+
 type recordingSelector struct {
 	driver converter.StorageDriver
 	mu     sync.Mutex

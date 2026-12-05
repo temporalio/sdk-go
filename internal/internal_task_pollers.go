@@ -2298,44 +2298,11 @@ func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payl
 }
 
 func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
-	switch attrs := msg.(type) {
-	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:    v.workflowInfo.Namespace,
-			WorkflowType: attrs.WorkflowType.GetName(),
-			WorkflowID:   attrs.WorkflowId,
-		})
-	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:  v.workflowInfo.Namespace,
-			WorkflowID: attrs.Execution.GetWorkflowId(),
-			RunID:      attrs.Execution.GetRunId(),
-		})
-	case *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes:
-		// The new run keeps the same workflow ID. WorkflowType comes from the
-		// command if specified (type change), otherwise falls back to the current
-		// type already in context. RunID is omitted — the new run hasn't started.
-		wfType := attrs.WorkflowType.GetName()
-		if wfType == "" {
-			wfType = v.workflowInfo.WorkflowType.Name
-		}
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:    v.workflowInfo.Namespace,
-			WorkflowID:   v.workflowInfo.WorkflowExecution.ID,
-			WorkflowType: wfType,
-		})
-	case *commandpb.CompleteWorkflowExecutionCommandAttributes:
-		// Set target to parent context if not a continue-as-new workflow
-		if v.workflowInfo.ParentWorkflowExecution != nil && v.workflowInfo.ContinuedExecutionRunID == "" {
-			ns := v.workflowInfo.ParentWorkflowNamespace
-			if ns == "" {
-				ns = v.workflowInfo.Namespace
-			}
-			ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-				Namespace:  ns,
-				WorkflowID: v.workflowInfo.ParentWorkflowExecution.ID,
-				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
-			})
+	// The target is set on the command rather than on its attributes so that it
+	// also covers the command's user metadata.
+	if cmd, ok := msg.(*commandpb.Command); ok {
+		if target := v.commandStorageTarget(cmd); target != nil {
+			ctx = extstore.WithStorageTarget(ctx, target)
 		}
 	}
 
@@ -2344,4 +2311,59 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 	}
 
 	return ctx, nil
+}
+
+// commandStorageTarget returns the storage target for a command's payloads, or
+// nil when they keep the current workflow's target.
+func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command) converter.StorageDriverTargetInfo {
+	switch a := cmd.GetAttributes().(type) {
+	case *commandpb.Command_StartChildWorkflowExecutionCommandAttributes:
+		attrs := a.StartChildWorkflowExecutionCommandAttributes
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    v.workflowInfo.Namespace,
+			WorkflowType: attrs.GetWorkflowType().GetName(),
+			WorkflowID:   attrs.GetWorkflowId(),
+		}
+	case *commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes:
+		attrs := a.SignalExternalWorkflowExecutionCommandAttributes
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:  v.workflowInfo.Namespace,
+			WorkflowID: attrs.GetExecution().GetWorkflowId(),
+			RunID:      attrs.GetExecution().GetRunId(),
+		}
+	case *commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes:
+		// The new run keeps the same workflow ID. WorkflowType comes from the
+		// command if specified (type change), otherwise falls back to the current
+		// type already in context. RunID is omitted — the new run hasn't started.
+		wfType := a.ContinueAsNewWorkflowExecutionCommandAttributes.GetWorkflowType().GetName()
+		if wfType == "" {
+			wfType = v.workflowInfo.WorkflowType.Name
+		}
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    v.workflowInfo.Namespace,
+			WorkflowID:   v.workflowInfo.WorkflowExecution.ID,
+			WorkflowType: wfType,
+		}
+	case *commandpb.Command_CompleteWorkflowExecutionCommandAttributes:
+		// Set target to parent context if not a continue-as-new workflow
+		if v.workflowInfo.ParentWorkflowExecution != nil && v.workflowInfo.ContinuedExecutionRunID == "" {
+			ns := v.workflowInfo.ParentWorkflowNamespace
+			if ns == "" {
+				ns = v.workflowInfo.Namespace
+			}
+			return converter.StorageDriverWorkflowInfo{
+				Namespace:  ns,
+				WorkflowID: v.workflowInfo.ParentWorkflowExecution.ID,
+				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
+			}
+		}
+	case *commandpb.Command_ScheduleNexusOperationCommandAttributes:
+		attrs := a.ScheduleNexusOperationCommandAttributes
+		return converter.StorageDriverNexusInfo{
+			Endpoint:  attrs.GetEndpoint(),
+			Service:   attrs.GetService(),
+			Operation: attrs.GetOperation(),
+		}
+	}
+	return nil
 }
