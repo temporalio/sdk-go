@@ -2659,9 +2659,14 @@ func (ath *activityTaskHandlerImpl) visitorErrorToActivityFailure(msgPrefix stri
 
 	ath.logger.Error(msgPrefix+err.Error(), keyvals...)
 
+	cause := enumspb.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		cause = enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+	}
 	return &workflowservice.RespondActivityTaskFailedRequest{
 		TaskToken: t.TaskToken,
 		Failure:   ath.failureConverter.ErrorToFailure(err),
+		Cause:     cause,
 		Identity:  ath.identity,
 		Namespace: ath.namespace,
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
