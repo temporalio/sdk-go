@@ -1667,6 +1667,93 @@ func (s *ExternalStorageTestSuite) TestTargetContext_CompleteActivityByActivityI
 	}, ctxs[0].Target)
 }
 
+// startPendingStandaloneActivity starts a standalone activity that waits for async completion and
+// returns its task token and handle.
+func (s *ExternalStorageTestSuite) startPendingStandaloneActivity(ctx context.Context, name string) ([]byte, client.ActivityHandle) {
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: name})
+	s.NoError(s.worker.Start())
+
+	handle, err := s.client.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  "ext-target-" + name + "-" + uuid.NewString(),
+		TaskQueue:           s.taskQueueName,
+		StartToCloseTimeout: 15 * time.Second,
+	}, name)
+	s.NoError(err)
+
+	select {
+	case taskToken := <-taskTokenCh:
+		return taskToken, handle
+	case <-ctx.Done():
+		s.FailNow("timed out waiting for standalone activity to start")
+		return nil, nil
+	}
+}
+
+var extStoreNexusCompletionContext = converter.NexusSerializationContext{
+	Endpoint:  "ext-endpoint",
+	Service:   "ext-service",
+	Operation: "ext-operation",
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_CompleteActivityByActivityIDWithNexusContext() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	_, handle := s.startPendingStandaloneActivity(ctx, "extStoreAsyncNexusByIDActivity")
+
+	s.driver.resetStoreContexts()
+	nexusContext := extStoreNexusCompletionContext
+	s.NoError(s.client.CompleteActivityByActivityIDWithOptions(ctx, client.CompleteActivityByActivityIDOptions{
+		Namespace:                 s.config.Namespace,
+		ActivityID:                handle.GetID(),
+		ActivityRunID:             handle.GetRunID(),
+		ActivityType:              "extStoreAsyncNexusByIDActivity",
+		NexusSerializationContext: &nexusContext,
+		Result:                    oversized(72),
+	}))
+	s.NoError(handle.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+	s.Equal(converter.StorageDriverNexusInfo{
+		Endpoint:  nexusContext.Endpoint,
+		Service:   nexusContext.Service,
+		Operation: nexusContext.Operation,
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_CompleteActivityWithNexusContext() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	taskToken, handle := s.startPendingStandaloneActivity(ctx, "extStoreAsyncNexusTokenActivity")
+
+	s.driver.resetStoreContexts()
+	nexusContext := extStoreNexusCompletionContext
+	s.NoError(s.client.CompleteActivityWithOptions(ctx, client.CompleteActivityOptions{
+		TaskToken:                 taskToken,
+		NexusSerializationContext: &nexusContext,
+		Result:                    oversized(72),
+	}))
+	s.NoError(handle.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+	s.Equal(converter.StorageDriverNexusInfo{
+		Endpoint:  nexusContext.Endpoint,
+		Service:   nexusContext.Service,
+		Operation: nexusContext.Operation,
+	}, ctxs[0].Target)
+}
+
 func extStoreHeartbeatActivity(ctx context.Context) error {
 	activity.RecordHeartbeat(ctx, oversized(72))
 	return nil

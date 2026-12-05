@@ -26,6 +26,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/proxy"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 
 	"go.temporal.io/sdk/converter"
@@ -2298,10 +2299,19 @@ func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payl
 }
 
 func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
-	// The target is set on the command rather than on its attributes so that it
-	// also covers the command's user metadata.
-	if cmd, ok := msg.(*commandpb.Command); ok {
-		if target := v.commandStorageTarget(cmd); target != nil {
+	switch m := msg.(type) {
+	case *commandpb.Command:
+		// The target is set on the command rather than on its attributes so that it
+		// also covers the command's user metadata.
+		if target := v.commandStorageTarget(m); target != nil {
+			ctx = extstore.WithStorageTarget(ctx, target)
+		}
+	case *updatepb.Response:
+		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetMeta().GetUpdateId()]; ok {
+			ctx = extstore.WithStorageTarget(ctx, target)
+		}
+	case *updatepb.Rejection:
+		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetRejectedRequest().GetMeta().GetUpdateId()]; ok {
 			ctx = extstore.WithStorageTarget(ctx, target)
 		}
 	}
@@ -2345,6 +2355,9 @@ func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command
 			WorkflowType: wfType,
 		}
 	case *commandpb.Command_CompleteWorkflowExecutionCommandAttributes:
+		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
+			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
+		}
 		// Set target to parent context if not a continue-as-new workflow
 		if v.workflowInfo.ParentWorkflowExecution != nil && v.workflowInfo.ContinuedExecutionRunID == "" {
 			ns := v.workflowInfo.ParentWorkflowNamespace
@@ -2356,6 +2369,10 @@ func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command
 				WorkflowID: v.workflowInfo.ParentWorkflowExecution.ID,
 				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
 			}
+		}
+	case *commandpb.Command_FailWorkflowExecutionCommandAttributes:
+		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
+			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
 		}
 	case *commandpb.Command_ScheduleNexusOperationCommandAttributes:
 		attrs := a.ScheduleNexusOperationCommandAttributes

@@ -3,6 +3,7 @@ package test_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/temporalnexus"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
@@ -312,4 +315,204 @@ func TestNexusExternalStorageTransientStoreFailureRecovers(t *testing.T) {
 
 	store, _ := driver.attempts()
 	require.GreaterOrEqual(t, store, 2, "store should have been retried after the transient failure")
+}
+
+// The executions below back a Nexus operation and return a large result or failure to its caller.
+
+func extStoreNexusBigResultWorkflow(_ workflow.Context, _ string) (string, error) {
+	return oversized(72), nil
+}
+
+func extStoreNexusBigFailureWorkflow(_ workflow.Context, _ string) (string, error) {
+	return "", temporal.NewNonRetryableApplicationError("backing workflow failed", "BigDetails", nil, oversized(72))
+}
+
+func extStoreNexusBigResultActivity(_ context.Context, _ string) (string, error) {
+	return oversized(72), nil
+}
+
+const extStoreNexusBigUpdate = "big-update"
+
+func extStoreNexusUpdateTargetWorkflow(ctx workflow.Context) error {
+	if err := workflow.SetUpdateHandler(ctx, extStoreNexusBigUpdate, func(workflow.Context, string) (string, error) {
+		return oversized(72), nil
+	}); err != nil {
+		return err
+	}
+	return workflow.Await(ctx, func() bool { return false })
+}
+
+// extStoreNexusOpCaller runs operation and returns the length of its result, or -1 if it failed.
+// It swallows the failure so that the caller doesn't store it again under its own target.
+func extStoreNexusOpCaller(ctx workflow.Context, endpoint, operation, input string) (int, error) {
+	c := workflow.NewNexusClient(endpoint, extStoreNexusServiceName)
+	var res string
+	if err := c.ExecuteOperation(ctx, operation, input, workflow.NexusOperationOptions{
+		ScheduleToCloseTimeout: 20 * time.Second,
+	}).Get(ctx, &res); err != nil {
+		return -1, nil
+	}
+	return len(res), nil
+}
+
+// runNexusBackedOperation registers operation with a worker on taskQueue, runs it from a caller
+// workflow with input, and returns the caller's result.
+func runNexusBackedOperation(
+	t *testing.T,
+	ctx context.Context,
+	c client.Client,
+	taskQueue, endpoint string,
+	operation nexus.RegisterableOperation,
+	input string,
+	register func(worker.Worker),
+) int {
+	t.Helper()
+	w := worker.New(c, taskQueue, worker.Options{})
+	service := nexus.NewService(extStoreNexusServiceName)
+	require.NoError(t, service.Register(operation))
+	w.RegisterNexusService(service)
+	w.RegisterWorkflow(extStoreNexusOpCaller)
+	register(w)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		TaskQueue:           taskQueue,
+		WorkflowTaskTimeout: time.Second,
+	}, extStoreNexusOpCaller, endpoint, operation.Name(), input)
+	require.NoError(t, err)
+	var res int
+	require.NoError(t, run.Get(ctx, &res))
+	return res
+}
+
+// TestNexusExternalStorageWorkflowBackedResult verifies that a workflow started by a Nexus handler
+// stores its result, which goes back to the Nexus caller, against the operation.
+func TestNexusExternalStorageWorkflowBackedResult(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+
+	op := temporalnexus.NewWorkflowRunOperation("workflow-result-op", extStoreNexusBigResultWorkflow,
+		func(_ context.Context, _ string, opts nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
+			return client.StartWorkflowOptions{ID: "ext-nexus-backing-" + opts.RequestID}, nil
+		})
+	res := runNexusBackedOperation(t, ctx, c, taskQueue, endpoint, op, "small", func(w worker.Worker) {
+		w.RegisterWorkflow(extStoreNexusBigResultWorkflow)
+	})
+	require.Equal(t, len(oversized(72)), res)
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: op.Name(),
+	})
+}
+
+// TestNexusExternalStorageWorkflowBackedFailure verifies that a workflow started by a Nexus handler
+// stores its failure against the operation.
+func TestNexusExternalStorageWorkflowBackedFailure(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+
+	op := temporalnexus.NewWorkflowRunOperation("workflow-failure-op", extStoreNexusBigFailureWorkflow,
+		func(_ context.Context, _ string, opts nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
+			return client.StartWorkflowOptions{ID: "ext-nexus-backing-" + opts.RequestID}, nil
+		})
+	res := runNexusBackedOperation(t, ctx, c, taskQueue, endpoint, op, "small", func(w worker.Worker) {
+		w.RegisterWorkflow(extStoreNexusBigFailureWorkflow)
+	})
+	require.Equal(t, -1, res, "the operation should have failed")
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: op.Name(),
+	})
+}
+
+// TestNexusExternalStorageActivityBackedResult verifies that a standalone activity started by a
+// Nexus handler stores its result against the operation.
+func TestNexusExternalStorageActivityBackedResult(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		t.SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+
+	op := temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+		Name: "activity-result-op",
+		Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+			return temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+				ID:                  "ext-nexus-activity-" + uuid.NewString(),
+				TaskQueue:           taskQueue,
+				StartToCloseTimeout: 10 * time.Second,
+			}, extStoreNexusBigResultActivity, input)
+		},
+	})
+	res := runNexusBackedOperation(t, ctx, c, taskQueue, endpoint, op, "small", func(w worker.Worker) {
+		w.RegisterActivity(extStoreNexusBigResultActivity)
+	})
+	require.Equal(t, len(oversized(72)), res)
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: op.Name(),
+	})
+}
+
+// TestNexusExternalStorageUpdateBackedResult verifies that the outcome of an update a Nexus handler
+// sent is stored against the operation, not the updated workflow.
+func TestNexusExternalStorageUpdateBackedResult(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
+		t.SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	driver := newMemDriver("test")
+	c, taskQueue, endpoint := newNexusExtStoreClient(t, ctx, driver)
+	defer c.Close()
+
+	targetID := "ext-nexus-update-target-" + uuid.NewString()
+	op := temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+		Name: "update-result-op",
+		Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+			return temporalnexus.StartUpdateWorkflow[string](ctx, nc, client.UpdateWorkflowOptions{
+				WorkflowID:   targetID,
+				UpdateName:   extStoreNexusBigUpdate,
+				Args:         []any{input},
+				WaitForStage: client.WorkflowUpdateStageAccepted,
+			})
+		},
+	})
+	res := runNexusBackedOperation(t, ctx, c, taskQueue, endpoint, op, "small", func(w worker.Worker) {
+		w.RegisterWorkflow(extStoreNexusUpdateTargetWorkflow)
+		_, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{ID: targetID, TaskQueue: taskQueue}, extStoreNexusUpdateTargetWorkflow)
+		require.NoError(t, err)
+	})
+	require.Equal(t, len(oversized(72)), res)
+	require.NoError(t, c.TerminateWorkflow(ctx, targetID, "", "test done"))
+
+	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
+		Endpoint:  endpoint,
+		Service:   extStoreNexusServiceName,
+		Operation: op.Name(),
+	})
 }
