@@ -570,7 +570,7 @@ func (s *TimeSkippingV2TestSuite) TestChildWorkflowWithPropagationDisabled() {
 	s.assertTimeWasNotSkipped(ctx, childRun)
 }
 
-func (s *TimeSkippingV2TestSuite) TestFastForwardReturnsFalseWhenWorkflowTerminatesFirst() {
+func (s *TimeSkippingV2TestSuite) TestFastForwardIsInterruptedWhenWorkflowTerminatesFirst() {
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	tq := "tq-" + uuid.NewString()
@@ -584,9 +584,12 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardReturnsFalseWhenWorkflowTermina
 		SleepWorkflow, 60.0)
 	s.NoError(err)
 
-	ok, err := timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 2 * time.Hour})
-	s.NoError(err)
-	s.False(ok, "expected fast_forward to return false when workflow terminated first")
+	_, err = timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 2 * time.Hour})
+	var interrupted *timeskipping.FastForwardInterruptedError
+	s.Require().ErrorAs(err, &interrupted,
+		"expected an interruption when the workflow terminated first, got %v", err)
+	s.Equal(run.GetID(), interrupted.TargetID)
+	s.Contains(interrupted.Reason, "the execution ended")
 	s.assertTimeWasSkipped(ctx, run)
 }
 
@@ -932,9 +935,11 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardClampedToExecutionTimeout() {
 		}, SleepWorkflow, 100000.0)
 	s.NoError(err)
 
-	ok, err := timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 1 * time.Hour})
-	s.NoError(err)
-	s.False(ok, "expected fast_forward to return false when workflow timed out first")
+	_, err = timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run, timeskipping.FastForwardWorkflowOptions{Duration: 1 * time.Hour})
+	var interrupted *timeskipping.FastForwardInterruptedError
+	s.Require().ErrorAs(err, &interrupted,
+		"expected an interruption when the workflow timed out first, got %v", err)
+	s.Contains(interrupted.Reason, "the execution ended")
 
 	timedOut, err := historyHasEventType(ctx, s.server.Client(), run,
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT)
