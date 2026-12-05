@@ -27,10 +27,7 @@ jobs:
       - name: Install nexgen
         run: |
           rustup toolchain install 1.96.0 --profile minimal
-          # Use the revision of NexGen #468 until the fix is released.
-          cargo +1.96.0 install --locked --features advanced \
-            --git https://github.com/temporalio/nexgen.git \
-            --rev dbcaadbb28656c870f6cf29f6602d1d375fe5bb2 nexgen
+          cargo +1.96.0 install --locked --features advanced nexgen --version 0.2.15
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Check generated files
