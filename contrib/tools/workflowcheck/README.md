@@ -165,13 +165,6 @@ deterministic for common use:
 * `(*go.temporal.io/sdk/internal.cancelCtx).cancel` - Was considered non-deterministic because it iterates over a
   map
 
-## Use as an analyzer
-
-Tools that load analyzers by an exported name, such as a `multichecker` program, can
-import `go.temporal.io/sdk/contrib/tools/workflowcheck/analyzer` and use `analyzer.Analyzer`. It has the default
-configuration and accepts the same flags as the CLI, such as `-config`. To build a checker with a custom
-`workflow.Config`, call `workflow.NewChecker(config).NewAnalyzer()` instead.
-
 ## Configuration
 
 A YAML configuration file can be provided via the `-config` flag. Here is an example config with details on what can be
@@ -259,3 +252,10 @@ func DoDangerousThing() {
 ```
 
 Note the lack of space between `//` and `workflowcheck:ignore`. Otherwise it will be treated as Godoc and not apply.
+
+## Use as an analyzer
+
+Tools that load analyzers by an exported name, such as a `multichecker` program, can
+import `go.temporal.io/sdk/contrib/tools/workflowcheck/analyzer` and use `analyzer.Analyzer`. It has the default
+configuration and accepts the same flags as the CLI, such as `-config`. To build a checker with a custom
+`workflow.Config`, call `workflow.NewChecker(config).NewAnalyzer()` instead.
