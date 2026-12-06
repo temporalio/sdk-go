@@ -541,9 +541,18 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWithStartWorkflowOperation() {
 	ts.Run("immediate then repeated update", func() {
 		counterWorkflowID := "counter-" + uuid.NewString()
 		updateID := "uws-" + uuid.NewString()
-		// an update that completes right away is still async
-		callerRun := startCaller(updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: updateID})
+		releaseSignal := "release-" + uuid.NewString()
+		// Keep the first update pending until its async start is observable. Otherwise it can
+		// complete before the start response and correctly return a synchronous result.
+		callerRun := startCaller(updateAddInput{
+			WorkflowID:    counterWorkflowID,
+			Amount:        5,
+			UpdateID:      updateID,
+			WaitForSignal: releaseSignal,
+		})
 		defer stopCounter(counterWorkflowID)
+		ts.waitForHistoryEvent(callerRun.GetID(), callerRun.GetRunID(), enums.EVENT_TYPE_NEXUS_OPERATION_STARTED, 10*time.Second)
+		ts.NoError(ts.client.SignalWorkflow(ctx, counterWorkflowID, "", releaseSignal, nil))
 		var out updateAddOutput
 		ts.NoError(callerRun.Get(ctx, &out))
 		ts.Equal(5, out.Count)
