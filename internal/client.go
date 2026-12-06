@@ -1053,6 +1053,23 @@ type (
 		// NOTE: Experimental
 		ExternalStorage converter.ExternalStorage
 
+		// PayloadCache is the payload cache for this client and the workers
+		// created from it. External Storage is currently its only user. Nil means
+		// no cache.
+		//
+		// The client reports cache metrics tagged like its other metrics. Workers
+		// report cache metrics for their own task processing, also tagged with the
+		// task queue.
+		//
+		// NOTE: Experimental
+		PayloadCache converter.PayloadCache
+
+		// DisablePayloadCache turns payload caching off. It cannot be set together
+		// with PayloadCache.
+		//
+		// NOTE: Experimental
+		DisablePayloadCache bool
+
 		// Configuration for when payload sizes exceed limits.
 		//
 		// NOTE: Experimental
@@ -1631,6 +1648,10 @@ func newClient(ctx context.Context, options ClientOptions, existing Client) (Cli
 }
 
 func newClientPluginRoot(ctx context.Context, options ClientPluginNewClientOptions) (Client, error) {
+	if options.ClientOptions.PayloadCache != nil && options.ClientOptions.DisablePayloadCache {
+		return nil, fmt.Errorf("cannot set both PayloadCache and DisablePayloadCache")
+	}
+
 	// Dial or use existing connection
 	var connection *grpc.ClientConn
 	var err error
@@ -1748,7 +1769,9 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	if err != nil {
 		panic(fmt.Sprintf("invalid ExternalStorage options: %v", err))
 	}
-	storageParams = storageParams.WithNamespace(options.Namespace)
+	payloadCache := resolvePayloadCache(options.PayloadCache, options.DisablePayloadCache)
+	storageParams = storageParams.WithNamespace(options.Namespace).
+		WithPayloadCache(payloadCache, options.Namespace, options.MetricsHandler)
 
 	storageDriverTypes := collectStorageDriverTypes(options.ExternalStorage.Drivers)
 
@@ -1793,6 +1816,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 		sdkName:                 sdkName,
 		sdkVersion:              sdkVersion,
 		storageParams:           storageParams,
+		payloadCache:            payloadCache,
 		storageDriverTypes:      storageDriverTypes,
 		payloadWarningLimits:    payloadWarningLimits,
 	}
@@ -1812,6 +1836,15 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	}
 
 	return client
+}
+
+// resolvePayloadCache returns the cache the client uses, or nil when payload
+// caching is off.
+func resolvePayloadCache(cache converter.PayloadCache, disable bool) converter.PayloadCache {
+	if disable {
+		return nil
+	}
+	return cache
 }
 
 func (op *withStartWorkflowOperationImpl) Get(ctx context.Context) (WorkflowRun, error) {

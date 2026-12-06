@@ -10,6 +10,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -36,6 +37,11 @@ type StorageParameters struct {
 
 	logger    log.Logger
 	namespace string
+
+	// payloadCache is nil when payload caching is off.
+	payloadCache PayloadCache
+	// payloadCacheNamespace is the namespace in every payload cache key.
+	payloadCacheNamespace string
 }
 
 // WithOwnDriverOperationLimit returns a copy of p with its own MaxDriverOperations limit,
@@ -59,6 +65,17 @@ func (p StorageParameters) WithLogger(logger log.Logger) StorageParameters {
 // drivers as the namespace performing the operation.
 func (p StorageParameters) WithNamespace(namespace string) StorageParameters {
 	p.namespace = namespace
+	return p
+}
+
+// WithPayloadCache returns a copy of p that uses cache with keys for namespace and
+// reports its metrics to handler, or uses no cache when cache is nil.
+func (p StorageParameters) WithPayloadCache(cache PayloadCache, namespace string, handler metrics.Handler) StorageParameters {
+	p.payloadCacheNamespace = namespace
+	p.payloadCache = nil
+	if cache != nil {
+		p.payloadCache = withPayloadCacheMetrics(cache, handler)
+	}
 	return p
 }
 
@@ -343,14 +360,15 @@ func (v *externalRetrievalVisitor) WithMessageLimit(ctx context.Context) context
 func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	startTime := time.Now()
 
-	// Identify which payloads are storage references and group them by driver.
-	type driverBatch struct {
-		driver  StorageDriver
-		indices []int
-		claims  []StorageDriverClaim
+	// Identify which payloads are storage references.
+	type retrieveItem struct {
+		index      int
+		driverName string
+		driver     StorageDriver
+		claim      StorageDriverClaim
 	}
-	var driverOrder []string
-	driverBatches := map[string]*driverBatch{}
+	var items []retrieveItem
+	var cacheKeys []string
 
 	result := make([]*commonpb.Payload, len(payloads))
 
@@ -376,14 +394,47 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 			return nil, fmt.Errorf("no storage driver registered with name %q", ref.DriverName)
 		}
 
-		batch, exists := driverBatches[ref.DriverName]
-		if !exists {
-			batch = &driverBatch{driver: driver}
-			driverBatches[ref.DriverName] = batch
-			driverOrder = append(driverOrder, ref.DriverName)
+		items = append(items, retrieveItem{
+			index:      i,
+			driverName: ref.DriverName,
+			driver:     driver,
+			claim:      StorageDriverClaim{ClaimData: ref.ClaimData},
+		})
+		if v.params.payloadCache != nil {
+			cacheKeys = append(cacheKeys, claimCacheKey(v.params.payloadCacheNamespace, ref.DriverName, ref.ClaimData))
 		}
-		batch.indices = append(batch.indices, i)
-		batch.claims = append(batch.claims, StorageDriverClaim{ClaimData: ref.ClaimData})
+	}
+
+	cached := make([]*commonpb.Payload, len(items))
+	if v.params.payloadCache != nil {
+		cached = v.params.lookupCachedPayloads(ctx.Context, cacheKeys)
+	}
+
+	type driverBatch struct {
+		driver    StorageDriver
+		indices   []int
+		claims    []StorageDriverClaim
+		cacheKeys []string
+	}
+	var driverOrder []string
+	driverBatches := map[string]*driverBatch{}
+
+	for itemIndex, item := range items {
+		if cached[itemIndex] != nil {
+			result[item.index] = cached[itemIndex]
+			continue
+		}
+		batch, exists := driverBatches[item.driverName]
+		if !exists {
+			batch = &driverBatch{driver: item.driver}
+			driverBatches[item.driverName] = batch
+			driverOrder = append(driverOrder, item.driverName)
+		}
+		batch.indices = append(batch.indices, item.index)
+		batch.claims = append(batch.claims, item.claim)
+		if v.params.payloadCache != nil {
+			batch.cacheKeys = append(batch.cacheKeys, cacheKeys[itemIndex])
+		}
 	}
 
 	// Fan out to each driver concurrently. The errgroup context is used as the
@@ -416,6 +467,9 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 			for j, p := range retrieved {
 				batchSize += int64(len(p.GetData()))
 				result[batch.indices[j]] = p
+				if v.params.payloadCache != nil {
+					v.params.cacheSet(ctx.Context, batch.cacheKeys[j], p)
+				}
 			}
 			sizes[i] = batchSize
 			return nil
@@ -552,6 +606,9 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 					return err
 				}
 				result[batch.indices[j]] = refPayload
+				if v.params.payloadCache != nil {
+					v.params.cacheSet(ctx.Context, claimCacheKey(v.params.payloadCacheNamespace, name, claim.ClaimData), batch.payloads[j])
+				}
 			}
 			sizes[i] = batchSize
 			return nil
