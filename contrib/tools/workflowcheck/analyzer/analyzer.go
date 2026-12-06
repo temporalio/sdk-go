@@ -1,6 +1,6 @@
 // Package analyzer exports the workflowcheck analyzer as a package-level
 // variable, for tools that load analyzers from an exported name, such as
-// custom golangci-lint builds and multichecker programs.
+// multichecker programs.
 package analyzer
 
 import (

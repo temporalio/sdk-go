@@ -167,7 +167,7 @@ deterministic for common use:
 
 ## Use as an analyzer
 
-Tools that load analyzers by an exported name, such as a custom `golangci-lint` build or a `multichecker` program, can
+Tools that load analyzers by an exported name, such as a `multichecker` program, can
 import `go.temporal.io/sdk/contrib/tools/workflowcheck/analyzer` and use `analyzer.Analyzer`. It has the default
 configuration and accepts the same flags as the CLI, such as `-config`. To build a checker with a custom
 `workflow.Config`, call `workflow.NewChecker(config).NewAnalyzer()` instead.
