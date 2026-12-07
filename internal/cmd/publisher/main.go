@@ -231,7 +231,7 @@ func (c *stewardApp) run() error {
 		}
 
 		step++
-		printLine(c.eff, "[%d/%d] Squash merge the PR once it's been approved\n", step, totalSteps)
+		printLine(c.eff, "[%d/%d] Mark the PR ready for review, then squash merge it once approved\n", step, totalSteps)
 		err = c.waitForEnter("gh", "pr", "merge", branch, "--squash")
 		if err != nil {
 			return err
@@ -461,17 +461,21 @@ func (c *stewardApp) waitForMerge(branch string) string {
 }
 
 func (c *stewardApp) waitForPublication(releases []pure.VersionedModule) {
-	args := []string{"list", "-m"}
-	for _, release := range releases {
-		args = append(args, release.Module.ModulePath()+"@v"+release.Version.String())
-	}
-	printDetail(c.eff, "%s", formatCommand("go", args...))
 	for delay := time.Second; ; delay = min(2*delay, 30*time.Second) {
-		if _, err := c.eff.runCommand(c.repoRoot, "go", args...); err == nil {
-			return
-		} else {
-			printLine(c.eff, "Released modules are not available yet: %v. Retrying in %s.", err, delay)
+		var pending []string
+		for _, release := range releases {
+			path, version := release.Module.ModulePath(), "v"+release.Version.String()
+			published, err := c.eff.checkModulePublished(path, version)
+			if err != nil {
+				pending = append(pending, fmt.Sprintf("%s@%s (%v)", path, version, err))
+			} else if !published {
+				pending = append(pending, path+"@"+version)
+			}
 		}
+		if len(pending) == 0 {
+			return
+		}
+		printLine(c.eff, "Still waiting on %s: %s. Retrying in %s.", goModuleProxy, strings.Join(pending, "; "), delay)
 		time.Sleep(delay)
 	}
 }

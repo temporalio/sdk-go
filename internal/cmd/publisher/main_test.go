@@ -314,8 +314,8 @@ func TestStewardReleasesBatches(t *testing.T) {
 			{"gh pr view " + branch + " --json state,mergeCommit", sdkMergedOutput + "\n", nil},
 			{"go run ./internal/cmd/publisher tag " + sdkCommit + " sdk=1.48.0", "", nil},
 			{"gh release edit v1.48.0 --draft=false --latest=true", "", nil},
-			{"go list -m go.temporal.io/sdk@v1.48.0", "", errors.New("module is not available on the proxy yet")},
-			{"go list -m go.temporal.io/sdk@v1.48.0", "", nil},
+			{"check go.temporal.io/sdk@v1.48.0", "", nil},
+			{"check go.temporal.io/sdk@v1.48.0", "published", nil},
 			{"go run ./internal/cmd/publisher stage -branch " + branch + " contrib/envconfig=1.0.4 contrib/tally=1.0.1", "", nil},
 			{"go run ./internal/cmd/publisher vet origin/" + branch + " contrib/envconfig=1.0.4 contrib/tally=1.0.1", "", nil},
 			{"gh pr merge " + branch + " --squash", "", nil},
@@ -323,7 +323,8 @@ func TestStewardReleasesBatches(t *testing.T) {
 			{"go run ./internal/cmd/publisher tag " + contribCommit + " contrib/envconfig=1.0.4 contrib/tally=1.0.1", "", nil},
 			{"gh release edit contrib/envconfig/v1.0.4 --draft=false --latest=false", "", nil},
 			{"gh release edit contrib/tally/v1.0.1 --draft=false --latest=false", "", nil},
-			{"go list -m go.temporal.io/sdk/contrib/envconfig@v1.0.4 go.temporal.io/sdk/contrib/tally@v1.0.1", "", nil},
+			{"check go.temporal.io/sdk/contrib/envconfig@v1.0.4", "published", nil},
+			{"check go.temporal.io/sdk/contrib/tally@v1.0.1", "published", nil},
 		}
 		nextCall := func(command string) (string, error) {
 			if len(calls) == 0 {
@@ -363,6 +364,10 @@ func TestStewardReleasesBatches(t *testing.T) {
 				return nextCall(cmd)
 			}
 		})
+		eff.moduleLookupHandler = func(modulePath, version string) (bool, error) {
+			status, err := nextCall("check " + modulePath + "@" + version)
+			return status == "published", err
+		}
 		eff.input = "mpp" + strings.Repeat("\n", 11)
 		c := stewardApp{app: *a}
 		if err := c.run(); err != nil {
@@ -386,7 +391,7 @@ func TestStewardReleasesBatches(t *testing.T) {
 		testEqual(t, strings.Join(progress, "\n"), `
 		[1/10] Create a release PR
 		[2/10] Check the PR for common mistakes
-		[3/10] Squash merge the PR once it's been approved
+		[3/10] Mark the PR ready for review, then squash merge it once approved
 		Fetching the merge commit...
 		Done.
 		[4/10] Create draft GitHub releases
@@ -394,7 +399,7 @@ func TestStewardReleasesBatches(t *testing.T) {
 		Waiting for released modules to be available...
 		[6/10] Create a release PR
 		[7/10] Check the PR for common mistakes
-		[8/10] Squash merge the PR once it's been approved
+		[8/10] Mark the PR ready for review, then squash merge it once approved
 		Fetching the merge commit...
 		Done.
 		[9/10] Create draft GitHub releases
@@ -438,8 +443,20 @@ func TestStewardWaitForPublicationBackoff(t *testing.T) {
 		delays := []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second}
 		lastCall := time.Now()
 		attempts := 0
-		a, _ := newMockApp(app{}, nil, func(cmd string) (string, error) {
-			testEqual(t, cmd, "go list -m go.temporal.io/sdk@v1.48.0 go.temporal.io/sdk/contrib/envconfig@v1.0.4")
+		a, eff := newMockApp(app{}, nil, func(cmd string) (string, error) {
+			t.Fatalf("unexpected command: %s", cmd)
+			return "", nil
+		})
+		eff.moduleLookupHandler = func(modulePath, version string) (bool, error) {
+			switch modulePath {
+			case "go.temporal.io/sdk":
+				testEqual(t, version, "v1.48.0")
+				return true, nil
+			case "go.temporal.io/sdk/contrib/envconfig":
+				testEqual(t, version, "v1.0.4")
+			default:
+				t.Fatalf("unexpected module: %s", modulePath)
+			}
 			if attempts >= len(delays) {
 				t.Fatal("queried module availability after publication completed")
 			}
@@ -448,11 +465,11 @@ func TestStewardWaitForPublicationBackoff(t *testing.T) {
 			}
 			lastCall = time.Now()
 			attempts++
-			if attempts < len(delays) {
-				return "", errors.New("module is not available yet")
+			if attempts == 1 {
+				return false, errors.New("network unavailable")
 			}
-			return "", nil
-		})
+			return attempts == len(delays), nil
+		}
 		c := stewardApp{app: *a}
 		c.waitForPublication([]pure.VersionedModule{
 			{Module: pure.SDKModule(), Version: pure.Version{1, 48, 0}},
@@ -460,6 +477,14 @@ func TestStewardWaitForPublicationBackoff(t *testing.T) {
 		})
 		if attempts != len(delays) {
 			t.Fatalf("queried module availability %d times, want %d", attempts, len(delays))
+		}
+		for _, want := range []string{
+			"Still waiting on https://proxy.golang.org: go.temporal.io/sdk/contrib/envconfig@v1.0.4 (network unavailable). Retrying in 1s.",
+			"Still waiting on https://proxy.golang.org: go.temporal.io/sdk/contrib/envconfig@v1.0.4. Retrying in 2s.",
+		} {
+			if !strings.Contains(eff.output.String(), want) {
+				t.Errorf("publication output does not contain %q:\n%s", want, eff.output.String())
+			}
 		}
 	})
 }
