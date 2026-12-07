@@ -199,12 +199,6 @@ const (
 	// The workflow task handler's clearState sets eventHandler.isReplay while the runaway reads it,
 	// e.g. through the replay-aware logger or TryUse.
 	knownRaceIsReplay = "known race: clearState writes isReplay while the runaway goroutine reads it"
-	// The test workflow environment's activities map is written by the runaway goroutine and read
-	// by the activity goroutine without synchronization.
-	knownRaceTestEnvActivities = "known race: test environment activities map is not synchronized"
-	// The test workflow environment's runningWorkflows map is written by the runaway goroutine and
-	// read by the test environment's event loop without synchronization.
-	knownRaceTestEnvChildWorkflows = "known race: test environment runningWorkflows map is not synchronized"
 	// With the FailWorkflow panic policy, the workflow task completion reads the commands the
 	// runaway goroutine is still adding.
 	knownRaceFailWorkflowCommands = "known race: FailWorkflow completion reads commands the runaway goroutine is adding"
@@ -229,18 +223,18 @@ var runawaySDKCalls = []struct {
 	{name: "ExecuteActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteActivity(ctx, runawayActivity)
-	}, envRace: knownRaceTestEnvActivities, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "CancelActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ctx, cancel := WithCancel(ctx)
 		ExecuteActivity(ctx, runawayActivity)
 		cancel()
-	}, envRace: knownRaceTestEnvActivities, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteLocalActivity", call: func(ctx Context) {
 		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteLocalActivity(ctx, runawayLocalActivity)
 	}},
-	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, envRace: knownRaceTestEnvChildWorkflows, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteNexusOperation", call: func(ctx Context) {
