@@ -96,6 +96,31 @@ func TestDispatcherDeadlockedDefer(t *testing.T) {
 	require.Equal(t, false, value.Load())
 }
 
+// The deadlock detector gives up on a coroutine that doesn't yield, but can't stop it. Workflow
+// code that keeps running after that must not race with the dispatcher.
+func TestDispatcherCoroutineKeepsRunningAfterDeadlock(t *testing.T) {
+	done := make(chan struct{})
+	d := createNewDispatcher(func(ctx Context) {
+		defer close(done)
+		// Never yield. Keep creating coroutines while the deadlock detector gives up on this one,
+		// until Go panics because the dispatcher has stopped executing.
+		for range 2000 {
+			for start := time.Now(); time.Since(start) < 50*time.Microsecond; {
+			}
+			Go(ctx, func(ctx Context) {})
+		}
+	})
+	defer d.Close()
+
+	err := d.ExecuteUntilAllBlocked(time.Millisecond)
+	require.ErrorContains(t, err, "TMPRL1101")
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("runaway coroutine didn't finish")
+	}
+}
+
 func TestDispatcherDeferCloseRace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var value atomic.Int32

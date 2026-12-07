@@ -1,0 +1,1 @@
+Fixed a data race on the workflow dispatcher's coroutine list when a workflow goroutine kept running, and calling `workflow.Go` or `workflow.ExecuteLocalActivity`, after the deadlock detector (TMPRL1101) gave up on it.
