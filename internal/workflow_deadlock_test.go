@@ -2,13 +2,17 @@ package internal
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -177,9 +181,20 @@ func TestDataConverterWithoutDeadlockDetectionContext(t *testing.T) {
 
 func runawayActivity(ctx context.Context) error      { return nil }
 func runawayLocalActivity(ctx context.Context) error { return nil }
+func runawayChildWorkflow(ctx Context) error         { return nil }
+
+func newRunawayNexusService(t *testing.T) *nexus.Service {
+	operation := nexus.NewSyncOperation("operation",
+		func(ctx context.Context, input string, options nexus.StartOperationOptions) (string, error) {
+			return input, nil
+		})
+	service := nexus.NewService("service")
+	require.NoError(t, service.Register(operation))
+	return service
+}
 
 // Races that a runaway workflow goroutine still causes. Cases that hit them are skipped until
-// the SDK stops abandoned goroutines from reaching shared state.
+// they are fixed.
 const (
 	// The workflow task handler's clearState sets eventHandler.isReplay while the runaway reads it,
 	// e.g. through the replay-aware logger or TryUse.
@@ -187,36 +202,62 @@ const (
 	// The test workflow environment's activities map is written by the runaway goroutine and read
 	// by the activity goroutine without synchronization.
 	knownRaceTestEnvActivities = "known race: test environment activities map is not synchronized"
+	// The test workflow environment's runningWorkflows map is written by the runaway goroutine and
+	// read by the test environment's event loop without synchronization.
+	knownRaceTestEnvChildWorkflows = "known race: test environment runningWorkflows map is not synchronized"
+	// With the FailWorkflow panic policy, the workflow task completion reads the commands the
+	// runaway goroutine is still adding.
+	knownRaceFailWorkflowCommands = "known race: FailWorkflow completion reads commands the runaway goroutine is adding"
 )
 
 // runawaySDKCalls lists non-blocking SDK calls for a workflow goroutine to keep making after the
-// deadlock detector has given up on it. envRace and handlerRace name a known race for the
-// TestWorkflowEnvironment and WorkflowTaskHandler variants.
+// deadlock detector has given up on it. envRace, blockRace and failRace name a known race for
+// the test workflow environment, and for the workflow task handler with the BlockWorkflow and
+// FailWorkflow panic policies.
 var runawaySDKCalls = []struct {
-	name        string
-	call        func(ctx Context)
-	envRace     string
-	handlerRace string
+	name      string
+	call      func(ctx Context)
+	envRace   string
+	blockRace string
+	failRace  string
 }{
 	{name: "Go", call: func(ctx Context) { Go(ctx, func(ctx Context) {}) }},
 	{name: "NewChannel", call: func(ctx Context) { NewChannel(ctx) }},
 	{name: "NewSelector", call: func(ctx Context) { NewSelector(ctx) }},
 	{name: "SendAsync", call: func(ctx Context) { NewBufferedChannel(ctx, 1).SendAsync(1) }},
-	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }, handlerRace: knownRaceIsReplay},
+	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteActivity(ctx, runawayActivity)
-	}, envRace: knownRaceTestEnvActivities, handlerRace: knownRaceIsReplay},
+	}, envRace: knownRaceTestEnvActivities, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "CancelActivity", call: func(ctx Context) {
+		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
+		ctx, cancel := WithCancel(ctx)
+		ExecuteActivity(ctx, runawayActivity)
+		cancel()
+	}, envRace: knownRaceTestEnvActivities, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteLocalActivity", call: func(ctx Context) {
 		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteLocalActivity(ctx, runawayLocalActivity)
 	}},
-	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }, handlerRace: knownRaceIsReplay},
+	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, envRace: knownRaceTestEnvChildWorkflows, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }, failRace: knownRaceFailWorkflowCommands},
+	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }, failRace: knownRaceFailWorkflowCommands},
+	{name: "ExecuteNexusOperation", call: func(ctx Context) {
+		NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "operation", "input", NexusOperationOptions{})
+	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
 	{name: "MutableSideEffect", call: func(ctx Context) {
 		MutableSideEffect(ctx, "id", func(ctx Context) any { return 1 }, func(a, b any) bool { return a == b })
-	}, handlerRace: knownRaceIsReplay},
-	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }, handlerRace: knownRaceIsReplay},
-	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }, handlerRace: knownRaceIsReplay},
+	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "UpsertTypedSearchAttributes", call: func(ctx Context) {
+		_ = UpsertTypedSearchAttributes(ctx, NewSearchAttributeKeyKeyword("key").ValueSet("value"))
+	}, failRace: knownRaceFailWorkflowCommands},
+	{name: "NewContinueAsNewError", call: func(ctx Context) { _ = NewContinueAsNewError(ctx, "RunawayWorkflow") }},
+	{name: "Logger", call: func(ctx Context) { GetLogger(ctx).Info("runaway") }, blockRace: knownRaceIsReplay, failRace: knownRaceIsReplay},
+	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }, blockRace: knownRaceIsReplay, failRace: knownRaceIsReplay},
 }
 
 // runawayWorkflow never yields: it makes call in a loop until the call panics because the
@@ -238,14 +279,50 @@ func waitForRunaway(t *testing.T, done <-chan struct{}) {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("runaway workflow goroutine didn't finish")
+		buf := make([]byte, 1<<20)
+		t.Fatalf("runaway workflow goroutine didn't finish\n%s", buf[:runtime.Stack(buf, true)])
 	}
+}
+
+// runRunawayWorkflowTask runs the first workflow task of a runaway workflow through the workflow
+// task handler a real worker uses.
+func runRunawayWorkflowTask(t *testing.T, call func(ctx Context), policy WorkflowPanicPolicy) (*workflowTaskCompletion, error) {
+	done := make(chan struct{})
+	registry := newRegistry()
+	registry.RegisterWorkflowWithOptions(runawayWorkflow(call, done), RegisterWorkflowOptions{Name: "RunawayWorkflow"})
+	registry.RegisterWorkflow(runawayChildWorkflow)
+	registry.RegisterActivity(runawayActivity)
+	registry.RegisterActivity(runawayLocalActivity)
+	params := workerExecutionParameters{
+		TaskQueue:                testWorkflowTaskTaskqueue,
+		Namespace:                testNamespace,
+		Identity:                 "test-id-1",
+		MetricsHandler:           metrics.NopHandler,
+		Logger:                   ilog.NewNopLogger(),
+		FailureConverter:         GetDefaultFailureConverter(),
+		cache:                    newTestWorkerCache(t),
+		capabilities:             &workflowservice.GetSystemInfoResponse_Capabilities{SdkMetadata: true, UpsertMemo: true},
+		DeadlockDetectionTimeout: time.Millisecond,
+		WorkflowPanicPolicy:      policy,
+	}
+	taskHandler := newWorkflowTaskHandler(params, nil, registry)
+	task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+	}, 0, "RunawayWorkflow")}
+	wfctx, err := taskHandler.GetOrCreateWorkflowContext(task.task, task.historyIterator)
+	require.NoError(t, err)
+	completion, err := taskHandler.ProcessWorkflowTask(&task, wfctx, nil)
+	wfctx.Unlock(err)
+	waitForRunaway(t, done)
+	return completion, err
 }
 
 // A workflow goroutine that the deadlock detector gives up on keeps running, and may keep calling
 // the SDK while the rest of the SDK finishes the workflow task. Run with -race to detect
 // unsynchronized access. Each case runs through the test workflow environment and through the
-// workflow task handler a real worker uses.
+// workflow task handler a real worker uses, with each workflow panic policy.
 func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 	for _, tc := range runawaySDKCalls {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,47 +335,37 @@ func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 				var suite WorkflowTestSuite
 				env := suite.NewTestWorkflowEnvironment()
 				env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: time.Millisecond})
-				env.RegisterWorkflow(workflowFn)
+				env.RegisterWorkflowWithOptions(workflowFn, RegisterWorkflowOptions{Name: "RunawayWorkflow"})
+				env.RegisterWorkflow(runawayChildWorkflow)
 				env.RegisterActivity(runawayActivity)
 				env.RegisterActivity(runawayLocalActivity)
+				env.RegisterNexusService(newRunawayNexusService(t))
+				env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+				env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 				env.ExecuteWorkflow(workflowFn)
 				require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
 				waitForRunaway(t, done)
 			})
 
-			t.Run("WorkflowTaskHandler", func(t *testing.T) {
-				if tc.handlerRace != "" {
-					t.Skip(tc.handlerRace)
+			t.Run("BlockWorkflow", func(t *testing.T) {
+				if tc.blockRace != "" {
+					t.Skip(tc.blockRace)
 				}
-				done := make(chan struct{})
-				registry := newRegistry()
-				registry.RegisterWorkflowWithOptions(runawayWorkflow(tc.call, done), RegisterWorkflowOptions{Name: "RunawayWorkflow"})
-				registry.RegisterActivity(runawayActivity)
-				registry.RegisterActivity(runawayLocalActivity)
-				params := workerExecutionParameters{
-					TaskQueue:                testWorkflowTaskTaskqueue,
-					Namespace:                testNamespace,
-					Identity:                 "test-id-1",
-					MetricsHandler:           metrics.NopHandler,
-					Logger:                   ilog.NewNopLogger(),
-					FailureConverter:         GetDefaultFailureConverter(),
-					cache:                    newTestWorkerCache(t),
-					capabilities:             &workflowservice.GetSystemInfoResponse_Capabilities{SdkMetadata: true},
-					DeadlockDetectionTimeout: time.Millisecond,
-					WorkflowPanicPolicy:      BlockWorkflow,
-				}
-				taskHandler := newWorkflowTaskHandler(params, nil, registry)
-				task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
-					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
-						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
-					}),
-				}, 0, "RunawayWorkflow")}
-				wfctx, err := taskHandler.GetOrCreateWorkflowContext(task.task, task.historyIterator)
-				require.NoError(t, err)
-				_, err = taskHandler.ProcessWorkflowTask(&task, wfctx, nil)
-				wfctx.Unlock(err)
+				_, err := runRunawayWorkflowTask(t, tc.call, BlockWorkflow)
 				require.ErrorContains(t, err, "TMPRL1101")
-				waitForRunaway(t, done)
+			})
+
+			t.Run("FailWorkflow", func(t *testing.T) {
+				if tc.failRace != "" {
+					t.Skip(tc.failRace)
+				}
+				completion, err := runRunawayWorkflowTask(t, tc.call, FailWorkflow)
+				require.NoError(t, err)
+				commands := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest).GetCommands()
+				require.NotEmpty(t, commands)
+				failCommand := commands[len(commands)-1]
+				require.Equal(t, enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, failCommand.GetCommandType())
+				require.Contains(t, failCommand.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
 			})
 		})
 	}
