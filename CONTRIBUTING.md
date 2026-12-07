@@ -6,6 +6,9 @@ This guide describes expectations that apply across Temporal SDK repositories. E
 repository may have additional local conventions, but the guidance below should help
 you open issues and pull requests that maintainers can evaluate efficiently.
 
+> [!IMPORTANT]
+> Non-Temporal contributors must not solicit user or customer information, including but not limited to workload, use-case, or failure information. Doing so will result in a ban from all Temporal repositories at Temporal's sole discretion.
+
 ## Before You Open an Issue
 
 Search the existing issues first. If you find an issue that describes the same bug,
@@ -62,7 +65,7 @@ Good pull requests are focused and easy to review:
 * Include tests for behavior changes.
 * Update public API documentation or doc comments when public behavior changes.
 * Add a high-level changelog entry for user-facing changes according to the
-  repository's local changelog convention.
+  [changelog fragment convention](changelog/README.md).
 * Describe what changed, why it changed, and what validation you ran.
 
 Run the relevant local checks when practical. CI must pass before a pull request can
@@ -81,6 +84,12 @@ Avoid changes that make review harder without improving the contribution:
 
 Using AI tools while contributing is acceptable. You are responsible for the
 correctness, quality, and maintainability of everything you submit.
+
+Contributors must fully understand the issue they are fixing and be able to explain
+the proposed change. We expect that human understanding to be evident in pull
+request responses and design discussions. If a contribution's interaction appears
+entirely AI-driven, maintainers may close it: it does not provide a benefit over
+maintainers using AI tooling themselves.
 
 Thoroughly self-review AI-generated code and documentation before opening a pull
 request. Make sure it is correct, tested where appropriate, and consistent with the

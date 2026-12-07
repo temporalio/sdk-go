@@ -80,11 +80,51 @@ func (ts *WorkerDeploymentTestSuite) waitForWorkerDeploymentVersion(
 		}
 		for _, v := range d.Info.VersionSummaries {
 			if v.Version == version {
-				return true
+				// The deployment can list a version before its version workflow is queryable.
+				_, err = dHandle.DescribeVersion(ctx, client.WorkerDeploymentDescribeVersionOptions{
+					BuildID: version.BuildID,
+				})
+				return err == nil
 			}
 		}
 		return false
 	}, 5*time.Second, 100*time.Millisecond)
+}
+
+func sameTaskQueues(a, b []client.WorkerDeploymentTaskQueueInfo) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+
+	queues := make(map[client.WorkerDeploymentTaskQueueInfo]struct{}, len(a))
+	for _, queue := range a {
+		queues[queue] = struct{}{}
+	}
+	for _, queue := range b {
+		if _, ok := queues[queue]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func taskQueuesReady(queues []client.WorkerDeploymentTaskQueueInfo, name string) bool {
+	expected := []client.WorkerDeploymentTaskQueueInfo{
+		{Name: name, Type: client.TaskQueueTypeWorkflow},
+		{Name: name, Type: client.TaskQueueTypeActivity},
+	}
+
+	return sameTaskQueues(queues, expected)
+}
+
+func TestSameTaskQueuesRequiresQueues(t *testing.T) {
+	require.False(t, sameTaskQueues(nil, nil))
+}
+
+func TestTaskQueuesReadyRequiresBothTypes(t *testing.T) {
+	require.False(t, taskQueuesReady([]client.WorkerDeploymentTaskQueueInfo{
+		{Name: "task-queue", Type: client.TaskQueueTypeWorkflow},
+	}, "task-queue"))
 }
 
 func (ts *WorkerDeploymentTestSuite) waitForWorkerDeploymentRoutingConfigPropagation(
@@ -141,6 +181,74 @@ func (ts *WorkerDeploymentTestSuite) waitForWorkflowRunningOnVersion(ctx context
 	}, 5*time.Second, 100*time.Millisecond)
 }
 
+func (ts *WorkerDeploymentTestSuite) waitForChildWorkflowRunningOnVersion(
+	ctx context.Context,
+	handle client.WorkflowRun,
+	expectedBuildID string,
+	waitForOverrideCleared bool,
+) {
+	ts.Eventually(func() bool {
+		describeResp, err := ts.client.DescribeWorkflowExecution(ctx, handle.GetID(), handle.GetRunID())
+		if err != nil {
+			ts.T().Logf("describing child workflow: %v", err)
+			return false
+		}
+		if status := describeResp.WorkflowExecutionInfo.Status; status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			ts.T().Logf("child workflow status: %v", status)
+			return false
+		}
+		versioningInfo := describeResp.WorkflowExecutionInfo.GetVersioningInfo()
+		if versioningInfo.GetDeploymentVersion().GetBuildId() != expectedBuildID {
+			ts.T().Logf("child workflow version build id: %v", versioningInfo.GetDeploymentVersion().GetBuildId())
+			return false
+		}
+		if waitForOverrideCleared && versioningInfo.GetVersioningOverride() != nil {
+			ts.T().Log("child workflow versioning override has not cleared")
+			return false
+		}
+		return true
+	}, 5*time.Second, 100*time.Millisecond)
+}
+
+func (ts *WorkerDeploymentTestSuite) runChildWorkflowWithVersioningOverride(
+	ctx context.Context,
+	workflowID string,
+	targetVersion worker.WorkerDeploymentVersion,
+	overrideType childWorkflowVersioningOverride,
+	parentOverride client.VersioningOverride,
+) string {
+	options := ts.startWorkflowOptions(workflowID)
+	options.VersioningOverride = parentOverride
+	handle, err := ts.client.ExecuteWorkflow(
+		ctx,
+		options,
+		"ChildWorkflowWithVersioningOverride",
+		targetVersion,
+		overrideType,
+	)
+	ts.NoError(err)
+
+	childHandle := ts.client.GetWorkflow(ctx, handle.GetID()+"-child", "")
+	ts.waitForChildWorkflowRunningOnVersion(
+		ctx,
+		childHandle,
+		targetVersion.BuildID,
+		overrideType == childWorkflowVersioningOverrideOneTime,
+	)
+
+	ts.NoError(ts.client.SignalWorkflow(
+		ctx,
+		handle.GetID(),
+		handle.GetRunID(),
+		"start-child",
+		nil,
+	))
+
+	var result string
+	ts.NoError(handle.Get(ctx, &result))
+	return result
+}
+
 func (ts *WorkerDeploymentTestSuite) waitForDrainage(ctx context.Context, dHandle client.WorkerDeploymentHandle, buildID string, target client.WorkerDeploymentVersionDrainageStatus) {
 	ts.Eventually(func() bool {
 		desc, err := dHandle.DescribeVersion(ctx, client.WorkerDeploymentDescribeVersionOptions{
@@ -165,12 +273,11 @@ func (ts *WorkerDeploymentTestSuite) runWorkflowAndCheckV1(ctx context.Context, 
 }
 
 func (ts *WorkerDeploymentTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
-	ts.T().Skip("issue-1650: Build ID integration tests are flaky")
 	if os.Getenv("DISABLE_SERVER_1_27_TESTS") != "" {
 		ts.T().Skip("temporal server 1.27+ required")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 
 	deploymentName := "deploy-test-" + uuid.NewString()
@@ -233,6 +340,18 @@ func (ts *WorkerDeploymentTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
 		ts.NoError(res.Get(&didRun))
 		return didRun
 	}, time.Second*10, time.Millisecond*100)
+
+	ts.Eventually(func() bool {
+		v1Description, err := dHandle.DescribeVersion(ctx, client.WorkerDeploymentDescribeVersionOptions{
+			BuildID: v1.BuildID,
+		})
+		if err != nil {
+			return false
+		}
+
+		return taskQueuesReady(v1Description.Info.TaskQueuesInfos, ts.taskQueueName)
+	}, 5*time.Second, 100*time.Millisecond)
+
 	worker1.Stop()
 
 	worker2 := worker.New(ts.client, ts.taskQueueName, worker.Options{
@@ -251,6 +370,12 @@ func (ts *WorkerDeploymentTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
 	defer worker2.Stop()
 
 	ts.waitForWorkerDeploymentVersion(ctx, dHandle, v2)
+	ts.Eventually(func() bool {
+		v2Description, err := dHandle.DescribeVersion(ctx, client.WorkerDeploymentDescribeVersionOptions{
+			BuildID: v2.BuildID,
+		})
+		return err == nil && taskQueuesReady(v2Description.Info.TaskQueuesInfos, ts.taskQueueName)
+	}, 5*time.Second, 100*time.Millisecond)
 
 	_, err = dHandle.SetCurrentVersion(ctx, client.WorkerDeploymentSetCurrentVersionOptions{
 		BuildID:       v2.BuildID,
@@ -542,6 +667,13 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 		Name:               "WaitSignalToStartVersioned",
 		VersioningBehavior: workflow.VersioningBehaviorPinned,
 	})
+	worker1.RegisterWorkflowWithOptions(
+		ts.workflows.ChildWorkflowWithVersioningOverride,
+		workflow.RegisterOptions{
+			Name:               "ChildWorkflowWithVersioningOverride",
+			VersioningBehavior: workflow.VersioningBehaviorPinned,
+		},
+	)
 
 	ts.NoError(worker1.Start())
 	defer worker1.Stop()
@@ -609,6 +741,33 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 	ts.NoError(handle2.Get(ctx, &result))
 	// No Override
 	ts.True(IsWorkerVersionOne(result))
+
+	result = ts.runChildWorkflowWithVersioningOverride(
+		ctx,
+		"pinned-child-override-"+uuid.NewString(),
+		v2,
+		childWorkflowVersioningOverridePinned,
+		nil,
+	)
+	ts.True(IsWorkerVersionTwo(result))
+
+	describeResponse, err := dHandle.Describe(ctx, client.WorkerDeploymentDescribeOptions{})
+	ts.NoError(err)
+	_, err = dHandle.SetCurrentVersion(ctx, client.WorkerDeploymentSetCurrentVersionOptions{
+		BuildID:       v2.BuildID,
+		ConflictToken: describeResponse.ConflictToken,
+	})
+	ts.NoError(err)
+	ts.waitForWorkerDeploymentRoutingConfigPropagation(ctx, deploymentName, v2.BuildID, "")
+
+	result = ts.runChildWorkflowWithVersioningOverride(
+		ctx,
+		"auto-upgrade-child-override-"+uuid.NewString(),
+		v2,
+		childWorkflowVersioningOverrideAutoUpgrade,
+		&client.PinnedVersioningOverride{Version: v1},
+	)
+	ts.True(IsWorkerVersionTwo(result))
 }
 
 func (ts *WorkerDeploymentTestSuite) TestOneTimeOverrideInWorkflowOptions() {
@@ -645,6 +804,13 @@ func (ts *WorkerDeploymentTestSuite) TestOneTimeOverrideInWorkflowOptions() {
 		Name:               "WaitSignalToStartVersioned",
 		VersioningBehavior: workflow.VersioningBehaviorPinned,
 	})
+	worker1.RegisterWorkflowWithOptions(
+		ts.workflows.ChildWorkflowWithVersioningOverride,
+		workflow.RegisterOptions{
+			Name:               "ChildWorkflowWithVersioningOverride",
+			VersioningBehavior: workflow.VersioningBehaviorPinned,
+		},
+	)
 
 	ts.NoError(worker1.Start())
 	defer worker1.Stop()
@@ -706,6 +872,15 @@ func (ts *WorkerDeploymentTestSuite) TestOneTimeOverrideInWorkflowOptions() {
 
 	var result string
 	ts.NoError(handle.Get(ctx, &result))
+	ts.True(IsWorkerVersionOne(result))
+
+	result = ts.runChildWorkflowWithVersioningOverride(
+		ctx,
+		"one-time-child-override-"+uuid.NewString(),
+		v2,
+		childWorkflowVersioningOverrideOneTime,
+		nil,
+	)
 	ts.True(IsWorkerVersionOne(result))
 }
 
@@ -782,20 +957,21 @@ func (ts *WorkerDeploymentTestSuite) TestUpdateWorkflowExecutionOptions() {
 	handle1, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("1"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
-	ts.waitForWorkflowRunning(ctx, handle1)
+	ts.waitForWorkflowRunningOnVersion(ctx, handle1, v1.BuildID)
 
 	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("2"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
-	ts.waitForWorkflowRunning(ctx, handle2)
+	ts.waitForWorkflowRunningOnVersion(ctx, handle2, v1.BuildID)
 
 	handle3, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("3"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
+	ts.waitForWorkflowRunningOnVersion(ctx, handle3, v1.BuildID)
 
 	handle4, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("4"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
-	ts.waitForWorkflowRunning(ctx, handle4)
+	ts.waitForWorkflowRunningOnVersion(ctx, handle4, v1.BuildID)
 
 	// Wait for v2 to appear in the deployment before pinning a workflow to it.
 	ts.waitForWorkerDeploymentVersion(ctx, dHandle, v2)
@@ -964,6 +1140,7 @@ func (ts *WorkerDeploymentTestSuite) TestListDeployments() {
 }
 
 func (ts *WorkerDeploymentTestSuite) TestDeploymentDrainage() {
+	skipOnCloud(ts.T(), cloudNeedsAdaptation, "Cloud uses the default 180-second drainage visibility grace period")
 	if os.Getenv("DISABLE_SERVER_1_27_TESTS") != "" {
 		ts.T().Skip("temporal server 1.27+ required")
 	}

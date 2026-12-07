@@ -40,43 +40,55 @@ type Options struct {
 	// and any shutdown hooks (e.g. telemetry flushes).
 	ShutdownDeadlineBuffer time.Duration
 
+	// IdleTimeout, if positive, makes each invocation shut down early once the worker has had no
+	// tasks in progress for this long, instead of polling until the invocation deadline. Each
+	// invocation extends the timeout by a random amount of up to 20%, so that workers that go idle
+	// together don't all shut down at once. Idle tracking only begins once the worker starts.
+	//
+	// Must be 0 (disabled) or at least 5s. Pre-populated from the
+	// TEMPORAL_SERVERLESS_WORKER_IDLE_TIMEOUT environment variable, as a whole number of seconds
+	// (e.g. "120"), if set; otherwise 0.
+	//
+	// NOTE: Experimental
+	IdleTimeout time.Duration
+
 	registrations []func(worker.Registry)
 	shutdownFuncs []func(context.Context) error
 }
 
 // RegisterWorkflow registers a workflow on the worker. See
 // [worker.WorkflowRegistry.RegisterWorkflow] for details.
-func (c *Options) RegisterWorkflow(w interface{}) {
+func (c *Options) RegisterWorkflow(w any) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterWorkflow(w) })
 }
 
 // RegisterWorkflowWithOptions registers a workflow with options on the worker. See
 // [worker.WorkflowRegistry.RegisterWorkflowWithOptions] for details.
-func (c *Options) RegisterWorkflowWithOptions(w interface{}, options workflow.RegisterOptions) {
+func (c *Options) RegisterWorkflowWithOptions(w any, options workflow.RegisterOptions) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterWorkflowWithOptions(w, options) })
 }
 
 // RegisterDynamicWorkflow registers a dynamic workflow on the worker. See
 // [worker.WorkflowRegistry.RegisterDynamicWorkflow] for details.
-func (c *Options) RegisterDynamicWorkflow(w interface{}, options workflow.DynamicRegisterOptions) {
+func (c *Options) RegisterDynamicWorkflow(w any, options workflow.DynamicRegisterOptions) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterDynamicWorkflow(w, options) })
 }
 
 // RegisterActivity registers an activity on the worker. See
 // [worker.ActivityRegistry.RegisterActivity] for details.
-func (c *Options) RegisterActivity(a interface{}) {
+func (c *Options) RegisterActivity(a any) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterActivity(a) })
 }
 
 // RegisterActivityWithOptions registers an activity with options on the worker. See
 // [worker.ActivityRegistry.RegisterActivityWithOptions] for details.
-func (c *Options) RegisterActivityWithOptions(a interface{}, options activity.RegisterOptions) {
+func (c *Options) RegisterActivityWithOptions(a any, options activity.RegisterOptions) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterActivityWithOptions(a, options) })
 }
 
 // RegisterDynamicActivity registers a dynamic activity on the worker. See
 // [worker.ActivityRegistry.RegisterDynamicActivity] for details.
-func (c *Options) RegisterDynamicActivity(a interface{}, options activity.DynamicRegisterOptions) {
+func (c *Options) RegisterDynamicActivity(a any, options activity.DynamicRegisterOptions) {
 	c.registrations = append(c.registrations, func(r worker.Registry) { r.RegisterDynamicActivity(a, options) })
 }
 

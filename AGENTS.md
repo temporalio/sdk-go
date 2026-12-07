@@ -20,6 +20,8 @@ quick reference for coding-agent work and pull requests.
 - For focused tests, use the build tool's `-run` flag:
   - `go run . unit-test -run "TestMyFunction"`
   - `go run . integration-test -dev-server -run "TestIntegrationSuite/TestMyTest"`
+- Use the build tool to update generated code immediately after bumping `go.temporal.io/api`:
+  - `go run . generate` (assumes you have [nexgen](https://github.com/temporalio/nexgen) installed)
 - If you need integration tests against an already-running server on
   `localhost:7233`, omit `-dev-server`. Otherwise prefer `-dev-server`.
 - Avoid fixed sleeps in tests. Prefer channels, callbacks, history/event
@@ -37,9 +39,9 @@ quick reference for coding-agent work and pull requests.
 - Preserve public API compatibility and documented behavior unless a breaking
   change is explicit and reviewed. User-facing changes, including new features,
   behavior changes, deprecations, breaking changes, notable bug fixes, and
-  security fixes, require a `CHANGELOG.md` entry under `## [Unreleased]`.
-  Use the affected module's `CHANGELOG.md` for independently released `contrib`
-  modules and the repository-root `CHANGELOG.md` for the main SDK module.
+  security fixes, require a changelog fragment. Follow `changelog/README.md`.
+  Use the affected module's `changelog/` directory for independently released
+  `contrib` modules and the repository-root `changelog/` for the main SDK module.
 - Behavior changes require tests. Public API or public behavior changes also
   need documentation or examples when existing user-facing guidance would become
   incomplete or misleading.
@@ -116,6 +118,8 @@ externally.
 
 ## Pull request expectations
 
+- Use the organization-wide [pull request template](https://github.com/temporalio/.github/blob/main/.github/pull_request_template.md)
+  when creating or updating a pull request description.
 - Keep changes focused and include tests for behavior changes.
 - Run `go run . check` from `internal/cmd/build`.
 - Run relevant unit tests, and integration tests with `-dev-server` when the

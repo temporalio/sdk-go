@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownSuite() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) SetupTest() {
+	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
 }
 
@@ -71,6 +73,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownTest() {
 		ts.worker.Stop()
 		ts.worker = nil
 	}
+	worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)
 }
 
 // assertRecentTimestamp asserts the timestamp is within maxAge of now
@@ -90,6 +93,11 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatBasic() {
 		MaxConcurrentWorkflowTaskExecutionSize: 5,
 		MaxConcurrentActivityExecutionSize:     5,
 		DisableEagerActivities:                 true,
+		// Explicit poller counts opt out of poller autoscaling auto-enrollment, so the
+		// non-autoscaling poller info asserted below holds on namespaces that enable it.
+		MaxConcurrentWorkflowTaskPollers: 2,
+		MaxConcurrentActivityTaskPollers: 2,
+		MaxConcurrentNexusTaskPollers:    2,
 	})
 	ts.worker.RegisterWorkflow(workflowWithBlockingActivity)
 	ts.worker.RegisterActivity(blockingActivity)
@@ -791,7 +799,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskProcessed() {
 	ts.NoError(ts.worker.Start())
 
 	numWorkflows := 3
-	for i := 0; i < numWorkflows; i++ {
+	for i := range numWorkflows {
 		workflowOptions := client.StartWorkflowOptions{
 			ID:        fmt.Sprintf("test-wf-processed-%d-%s", i, uuid.NewString()),
 			TaskQueue: ts.taskQueueName,
@@ -945,12 +953,14 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
 	ctx := context.Background()
 
 	clientPlugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
-		Name: "test-client-plugin",
+		Name:    "test-client-plugin",
+		Version: "1.0.0",
 	})
 	ts.NoError(err)
 
 	workerPlugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
-		Name: "test-worker-plugin",
+		Name:    "test-worker-plugin",
+		Version: "2.0.0",
 	})
 	ts.NoError(err)
 
@@ -991,12 +1001,14 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
 		return workerInfo != nil && len(workerInfo.Plugins) == 2
 	}, 5*time.Second, 200*time.Millisecond, "Should have 2 unique plugins (duplicates deduped)")
 
-	pluginNames := make(map[string]bool)
+	pluginVersions := make(map[string]string)
 	for _, plugin := range workerInfo.Plugins {
-		pluginNames[plugin.Name] = true
+		pluginVersions[plugin.Name] = plugin.Version
 	}
-	ts.True(pluginNames["test-client-plugin"])
-	ts.True(pluginNames["test-worker-plugin"])
+	ts.Equal(map[string]string{
+		"test-client-plugin": "1.0.0",
+		"test-worker-plugin": "2.0.0",
+	}, pluginVersions)
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
@@ -1007,16 +1019,18 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 		Namespace: ts.config.Namespace,
 	})
 	ts.NoError(err)
-	if !resp.GetNamespaceInfo().GetCapabilities().GetWorkerPollCompleteOnShutdown() {
+	capabilities := resp.GetNamespaceInfo().GetCapabilities()
+	if !capabilities.GetWorkerPollCompleteOnShutdown() {
 		ts.T().Skip("server does not support worker_poll_complete_on_shutdown namespace capability")
 	}
 
 	taskQueue := taskQueuePrefix + "-worker-poll-complete-on-shutdown-" + ts.T().Name()
 
 	var (
-		mu          sync.Mutex
-		shutdownReq *workflowservice.ShutdownWorkerRequest
-		pollErrors  []error
+		mu                       sync.Mutex
+		shutdownReq              *workflowservice.ShutdownWorkerRequest
+		pollContextErrors        []error
+		workerCommandPollStarted atomic.Bool
 	)
 
 	c, err := ts.newDefaultClient(func(options *client.Options) {
@@ -1032,10 +1046,15 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 				invoker grpc.UnaryInvoker,
 				opts ...grpc.CallOption,
 			) error {
-				if strings.HasSuffix(method, "/ShutdownWorker") {
+				if shutdown, ok := req.(*workflowservice.ShutdownWorkerRequest); ok && shutdown.GetTaskQueue() == taskQueue {
 					mu.Lock()
-					shutdownReq = req.(*workflowservice.ShutdownWorkerRequest)
+					shutdownReq = shutdown
 					mu.Unlock()
+				}
+
+				if pollReq, ok := req.(*workflowservice.PollNexusTaskQueueRequest); ok &&
+					pollReq.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
+					workerCommandPollStarted.Store(true)
 				}
 
 				err := invoker(ctx, method, req, reply, cc, opts...)
@@ -1043,9 +1062,9 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 				isPoll := strings.HasSuffix(method, "/PollWorkflowTaskQueue") ||
 					strings.HasSuffix(method, "/PollActivityTaskQueue") ||
 					strings.HasSuffix(method, "/PollNexusTaskQueue")
-				if isPoll && err != nil {
+				if isPoll && ctx.Err() != nil {
 					mu.Lock()
-					pollErrors = append(pollErrors, err)
+					pollContextErrors = append(pollContextErrors, fmt.Errorf("%s: %w", method, ctx.Err()))
 					mu.Unlock()
 				}
 
@@ -1061,6 +1080,12 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 	})
 	w.RegisterWorkflow(simpleWorkflow)
 	ts.NoError(w.Start())
+	defer w.Stop()
+
+	if capabilities.GetWorkerCommands() {
+		ts.Eventually(workerCommandPollStarted.Load, 10*time.Second, 200*time.Millisecond,
+			"Worker-command poll did not start")
+	}
 
 	// Wait for pollers to be registered on the server, ensuring polls are
 	// blocked in the matcher before we trigger shutdown.
@@ -1083,20 +1108,88 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 	ts.Contains(shutdownReq.TaskQueueTypes, enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 		"ShutdownWorker should include WORKFLOW task queue type")
 
-	// With graceful shutdown, the SDK must not cancel poll contexts. Poll
-	// errors from connection closure during stop are expected, but
-	// context.Canceled would indicate the SDK cancelled a poll client-side.
-	for _, err := range pollErrors {
-		// We use string matching because gRPC wraps context cancellation into
-		// its own error types that don't preserve context.Canceled in the
-		// Unwrap() chain, so errors.Is(err, context.Canceled) won't detect it.
-		ts.False(strings.Contains(err.Error(), "context canceled"),
-			"Poll should not receive context canceled with graceful shutdown; got: %v", err)
+	// Inspect the context rather than the RPC error, which may report a
+	// server-side cancellation without the SDK cancelling the poll context.
+	for _, err := range pollContextErrors {
+		ts.NotErrorIs(err, context.Canceled,
+			"Poll context should not be canceled during graceful shutdown")
 	}
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
+	defer cancel()
+	c := ts.newWorkerCommandClient(ctx)
+
+	w := worker.New(c, ts.taskQueueName, worker.Options{
+		DisableEagerActivities: true,
+	})
+	w.RegisterWorkflow(workerCommandCancelActivityWorkflow)
+	w.RegisterActivity(workerCommandWaitForCancelActivity)
+	ts.NoError(w.Start())
+	defer w.Stop()
+
+	options := ts.startWorkflowOptions("test-worker-command-activity-cancel-" + uuid.NewString())
+	options.WorkflowExecutionTimeout = 10 * time.Second
+	run, err := c.ExecuteWorkflow(ctx, options, workerCommandCancelActivityWorkflow)
+	ts.NoError(err)
+	ts.NoError(run.Get(ctx, nil))
+}
+
+func (ts *WorkerHeartbeatTestSuite) TestStandaloneActivityCancelDeliveredWithoutActivityHeartbeat() {
+	// A running standalone activity must receive cancellation through its control
+	// queue even when it sends no activity heartbeats and has no heartbeat timeout.
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		ts.T().SkipNow()
+	}
+	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
+	defer cancel()
+	c := ts.newWorkerCommandClient(ctx)
+
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	waitForCancel := func(activityCtx context.Context) error {
+		close(started)
+		select {
+		case <-activityCtx.Done():
+			close(canceled)
+			return activityCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	w := worker.New(c, ts.taskQueueName, worker.Options{DisableEagerActivities: true})
+	w.RegisterActivityWithOptions(waitForCancel, activity.RegisterOptions{Name: "standaloneWaitForCancel"})
+	ts.NoError(w.Start())
+	defer w.Stop()
+
+	handle, err := c.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  "test-worker-command-standalone-cancel-" + uuid.NewString(),
+		TaskQueue:           ts.taskQueueName,
+		StartToCloseTimeout: time.Minute,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	}, "standaloneWaitForCancel")
+	ts.NoError(err)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		ts.FailNow("timed out waiting for the standalone activity to start", ctx.Err().Error())
+	}
+
+	ts.NoError(handle.Cancel(ctx, client.CancelActivityOptions{Reason: "test worker command cancellation"}))
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		ts.FailNow("standalone activity did not receive cancellation without activity heartbeats", ctx.Err().Error())
+	}
+	var canceledErr *temporal.CanceledError
+	ts.ErrorAs(handle.Get(ctx, nil), &canceledErr)
+	description, err := handle.Describe(ctx, client.DescribeActivityOptions{})
+	ts.NoError(err)
+	ts.Equal(enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED, description.Status)
+}
+
+func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) client.Client {
 	internalClient := ts.client.(internal.Client)
 	workflowClient := internalClient.(*internal.WorkflowClient)
 	resp, err := workflowClient.WorkflowService().DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{
@@ -1107,18 +1200,38 @@ func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat(
 		ts.T().Skip("server does not support worker_commands namespace capability")
 	}
 
-	ts.worker = worker.New(ts.client, ts.taskQueueName, worker.Options{
-		DisableEagerActivities: true,
+	commandPollStarted := make(chan struct{})
+	markCommandPollStarted := sync.OnceFunc(func() { close(commandPollStarted) })
+	c, err := ts.newDefaultClient(func(options *client.Options) {
+		options.ConnectionOptions.GetSystemInfoTimeout = ctxTimeout
+		options.WorkerHeartbeatInterval = time.Second
+		options.ConnectionOptions.DialOptions = []grpc.DialOption{
+			grpc.WithUnaryInterceptor(func(
+				ctx context.Context, method string, req any, reply any, cc *grpc.ClientConn,
+				invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+			) error {
+				if poll, ok := req.(*workflowservice.PollNexusTaskQueueRequest); ok &&
+					poll.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
+					markCommandPollStarted()
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}),
+		}
 	})
-	ts.worker.RegisterWorkflow(workerCommandCancelActivityWorkflow)
-	ts.worker.RegisterActivity(workerCommandWaitForCancelActivity)
-	ts.NoError(ts.worker.Start())
-
-	options := ts.startWorkflowOptions("test-worker-command-activity-cancel-" + uuid.NewString())
-	options.WorkflowExecutionTimeout = 10 * time.Second
-	run, err := ts.client.ExecuteWorkflow(ctx, options, workerCommandCancelActivityWorkflow)
 	ts.NoError(err)
-	ts.NoError(run.Get(ctx, nil))
+	ts.T().Cleanup(c.Close)
+
+	// Activity polls advertise the control queue only after command polling starts.
+	bootstrapWorker := worker.New(c, ts.taskQueueName+"-bootstrap", worker.Options{})
+	ts.NoError(bootstrapWorker.Start())
+	ts.T().Cleanup(bootstrapWorker.Stop)
+	select {
+	case <-commandPollStarted:
+	case <-ctx.Done():
+		ts.FailNow("timed out waiting for the worker command poller", ctx.Err().Error())
+	}
+
+	return c
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {

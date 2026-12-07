@@ -23,9 +23,9 @@ type (
 	// Exposed as: [go.temporal.io/sdk/workflow.SessionInfo]
 	SessionInfo struct {
 		// SessionID is the unique identifier for the session.
-		SessionID         string
+		SessionID string
 		// HostName is the host executing the session.
-		HostName          string
+		HostName string
 		// SessionState is the current state of the session.
 		SessionState      SessionState
 		resourceID        string     // hide from user for now
@@ -48,7 +48,7 @@ type (
 		// ExecutionTimeout specifies the maximum amount of time the session can run.
 		ExecutionTimeout time.Duration
 		// CreationTimeout specifies how long session creation can take before returning an error.
-		CreationTimeout  time.Duration
+		CreationTimeout time.Duration
 		// HeartbeatTimeout specifies the heartbeat timeout. If heartbeat is not received by server within the timeout, the session will be declared as failed.
 		HeartbeatTimeout time.Duration
 	}
@@ -244,7 +244,7 @@ func CompleteSession(ctx Context) {
 	}
 
 	sessionInfo.SessionState = SessionStateClosed
-	getWorkflowEnvironment(ctx).RemoveSession(sessionInfo.SessionID)
+	GetWorkflowEnvironment(ctx).RemoveSession(sessionInfo.SessionID)
 	GetLogger(ctx).Debug("Completed session", "sessionID", sessionInfo.SessionID)
 }
 
@@ -367,7 +367,7 @@ func createSession(ctx Context, creationTaskqueue string, options *SessionOption
 		}
 		var canceledErr *CanceledError
 		if !errors.As(err, &canceledErr) {
-			getWorkflowEnvironment(creationCtx).RemoveSession(sessionID)
+			GetWorkflowEnvironment(creationCtx).RemoveSession(sessionID)
 			GetLogger(creationCtx).Debug("Session failed", "sessionID", sessionID, tagError, err)
 			sessionInfo.SessionState = SessionStateFailed
 			sessionCancelFunc()
@@ -375,13 +375,13 @@ func createSession(ctx Context, creationTaskqueue string, options *SessionOption
 	})
 
 	logger.Debug("Created session", "sessionID", sessionID)
-	getWorkflowEnvironment(ctx).AddSession(sessionInfo)
+	GetWorkflowEnvironment(ctx).AddSession(sessionInfo)
 	return sessionCtx, nil
 }
 
 func generateSessionID(ctx Context) (string, error) {
 	var sessionID string
-	err := SideEffect(ctx, func(ctx Context) interface{} {
+	err := SideEffect(ctx, func(ctx Context) any {
 		return uuid.NewString()
 	}).Get(&sessionID)
 	return sessionID, err
@@ -401,22 +401,21 @@ func sessionCreationActivity(ctx context.Context, sessionID string) error {
 		panic("no session environment in context")
 	}
 
+	// doneCh must only be closed by sessionEnv.CompleteSession
 	doneCh, err := sessionEnv.CreateSession(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 
 	defer sessionEnv.AddSessionToken()
+	defer sessionEnv.CompleteSession(sessionID)
 
 	if err := sessionEnv.SignalCreationResponse(ctx, sessionID); err != nil {
 		return err
 	}
 
 	activityEnv := getActivityEnv(ctx)
-	heartbeatInterval := activityEnv.heartbeatTimeout / 3
-	if heartbeatInterval > maxSessionHeartbeatInterval {
-		heartbeatInterval = maxSessionHeartbeatInterval
-	}
+	heartbeatInterval := min(activityEnv.heartbeatTimeout/3, maxSessionHeartbeatInterval)
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
@@ -427,7 +426,6 @@ func sessionCreationActivity(ctx context.Context, sessionID string) error {
 	for {
 		select {
 		case <-ctx.Done():
-			sessionEnv.CompleteSession(sessionID)
 			// Because of how session creation configures retryPolicy, we need to wrap context cancels that don't
 			// originate from the server as non-retryable errors. See retrypolicy in createSession() above.
 			if !(ctx.Err() == context.Canceled && IsCanceledError(context.Cause(ctx))) {
@@ -480,7 +478,7 @@ func sessionCompletionActivity(ctx context.Context, sessionID string) error {
 	return nil
 }
 
-func isSessionCreationActivity(activity interface{}) bool {
+func isSessionCreationActivity(activity any) bool {
 	activityName, ok := activity.(string)
 	return ok && activityName == sessionCreationActivityName
 }
@@ -571,8 +569,8 @@ func (env *sessionEnvironmentImpl) AddSessionToken() {
 
 func (env *sessionEnvironmentImpl) SignalCreationResponse(ctx context.Context, sessionID string) error {
 	activityEnv := getActivityEnv(ctx)
-	client := activityEnv.serviceInvoker.GetClient(ClientOptions{Namespace: activityEnv.namespace})
-	return client.SignalWorkflow(ctx, activityEnv.workflowExecution.ID, activityEnv.workflowExecution.RunID,
+	// Use the worker's client so the signal payload goes through the user's data converter and interceptors.
+	return activityEnv.client.SignalWorkflow(ctx, activityEnv.workflowExecution.ID, activityEnv.workflowExecution.RunID,
 		sessionID, env.getCreationResponse())
 }
 

@@ -57,8 +57,31 @@ func (StorageDriverActivityInfo) isStorageDriverTargetInfo() {}
 
 var _ StorageDriverTargetInfo = StorageDriverActivityInfo{}
 
-// StorageDriverStoreContext carries context passed to StorageDriver.Store and
-// StorageDriverSelector.SelectDriver operations.
+// StorageDriverLimiter limits the concurrent external storage operations a
+// driver performs. Drivers must wrap each operation in Permit. Operations
+// performed outside a permit are not limited. Do not take a permit inside
+// another permit.
+//
+// NOTE: Experimental
+type StorageDriverLimiter[T any] interface {
+	// Permit runs fn once a permit is available, or returns ctx.Err() if ctx is
+	// cancelled while waiting. item is the payload being stored or the claim
+	// being retrieved.
+	Permit(ctx context.Context, item T, fn func() error) error
+}
+
+// noopLimiter grants every permit immediately.
+type noopLimiter[T any] struct{}
+
+func (noopLimiter[T]) Permit(ctx context.Context, item T, fn func() error) error { return fn() }
+
+// NoopStorageDriverLimiter returns a limiter that never blocks.
+//
+// NOTE: Experimental
+func NoopStorageDriverLimiter[T any]() StorageDriverLimiter[T] { return noopLimiter[T]{} }
+
+// StorageDriverStoreContext carries context passed to StorageDriver.Store
+// operations.
 //
 // NOTE: Experimental
 type StorageDriverStoreContext struct {
@@ -70,6 +93,43 @@ type StorageDriverStoreContext struct {
 	// being stored. Use a type switch on [StorageDriverWorkflowInfo] and
 	// [StorageDriverActivityInfo] to access the concrete values.
 	Target StorageDriverTargetInfo
+	// Namespace is the namespace of the client or worker performing the
+	// operation. It is set whether or not Target is, so drivers that partition
+	// by namespace have a key when there is no target. When Target is set,
+	// drivers should prefer the namespace from Target. Empty when unknown.
+	Namespace string
+	// Limiter limits the concurrent operations this driver performs.
+	Limiter StorageDriverLimiter[*commonpb.Payload]
+}
+
+// GetLimiter returns Limiter, or a limiter that never blocks when Limiter is unset.
+//
+// NOTE: Experimental
+func (c StorageDriverStoreContext) GetLimiter() StorageDriverLimiter[*commonpb.Payload] {
+	if c.Limiter == nil {
+		return NoopStorageDriverLimiter[*commonpb.Payload]()
+	}
+	return c.Limiter
+}
+
+// StorageDriverSelectContext carries context passed to
+// StorageDriverSelector.SelectDriver operations.
+//
+// NOTE: Experimental
+type StorageDriverSelectContext struct {
+	// Context is the context of the operation that triggered the selector call.
+	// Drivers should use it to respect cancellation and to propagate deadlines
+	// and trace information to downstream calls (e.g. cloud storage SDKs).
+	Context context.Context
+	// Target identifies the workflow or activity on whose behalf payloads are
+	// being stored. Use a type switch on [StorageDriverWorkflowInfo] and
+	// [StorageDriverActivityInfo] to access the concrete values.
+	Target StorageDriverTargetInfo
+	// Namespace is the namespace of the client or worker performing the
+	// operation. It is set whether or not Target is, so selectors that choose
+	// by namespace have a key when there is no target. When Target is set,
+	// selectors should prefer the namespace from Target. Empty when unknown.
+	Namespace string
 }
 
 // StorageDriverRetrieveContext carries context passed to StorageDriver.Retrieve
@@ -77,10 +137,23 @@ type StorageDriverStoreContext struct {
 //
 // NOTE: Experimental
 type StorageDriverRetrieveContext struct {
-	// Context is the context of the operation that triggered the driver call.
-	// Drivers should use it to respect cancellation and to propagate deadlines
-	// and trace information to downstream calls (e.g. cloud storage SDKs).
+	// Context carries the cancellation and deadline of the operation that
+	// triggered the driver call, but none of its values, so a retrieve depends
+	// only on the claim. Drivers should use it to respect cancellation and to
+	// propagate deadlines to downstream calls (e.g. cloud storage SDKs).
 	Context context.Context
+	// Limiter limits the concurrent operations this driver performs.
+	Limiter StorageDriverLimiter[StorageDriverClaim]
+}
+
+// GetLimiter returns Limiter, or a limiter that never blocks when Limiter is unset.
+//
+// NOTE: Experimental
+func (c StorageDriverRetrieveContext) GetLimiter() StorageDriverLimiter[StorageDriverClaim] {
+	if c.Limiter == nil {
+		return NoopStorageDriverLimiter[StorageDriverClaim]()
+	}
+	return c.Limiter
 }
 
 // StorageDriverClaim is an opaque token returned by StorageDriver.Store that
@@ -139,7 +212,28 @@ type StorageDriver interface {
 //
 // NOTE: Experimental
 type StorageDriverSelector interface {
-	SelectDriver(ctx StorageDriverStoreContext, payload *commonpb.Payload) (StorageDriver, error)
+	SelectDriver(ctx StorageDriverSelectContext, payload *commonpb.Payload) (StorageDriver, error)
+}
+
+// ExternalStorageConcurrency configures concurrency limits for external storage
+// operations.
+//
+// NOTE: Experimental
+type ExternalStorageConcurrency struct {
+	// MaxDriverOperations is the maximum number of concurrent external storage
+	// operations that drivers can execute for a single client or worker. Each
+	// client and each worker gets its own limit of this size.
+	//
+	// 0 uses the default of 64.
+	MaxDriverOperations int
+
+	// MaxOperationsPerMessage is the maximum number of concurrent external storage
+	// operations that drivers can execute for a single message (a message is input
+	// or output such as a workflow activation, completion, or client request). This
+	// prevents one message from monopolizing resources.
+	//
+	// 0 uses the default of 8.
+	MaxOperationsPerMessage int
 }
 
 // ExternalStorage configures external payload storage for a Temporal client or
@@ -171,6 +265,10 @@ type ExternalStorage struct {
 	// threshold of 256 KiB. Negative values are rejected at client/worker
 	// construction time.
 	PayloadSizeThreshold int
+	// Concurrency configures concurrency limits for external storage operations.
+	//
+	// NOTE: Experimental
+	Concurrency ExternalStorageConcurrency
 }
 
 // PayloadVisitor is implemented by types that can transform a slice of payloads
@@ -178,4 +276,3 @@ type ExternalStorage struct {
 type PayloadVisitor interface {
 	Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error)
 }
-

@@ -32,6 +32,11 @@ type (
 	WorkflowExecutionOptions struct {
 		// If set, it takes precedence over the Versioning Behavior provided with code annotations.
 		VersioningOverride VersioningOverride
+
+		// Time-skipping (v2) configuration for this execution.
+		//
+		// NOTE: Experimental
+		TimeSkippingConfig *TimeSkippingConfig
 	}
 
 	// WorkflowExecutionOptionsChanges describes changes to the options of a workflow execution in
@@ -41,6 +46,21 @@ type (
 	WorkflowExecutionOptionsChanges struct {
 		// If non-nil, change the versioning override.
 		VersioningOverride *VersioningOverrideChange
+
+		// If non-nil, change the time skipping configuration.
+		//
+		// NOTE: Experimental
+		TimeSkippingConfig *TimeSkippingConfigChange
+	}
+
+	// TimeSkippingConfigChange sets or clears an execution's time skipping
+	// configuration when used with [WorkflowExecutionOptionsChanges].
+	//
+	// NOTE: Experimental
+	TimeSkippingConfigChange struct {
+		// Set the configuration if non-nil. If nil, clear any configuration
+		// previously set.
+		Value *TimeSkippingConfig
 	}
 
 	// VersioningOverrideChange sets or removes a versioning override when used with
@@ -114,6 +134,7 @@ func (*OneTimeVersioningOverride) behavior() VersioningBehavior {
 // Mapping WorkflowExecutionOptions field names to proto ones.
 var workflowExecutionOptionsMap map[string]string = map[string]string{
 	"VersioningOverride": "versioning_override",
+	"TimeSkippingConfig": "time_skipping_config",
 }
 
 func generateWorkflowExecutionOptionsPaths(mask []string) []string {
@@ -138,15 +159,18 @@ func workflowExecutionOptionsMaskToProto(mask []string) *fieldmaskpb.FieldMask {
 	return protoMask
 }
 
-func versioningOverrideToProto(versioningOverride VersioningOverride) *workflowpb.VersioningOverride {
+func VersioningOverrideToProto(versioningOverride VersioningOverride) *workflowpb.VersioningOverride {
 	if versioningOverride == nil {
 		return nil
 	}
 	switch v := versioningOverride.(type) {
 	case *PinnedVersioningOverride:
 		return &workflowpb.VersioningOverride{
-			Behavior:      versioningBehaviorToProto(v.behavior()),
+			//lint:ignore SA1019 populate legacy versioning fields for compatibility with servers that do not support the override oneof
+			Behavior: versioningBehaviorToProto(v.behavior()),
+			//lint:ignore SA1019 populate legacy versioning fields for compatibility with servers that do not support the override oneof
 			PinnedVersion: v.Version.toCanonicalString(),
+			//lint:ignore SA1019 populate legacy versioning fields for compatibility with servers that do not support the override oneof
 			Deployment: &deploymentpb.Deployment{
 				SeriesName: v.Version.DeploymentName,
 				BuildId:    v.Version.BuildID,
@@ -160,6 +184,7 @@ func versioningOverrideToProto(versioningOverride VersioningOverride) *workflowp
 		}
 	case *AutoUpgradeVersioningOverride:
 		return &workflowpb.VersioningOverride{
+			//lint:ignore SA1019 populate legacy versioning fields for compatibility with servers that do not support the override oneof
 			Behavior: versioningBehaviorToProto(v.behavior()),
 			Override: &workflowpb.VersioningOverride_AutoUpgrade{AutoUpgrade: true},
 		}
@@ -224,7 +249,8 @@ func versioningOverrideFromProto(versioningOverride *workflowpb.VersioningOverri
 
 func workflowExecutionOptionsToProto(options WorkflowExecutionOptions) *workflowpb.WorkflowExecutionOptions {
 	return &workflowpb.WorkflowExecutionOptions{
-		VersioningOverride: versioningOverrideToProto(options.VersioningOverride),
+		VersioningOverride: VersioningOverrideToProto(options.VersioningOverride),
+		TimeSkippingConfig: options.TimeSkippingConfig.toProto(),
 	}
 }
 
@@ -234,6 +260,10 @@ func workflowExecutionOptionsChangesToProto(changes WorkflowExecutionOptionsChan
 	if changes.VersioningOverride != nil {
 		mask = append(mask, "VersioningOverride")
 		options.VersioningOverride = changes.VersioningOverride.Value
+	}
+	if changes.TimeSkippingConfig != nil {
+		mask = append(mask, "TimeSkippingConfig")
+		options.TimeSkippingConfig = changes.TimeSkippingConfig.Value
 	}
 	return workflowExecutionOptionsToProto(options), workflowExecutionOptionsMaskToProto(mask)
 }
@@ -247,6 +277,7 @@ func workflowExecutionOptionsFromProtoUpdateResponse(response *workflowservice.U
 
 	return WorkflowExecutionOptions{
 		VersioningOverride: versioningOverrideFromProto(versioningOverride),
+		TimeSkippingConfig: timeSkippingConfigFromProto(response.GetWorkflowExecutionOptions().GetTimeSkippingConfig()),
 	}
 }
 
@@ -259,7 +290,8 @@ func (r *UpdateWorkflowExecutionOptionsRequest) validateAndConvertToProto(namesp
 		return nil, errors.New("missing workflow id argument")
 	}
 
-	if r.WorkflowExecutionOptionsChanges.VersioningOverride == nil {
+	if r.WorkflowExecutionOptionsChanges.VersioningOverride == nil &&
+		r.WorkflowExecutionOptionsChanges.TimeSkippingConfig == nil {
 		return nil, errors.New("update with no changes")
 	}
 

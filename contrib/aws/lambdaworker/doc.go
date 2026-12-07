@@ -27,8 +27,13 @@
 // Client connection options (address, namespace, TLS, API key) are loaded automatically from
 // a TOML config file and environment variables via
 // [go.temporal.io/sdk/contrib/envconfig.LoadClientOptions]. See more at
-// https://docs.temporal.io/references/client-environment-configuration. In production, we recommend
-// using a secret manager of some sort and pulling your credentials from there.
+// https://docs.temporal.io/references/client-environment-configuration.
+//
+// In production, we recommend keeping credentials in AWS Secrets Manager rather than in env vars
+// or files in the Lambda package. The [go.temporal.io/sdk/contrib/aws/secretsmanager] extension is
+// always enabled, so the API key and TLS cert/key/CA can instead be configured as Secrets Manager
+// secret IDs, for example with the TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_ID env var. The Lambda
+// execution role needs secretsmanager:GetSecretValue on those secrets. See that package for details.
 //
 // Because AWS Lambda does not have a standard config file directory, it resolves the config file
 // path in the following order:
@@ -50,6 +55,13 @@
 // and shut down gracefully. Set it to at least the longest expected activity StartToClose timeout
 // plus the worker stop timeout (default 7s). A minimum of 1 minute is recommended. If the timeout
 // is too short, the worker may be terminated before it can complete in-progress tasks.
+//
+// # Idle Shutdown
+//
+// By default, each invocation polls for tasks until shortly before the invocation deadline. Set
+// [Options.IdleTimeout], or the TEMPORAL_SERVERLESS_WORKER_IDLE_TIMEOUT environment variable, to
+// shut down early once the worker has had no tasks of any kind in progress for that long, plus up
+// to 20% random jitter. This feature is experimental.
 //
 // # Observability
 //

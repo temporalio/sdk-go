@@ -20,14 +20,19 @@ const (
 	driverType            = "gcp.gcsdriver"
 	defaultDriverName     = "gcp.gcsdriver"
 	hashAlgorithm         = "sha256"
-	keyVersion            = "v0"
+	objectNameVersion     = "v0"
 	nullSegment           = "null"
 	maxGCSObjectNameBytes = 1024
 
 	claimKeyBucket        = "bucket"
-	claimKeyKey           = "key"
+	claimKeyObjectName    = "object_name"
 	claimKeyHashAlgorithm = "hash_algorithm"
 	claimKeyHashValue     = "hash_value"
+
+	// TODO: v0.1.0 stored the object name under "key". Store still writes it and
+	// Retrieve still accepts it, so claims stay readable in both directions while
+	// a deployment runs mixed driver versions. Remove once the driver reaches GA.
+	claimKeyObjectNameLegacy = "key"
 )
 
 // BucketFunc resolves the target GCS bucket for a given payload. Use
@@ -64,7 +69,8 @@ type Options struct {
 }
 
 // gcsStorageDriver implements converter.StorageDriver by storing payloads in
-// Google Cloud Storage using content-addressable keys based on SHA-256 hashes.
+// Google Cloud Storage using content-addressable object names based on SHA-256
+// hashes.
 type gcsStorageDriver struct {
 	client         Client
 	bucketFunc     BucketFunc
@@ -80,10 +86,10 @@ var _ converter.StorageDriver = (*gcsStorageDriver)(nil)
 // NOTE: Experimental
 func NewDriver(opts Options) (converter.StorageDriver, error) {
 	if opts.Client == nil {
-		return nil, errors.New("Client is required")
+		return nil, errors.New("client is required")
 	}
 	if opts.Bucket == nil {
-		return nil, errors.New("Bucket is required")
+		return nil, errors.New("bucket is required")
 	}
 	name := opts.DriverName
 	if name == "" {
@@ -110,65 +116,53 @@ func (d *gcsStorageDriver) Name() string { return d.driverName }
 // Type returns the driver implementation type.
 func (d *gcsStorageDriver) Type() string { return driverType }
 
-type preparedPayload struct {
-	data      []byte
-	hexDigest string
-	bucket    string
-}
-
-// Store serializes each payload, validates sizes, then uploads concurrently to
-// GCS if not already present, and returns a claim per payload.
-//
-// Two phases are used to avoid partial GCS uploads when validation fails:
-//  1. Marshal and validate all payloads sequentially.
-//  2. Upload concurrently (bounded to 10) — only reached if all payloads passed validation.
+// Store validates each payload size, then serializes, hashes and uploads
+// concurrently to GCS if not already present, and returns a claim per payload.
 func (d *gcsStorageDriver) Store(
 	ctx converter.StorageDriverStoreContext,
 	payloads []*commonpb.Payload,
 ) ([]converter.StorageDriverClaim, error) {
-	prepared := make([]preparedPayload, len(payloads))
-	for i, p := range payloads {
-		data, err := proto.Marshal(p)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal payload: %w", err)
-		}
-		if len(data) > d.maxPayloadSize {
+	for _, p := range payloads {
+		if size := proto.Size(p); size > d.maxPayloadSize {
 			return nil, fmt.Errorf(
 				"payload size %d exceeds maximum %d",
-				len(data), d.maxPayloadSize,
+				size, d.maxPayloadSize,
 			)
-		}
-		prepared[i] = preparedPayload{
-			data:      data,
-			hexDigest: sha256Hex(data),
-			bucket:    d.bucketFunc(ctx, p),
 		}
 	}
 
 	claims := make([]converter.StorageDriverClaim, len(payloads))
 	g, gctx := errgroup.WithContext(ctx.Context)
-	g.SetLimit(10)
-	for i, pp := range prepared {
+	for i, p := range payloads {
 		g.Go(func() error {
-			key := objectKey(ctx.Target, pp.hexDigest)
-			exists, err := d.client.ObjectExists(gctx, pp.bucket, key)
-			if err != nil {
-				return fmt.Errorf("existence check failed [bucket=%s, key=%s%s]: %w", pp.bucket, key, describeClient(d.client), err)
-			}
-			if !exists {
-				if err := d.client.PutObject(gctx, pp.bucket, key, pp.data); err != nil {
-					return fmt.Errorf("upload failed [bucket=%s, key=%s%s]: %w", pp.bucket, key, describeClient(d.client), err)
+			return ctx.GetLimiter().Permit(gctx, p, func() error {
+				data, err := proto.Marshal(p)
+				if err != nil {
+					return fmt.Errorf("failed to marshal payload: %w", err)
 				}
-			}
-			claims[i] = converter.StorageDriverClaim{
-				ClaimData: map[string]string{
-					claimKeyBucket:        pp.bucket,
-					claimKeyKey:           key,
-					claimKeyHashAlgorithm: hashAlgorithm,
-					claimKeyHashValue:     pp.hexDigest,
-				},
-			}
-			return nil
+				hexDigest := sha256Hex(data)
+				bucket := d.bucketFunc(ctx, p)
+				name := objectName(ctx.Target, ctx.Namespace, hexDigest)
+				exists, err := d.client.ObjectExists(gctx, bucket, name)
+				if err != nil {
+					return fmt.Errorf("existence check failed [bucket=%s, object_name=%s%s]: %w", bucket, name, describeClient(d.client), err)
+				}
+				if !exists {
+					if err := d.client.PutObject(gctx, bucket, name, data); err != nil {
+						return fmt.Errorf("upload failed [bucket=%s, object_name=%s%s]: %w", bucket, name, describeClient(d.client), err)
+					}
+				}
+				claims[i] = converter.StorageDriverClaim{
+					ClaimData: map[string]string{
+						claimKeyBucket:           bucket,
+						claimKeyObjectName:       name,
+						claimKeyObjectNameLegacy: name,
+						claimKeyHashAlgorithm:    hashAlgorithm,
+						claimKeyHashValue:        hexDigest,
+					},
+				}
+				return nil
+			})
 		})
 	}
 	if err := g.Wait(); err != nil {
@@ -186,49 +180,52 @@ func (d *gcsStorageDriver) Retrieve(
 ) ([]*commonpb.Payload, error) {
 	payloads := make([]*commonpb.Payload, len(claims))
 	g, gctx := errgroup.WithContext(ctx.Context)
-	g.SetLimit(10)
 
 	for i, c := range claims {
 		g.Go(func() error {
-			bucket, ok := c.ClaimData[claimKeyBucket]
-			if !ok {
-				return fmt.Errorf("claim missing field %q", claimKeyBucket)
-			}
-			key, ok := c.ClaimData[claimKeyKey]
-			if !ok {
-				return fmt.Errorf("claim missing field %q", claimKeyKey)
-			}
+			return ctx.GetLimiter().Permit(gctx, c, func() error {
+				bucket, ok := c.ClaimData[claimKeyBucket]
+				if !ok {
+					return fmt.Errorf("claim missing field %q", claimKeyBucket)
+				}
+				name, ok := c.ClaimData[claimKeyObjectName]
+				if !ok {
+					if name, ok = c.ClaimData[claimKeyObjectNameLegacy]; !ok {
+						return fmt.Errorf("claim missing field %q", claimKeyObjectName)
+					}
+				}
 
-			data, err := d.client.GetObject(gctx, bucket, key)
-			if err != nil {
-				return fmt.Errorf("download failed [bucket=%s, key=%s%s]: %w", bucket, key, describeClient(d.client), err)
-			}
+				data, err := d.client.GetObject(gctx, bucket, name)
+				if err != nil {
+					return fmt.Errorf("download failed [bucket=%s, object_name=%s%s]: %w", bucket, name, describeClient(d.client), err)
+				}
 
-			algo, ok := c.ClaimData[claimKeyHashAlgorithm]
-			if !ok {
-				return fmt.Errorf("claim missing field %q", claimKeyHashAlgorithm)
-			}
-			if algo != hashAlgorithm {
-				return fmt.Errorf("unsupported hash algorithm %q", algo)
-			}
+				algo, ok := c.ClaimData[claimKeyHashAlgorithm]
+				if !ok {
+					return fmt.Errorf("claim missing field %q", claimKeyHashAlgorithm)
+				}
+				if algo != hashAlgorithm {
+					return fmt.Errorf("unsupported hash algorithm %q", algo)
+				}
 
-			expectedHash, ok := c.ClaimData[claimKeyHashValue]
-			if !ok {
-				return fmt.Errorf("claim missing field %q", claimKeyHashValue)
-			}
-			if actualHash := sha256Hex(data); actualHash != expectedHash {
-				return fmt.Errorf(
-					"integrity check failed [bucket=%s, key=%s]: expected hash %s, got %s",
-					bucket, key, expectedHash, actualHash,
-				)
-			}
+				expectedHash, ok := c.ClaimData[claimKeyHashValue]
+				if !ok {
+					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
+				}
+				if actualHash := sha256Hex(data); actualHash != expectedHash {
+					return fmt.Errorf(
+						"integrity check failed [bucket=%s, object_name=%s]: expected hash %s, got %s",
+						bucket, name, expectedHash, actualHash,
+					)
+				}
 
-			var payload commonpb.Payload
-			if err := proto.Unmarshal(data, &payload); err != nil {
-				return fmt.Errorf("failed to unmarshal payload [bucket=%s, key=%s]: %w", bucket, key, err)
-			}
-			payloads[i] = &payload
-			return nil
+				var payload commonpb.Payload
+				if err := proto.Unmarshal(data, &payload); err != nil {
+					return fmt.Errorf("failed to unmarshal payload [bucket=%s, object_name=%s]: %w", bucket, name, err)
+				}
+				payloads[i] = &payload
+				return nil
+			})
 		})
 	}
 
@@ -238,39 +235,29 @@ func (d *gcsStorageDriver) Retrieve(
 	return payloads, nil
 }
 
-func objectKey(target converter.StorageDriverTargetInfo, hexDigest string) string {
+// objectName uses namespace only when target carries no namespace of its own.
+func objectName(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
-	var key string
+	ns := namespace
+	var contextSegments string
 	switch t := target.(type) {
 	case converter.StorageDriverWorkflowInfo:
-		key = keyVersion +
-			"/ns/" + encodeObjectNameSegment(t.Namespace) +
-			"/wt/" + encodeObjectNameSegment(t.WorkflowType) +
+		ns = t.Namespace
+		contextSegments = "/wt/" + encodeObjectNameSegment(t.WorkflowType) +
 			"/wi/" + encodeObjectNameSegment(t.WorkflowID) +
-			"/ri/" + encodeObjectNameSegment(t.RunID) +
-			digestSegment
+			"/ri/" + encodeObjectNameSegment(t.RunID)
 	case converter.StorageDriverActivityInfo:
-		key = keyVersion +
-			"/ns/" + encodeObjectNameSegment(t.Namespace) +
-			"/at/" + encodeObjectNameSegment(t.ActivityType) +
+		ns = t.Namespace
+		contextSegments = "/at/" + encodeObjectNameSegment(t.ActivityType) +
 			"/ai/" + encodeObjectNameSegment(t.ActivityID) +
-			"/ri/" + encodeObjectNameSegment(t.RunID) +
-			digestSegment
-	default:
-		return keyVersion + digestSegment
+			"/ri/" + encodeObjectNameSegment(t.RunID)
 	}
-	if len(key) > maxGCSObjectNameBytes {
-		// Preserve namespace scope for authorization policies.
-		var ns string
-		switch t := target.(type) {
-		case converter.StorageDriverWorkflowInfo:
-			ns = t.Namespace
-		case converter.StorageDriverActivityInfo:
-			ns = t.Namespace
-		}
-		return keyVersion + "/ns/" + encodeObjectNameSegment(ns) + digestSegment
+	prefix := objectNameVersion + "/ns/" + encodeObjectNameSegment(ns)
+	if name := prefix + contextSegments + digestSegment; len(name) <= maxGCSObjectNameBytes {
+		return name
 	}
-	return key
+	// Preserve namespace scope for authorization policies.
+	return prefix + digestSegment
 }
 
 // describeClient returns ", k=v, k=v" diagnostic info from the client's

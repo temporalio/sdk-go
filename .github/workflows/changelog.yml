@@ -2,10 +2,6 @@ name: Changelog
 
 on:
   pull_request:
-    # `labeled`/`unlabeled` are included so applying the `skip-changelog`
-    # label re-runs this check. They are not in the default set of activity
-    # types, and this lives in its own workflow so a label change re-runs only
-    # this cheap check rather than the full CI matrix.
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
@@ -17,26 +13,40 @@ jobs:
     name: Changelog checkpoint
     runs-on: ubuntu-latest
     steps:
-      # Reminds contributors to record user-facing changes. Passes when the PR
-      # touches any CHANGELOG.md, or when a maintainer applies the
-      # `skip-changelog` label to confirm no entry is needed. Otherwise
-      # fails with guidance. It does not judge whether the entry is meaningful,
-      # it is purely a nudge.
-      - name: Require a CHANGELOG.md update or override label
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: sdk-go
+          fetch-depth: 0
+      - name: Read changelog tool revision
+        id: tool
+        working-directory: sdk-go
+        run: echo "revision=$(cat internal/cmd/publisher/sdk-rust-revision)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: temporalio/sdk-rust
+          ref: ${{ steps.tool.outputs.revision }}
+          path: sdk-rust
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: sdk-go/go.mod
+          cache-dependency-path: sdk-go/go.sum
+      - name: Validate changelog fragments
+        working-directory: sdk-go
         env:
+          BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          REPO: ${{ github.repository }}
+        shell: bash
         run: |
-          if echo "$LABELS" | grep -q '"skip-changelog"'; then
-            echo "Found 'skip-changelog' label; no CHANGELOG.md entry required."
-            exit 0
+          set -euo pipefail
+
+          # Events can run out of order, so read current labels rather than the event snapshot.
+          labels=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq '.labels[].name')
+          skip_changelog=false
+          if grep -Fxq 'skip-changelog' <<< "$labels"; then
+            skip_changelog=true
           fi
-          if gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename' \
-            | grep -Eq '(^|/)CHANGELOG\.md$'; then
-            echo "A CHANGELOG.md was updated."
-            exit 0
-          fi
-          echo "::error::This PR does not update a CHANGELOG.md. If it includes a user-facing change, add an entry under [Unreleased] in the affected module's CHANGELOG.md. If no changelog entry is needed, a maintainer can apply the 'skip-changelog' label."
-          exit 1
+
+          go run ./internal/cmd/publisher gate -skip-changelog="$skip_changelog" "$BASE_COMMIT"

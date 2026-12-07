@@ -42,6 +42,42 @@ type contextCapturingDC struct {
 	contexts *[]converter.SerializationContext
 }
 
+type slotSupplierWithSysInfo struct {
+	SlotSupplier
+	provider SysInfoProvider
+}
+
+type startFailWorkerPlugin struct {
+	WorkerPluginBase
+	startErr  error
+	stopCalls atomic.Int32
+}
+
+func (p *startFailWorkerPlugin) Name() string {
+	return "start-fail-worker-plugin"
+}
+
+func (p *startFailWorkerPlugin) StartWorker(
+	context.Context,
+	WorkerPluginStartWorkerOptions,
+	func(context.Context, WorkerPluginStartWorkerOptions) error,
+) error {
+	return p.startErr
+}
+
+func (p *startFailWorkerPlugin) StopWorker(
+	ctx context.Context,
+	options WorkerPluginStopWorkerOptions,
+	next func(context.Context, WorkerPluginStopWorkerOptions),
+) {
+	p.stopCalls.Add(1)
+	next(ctx, options)
+}
+
+func (s *slotSupplierWithSysInfo) SysInfoProvider() SysInfoProvider {
+	return s.provider
+}
+
 func (dc *contextCapturingDC) WithSerializationContext(ctx converter.SerializationContext) converter.DataConverter {
 	*dc.contexts = append(*dc.contexts, ctx)
 	return &contextCapturingDC{
@@ -302,11 +338,21 @@ func (s *internalWorkerTestSuite) TestReplayWorkflowHistory() {
 	replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{})
 	require.NoError(s.T(), err)
 	replayer.RegisterWorkflow(testReplayWorkflow)
+	sharedWorkerCacheLock.Lock()
+	refcountBeforeReplay := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
 	err = replayer.ReplayWorkflowHistory(logger, history)
 	require.NoError(s.T(), err)
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBeforeReplay, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
 }
 
 func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_IncompleteWorkflowExecution() {
+	liveWorkerCache, liveWorkerCacheLease := NewWorkerCache()
+	defer liveWorkerCacheLease.release()
+	cacheSizeBeforeReplay := liveWorkerCache.getWorkflowCache().Size()
+
 	taskQueue := "taskQueue1"
 	testEvents := []*historypb.HistoryEvent{
 		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
@@ -325,6 +371,7 @@ func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_IncompleteWorkflowEx
 	replayer.RegisterWorkflow(testReplayWorkflow)
 	err = replayer.ReplayWorkflowHistory(logger, history)
 	require.NoError(s.T(), err)
+	require.Equal(s.T(), cacheSizeBeforeReplay, liveWorkerCache.getWorkflowCache().Size())
 }
 
 func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_LocalActivity() {
@@ -710,7 +757,7 @@ func testReplayWorkflowGetVersionWithSideEffect(ctx Context) error {
 
 	v := GetVersion(ctx, "UniqueID", DefaultVersion, 1)
 	if v == 1 {
-		encodedUID := SideEffect(ctx, func(ctx Context) interface{} {
+		encodedUID := SideEffect(ctx, func(ctx Context) any {
 			return "TEST-UNIQUE-ID"
 		})
 		err := encodedUID.Get(&uniqueID)
@@ -1073,7 +1120,7 @@ func createHistoryForCancelTimerAfterActivity(workflowType string) []*historypb.
 	}
 }
 
-func testReplayFailedToStartChildWorkflow(ctx Context) error {
+func executeChildWorkflowExpectedToFail(ctx Context) error {
 	opts := ChildWorkflowOptions{
 		WorkflowTaskTimeout:      5 * time.Second,
 		WorkflowExecutionTimeout: 10 * time.Second,
@@ -1081,19 +1128,38 @@ func testReplayFailedToStartChildWorkflow(ctx Context) error {
 		WorkflowID:               "workflowId",
 	}
 	ctx = WithChildWorkflowOptions(ctx, opts)
-	err := ExecuteChildWorkflow(ctx, "testWorkflow").GetChildWorkflowExecution().Get(ctx, nil)
-	if err != nil {
-		var childErr *ChildWorkflowExecutionAlreadyStartedError
-		if errors.As(err, &childErr) {
-			return nil
-		}
-		return err
+	return ExecuteChildWorkflow(ctx, "testWorkflow").GetChildWorkflowExecution().Get(ctx, nil)
+}
+
+func testReplayFailedToStartChildWorkflow(ctx Context) error {
+	err := executeChildWorkflowExpectedToFail(ctx)
+	if err == nil {
+		return errors.New("expected an error, but didn't get one")
 	}
-	return errors.New("expected an error, but didn't get one")
+	var childErr *ChildWorkflowExecutionAlreadyStartedError
+	if errors.As(err, &childErr) {
+		return nil
+	}
+	return err
+}
+
+func testReplayInvalidVersioningOverride(ctx Context) error {
+	err := executeChildWorkflowExpectedToFail(ctx)
+	if err == nil {
+		return errors.New("expected an error, but didn't get one")
+	}
+	var overrideErr *InvalidVersioningOverrideError
+	if errors.As(err, &overrideErr) {
+		return nil
+	}
+	return err
 }
 
 func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_FailedToStartChildWorkflow() {
-	testEvents := createHistoryForFailedToStartChildWorkflow("testReplayFailedToStartChildWorkflow")
+	testEvents := createHistoryForFailedToStartChildWorkflow(
+		"testReplayFailedToStartChildWorkflow",
+		enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS,
+	)
 	history := &historypb.History{Events: testEvents}
 	logger := getLogger()
 	replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{})
@@ -1103,7 +1169,23 @@ func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_FailedToStartChildWo
 	require.NoError(s.T(), err)
 }
 
-func createHistoryForFailedToStartChildWorkflow(workflowType string) []*historypb.HistoryEvent {
+func (s *internalWorkerTestSuite) TestReplayWorkflowHistory_InvalidVersioningOverride() {
+	testEvents := createHistoryForFailedToStartChildWorkflow(
+		"testReplayInvalidVersioningOverride",
+		enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_INVALID_VERSIONING_OVERRIDE,
+	)
+	history := &historypb.History{Events: testEvents}
+	replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{})
+	require.NoError(s.T(), err)
+	replayer.RegisterWorkflow(testReplayInvalidVersioningOverride)
+	err = replayer.ReplayWorkflowHistory(getLogger(), history)
+	require.NoError(s.T(), err)
+}
+
+func createHistoryForFailedToStartChildWorkflow(
+	workflowType string,
+	cause enumspb.StartChildWorkflowExecutionFailedCause,
+) []*historypb.HistoryEvent {
 	taskQueue := "taskQueue1"
 	return []*historypb.HistoryEvent{
 		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
@@ -1124,7 +1206,7 @@ func createHistoryForFailedToStartChildWorkflow(workflowType string) []*historyp
 			InitiatedEventId:             5,
 			WorkflowTaskCompletedEventId: 4,
 			WorkflowType:                 &commonpb.WorkflowType{Name: "testWorkflow"},
-			Cause:                        enumspb.START_CHILD_WORKFLOW_EXECUTION_FAILED_CAUSE_WORKFLOW_ALREADY_EXISTS,
+			Cause:                        cause,
 		}),
 		createTestEventWorkflowTaskScheduled(7, &historypb.WorkflowTaskScheduledEventAttributes{}),
 		createTestEventWorkflowTaskStarted(8),
@@ -1489,7 +1571,7 @@ func testReplayWorkflowSideEffect(ctx Context) error {
 		return err
 	}
 
-	encodedRandom := SideEffect(ctx, func(ctx Context) interface{} {
+	encodedRandom := SideEffect(ctx, func(ctx Context) any {
 		return 100
 	})
 
@@ -1730,7 +1812,7 @@ func (s *internalWorkerTestSuite) testWorkflowTaskHandlerHelper(params workerExe
 }
 
 func (s *internalWorkerTestSuite) TestWorkflowTaskHandlerWithDataConverter() {
-	cache := NewWorkerCache()
+	cache := newTestWorkerCache(s.T())
 	params := workerExecutionParameters{
 		Namespace:     testNamespace,
 		Identity:      "identity",
@@ -1850,18 +1932,36 @@ func (s *internalWorkerTestSuite) TestPollerAutoscalingAutoEnrollWithDefaults() 
 	s.IsType(&pollerBehaviorAutoscaling{}, worker.executionParams.NexusTaskPollerBehavior)
 
 	// The actual running pollers reflect the autoscaling structure.
-	require.NotEmpty(s.T(), worker.workflowWorker.worker.options.taskPollers)
-	for _, p := range worker.workflowWorker.worker.options.taskPollers {
-		s.NotNil(p.autoscalingRunner)
+	workflowPollers := worker.workflowWorker.worker.options.taskPollers
+	require.NotEmpty(s.T(), workflowPollers)
+	require.NotNil(s.T(), workflowPollers[0].autoscalingRunner)
+	workflowBalancer := workflowPollers[0].autoscalingRunner.workflowBalancer
+	require.NotNil(s.T(), workflowBalancer)
+	require.Same(s.T(), worker.executionParams.pollerGroupSnapshotStore, workflowBalancer.groupStore)
+	for _, p := range workflowPollers {
+		require.NotNil(s.T(), p.autoscalingRunner)
+		require.Same(s.T(), workflowBalancer, p.autoscalingRunner.workflowBalancer)
 	}
-	require.NotEmpty(s.T(), worker.activityWorker.worker.options.taskPollers)
-	for _, p := range worker.activityWorker.worker.options.taskPollers {
-		s.NotNil(p.autoscalingRunner)
+	activityPollers := worker.activityWorker.worker.options.taskPollers
+	require.NotEmpty(s.T(), activityPollers)
+	require.NotNil(s.T(), activityPollers[0].autoscalingRunner)
+	activityGroups := activityPollers[0].autoscalingRunner.pollerGroups
+	require.NotNil(s.T(), activityGroups)
+	require.Same(s.T(), worker.executionParams.pollerGroupSnapshotStore, activityGroups.groupStore)
+	for _, p := range activityPollers {
+		require.NotNil(s.T(), p.autoscalingRunner)
+		require.Same(s.T(), activityGroups, p.autoscalingRunner.pollerGroups)
 	}
 	require.NotNil(s.T(), worker.nexusWorker)
-	require.NotEmpty(s.T(), worker.nexusWorker.worker.options.taskPollers)
-	for _, p := range worker.nexusWorker.worker.options.taskPollers {
-		s.NotNil(p.autoscalingRunner)
+	nexusPollers := worker.nexusWorker.worker.options.taskPollers
+	require.NotEmpty(s.T(), nexusPollers)
+	require.NotNil(s.T(), nexusPollers[0].autoscalingRunner)
+	nexusGroups := nexusPollers[0].autoscalingRunner.pollerGroups
+	require.NotNil(s.T(), nexusGroups)
+	require.Same(s.T(), worker.executionParams.pollerGroupSnapshotStore, nexusGroups.groupStore)
+	for _, p := range nexusPollers {
+		require.NotNil(s.T(), p.autoscalingRunner)
+		require.Same(s.T(), nexusGroups, p.autoscalingRunner.pollerGroups)
 	}
 
 	// Auto-enroll implies full autoscaling support, including scale-down.
@@ -1973,9 +2073,15 @@ func (s *internalWorkerTestSuite) TestPollerAutoscalingAutoEnrollSessionWorker()
 
 	require.NotNil(s.T(), worker.sessionWorker)
 
-	require.NotEmpty(s.T(), worker.sessionWorker.activityWorker.worker.options.taskPollers)
-	for _, p := range worker.sessionWorker.activityWorker.worker.options.taskPollers {
-		s.NotNil(p.autoscalingRunner)
+	activityPollers := worker.sessionWorker.activityWorker.worker.options.taskPollers
+	require.NotEmpty(s.T(), activityPollers)
+	require.NotNil(s.T(), activityPollers[0].autoscalingRunner)
+	activityGroups := activityPollers[0].autoscalingRunner.pollerGroups
+	require.NotNil(s.T(), activityGroups)
+	require.Same(s.T(), worker.sessionWorker.activityWorker.executionParameters.pollerGroupSnapshotStore, activityGroups.groupStore)
+	for _, p := range activityPollers {
+		require.NotNil(s.T(), p.autoscalingRunner)
+		require.Same(s.T(), activityGroups, p.autoscalingRunner.pollerGroups)
 	}
 
 	require.Len(s.T(), worker.sessionWorker.creationWorker.worker.options.taskPollers, 1)
@@ -2037,11 +2143,9 @@ func (s *internalWorkerTestSuite) TestCreateWorkerRun() {
 	worker.RegisterActivity(testActivityNoResult)
 	worker.RegisterWorkflow(testWorkflowReturnStruct)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = worker.Run(InterruptCh())
-	}()
+	})
 	time.Sleep(time.Millisecond * 200)
 	p, err := os.FindProcess(os.Getpid())
 	assert.NoError(s.T(), err)
@@ -2061,6 +2165,188 @@ func (s *internalWorkerTestSuite) TestNoActivitiesOrWorkflows() {
 	assert.True(t, w.activityWorker.worker.isWorkerStarted)
 	assert.True(t, w.workflowWorker.worker.isWorkerStarted)
 	w.Stop()
+}
+
+func (s *internalWorkerTestSuite) TestWorkerStopReleasesCacheOwnership() {
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+	s.Zero(refcountBefore)
+
+	worker := createWorker(s.service)
+	workerCache := worker.executionParams.cache
+	workflowContext := &workflowExecutionContextImpl{
+		wth: &workflowTaskHandlerImpl{
+			cache:          workerCache,
+			metricsHandler: metrics.NopHandler,
+		},
+	}
+	_, err := workerCache.putWorkflowContext("retained-run", workflowContext)
+	s.NoError(err)
+	s.Equal(1, workerCache.getWorkflowCache().Size())
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore+1, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+
+	worker.Stop()
+	s.Zero(workerCache.getWorkflowCache().Size())
+	s.NotPanics(worker.Stop)
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+}
+
+func (s *internalWorkerTestSuite) TestWorkersShareCacheUntilFinalStop() {
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+	s.Zero(refcountBefore)
+
+	firstWorker := createWorker(s.service)
+	secondWorker := createWorker(s.service)
+	firstCache := firstWorker.executionParams.cache
+	secondCache := secondWorker.executionParams.cache
+	s.Same(firstCache.getWorkflowCache(), secondCache.getWorkflowCache())
+
+	workflowContext := &workflowExecutionContextImpl{
+		wth: &workflowTaskHandlerImpl{
+			cache:          firstCache,
+			metricsHandler: metrics.NopHandler,
+		},
+	}
+	_, err := firstCache.putWorkflowContext("shared-run", workflowContext)
+	s.NoError(err)
+	s.Same(workflowContext, secondCache.getWorkflowContext("shared-run"))
+
+	firstWorker.Stop()
+	s.Same(workflowContext, secondCache.getWorkflowContext("shared-run"))
+
+	secondWorker.Stop()
+	s.Zero(firstCache.getWorkflowCache().Size())
+
+	thirdWorker := createWorker(s.service)
+	thirdCache := thirdWorker.executionParams.cache
+	s.NotSame(firstCache.getWorkflowCache(), thirdCache.getWorkflowCache())
+	_, err = thirdCache.putWorkflowContext("new-run", &workflowExecutionContextImpl{
+		wth: &workflowTaskHandlerImpl{
+			cache:          thirdCache,
+			metricsHandler: metrics.NopHandler,
+		},
+	})
+	s.NoError(err)
+	s.NotNil(thirdCache.getWorkflowContext("new-run"))
+	thirdWorker.Stop()
+}
+
+func (s *internalWorkerTestSuite) TestWorkerStartFailureReleasesCacheOwnershipOnStop() {
+	service := workflowservicemock.NewMockWorkflowServiceClient(s.mockCtrl)
+	startErr := errors.New("start failed")
+	service.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, startErr).Times(1)
+	service.EXPECT().ShutdownWorker(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.ShutdownWorkerResponse{}, nil).Times(1)
+
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+
+	client := NewServiceClient(service, nil, ClientOptions{Namespace: "testNamespace"})
+	worker := NewAggregatedWorker(client, "testTaskQueue", WorkerOptions{})
+	s.ErrorIs(worker.Start(), startErr)
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore+1, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+
+	worker.Stop()
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+}
+
+func (s *internalWorkerTestSuite) TestWorkerPluginStartFailureDoesNotImplicitlyStop() {
+	service := workflowservicemock.NewMockWorkflowServiceClient(s.mockCtrl)
+	service.EXPECT().ShutdownWorker(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.ShutdownWorkerResponse{}, nil).Times(1)
+	startErr := errors.New("plugin start failed")
+	plugin := &startFailWorkerPlugin{startErr: startErr}
+
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+
+	client := NewServiceClient(service, nil, ClientOptions{Namespace: "testNamespace"})
+	worker := NewAggregatedWorker(client, "testTaskQueue", WorkerOptions{
+		Plugins: []WorkerPlugin{plugin},
+	})
+	s.ErrorIs(worker.Start(), startErr)
+	s.Zero(plugin.stopCalls.Load())
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore+1, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+
+	worker.Stop()
+	s.Equal(int32(1), plugin.stopCalls.Load())
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+}
+
+func (s *internalWorkerTestSuite) TestWorkerFatalErrorReleasesCacheOwnership() {
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+
+	worker := createWorker(s.service)
+	s.NoError(worker.Start())
+	worker.executionParams.WorkerFatalErrorCallback(errors.New("fatal worker error"))
+	worker.Stop()
+
+	select {
+	case <-worker.stopC:
+	default:
+		s.Fail("fatal error did not stop worker")
+	}
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
+}
+
+func (s *internalWorkerTestSuite) TestWorkerConstructionFailureReleasesCacheOwnership() {
+	fixedTuner, err := NewFixedSizeTuner(FixedSizeTunerOptions{})
+	s.NoError(err)
+	workflowSupplier := &slotSupplierWithSysInfo{
+		SlotSupplier: fixedTuner.GetWorkflowTaskSlotSupplier(),
+		provider:     &FakeSystemInfoSupplier{},
+	}
+	tuner, err := NewCompositeTuner(CompositeTunerOptions{
+		WorkflowSlotSupplier:        workflowSupplier,
+		ActivitySlotSupplier:        fixedTuner.GetActivityTaskSlotSupplier(),
+		LocalActivitySlotSupplier:   fixedTuner.GetLocalActivitySlotSupplier(),
+		NexusSlotSupplier:           fixedTuner.GetNexusSlotSupplier(),
+		SessionActivitySlotSupplier: fixedTuner.GetSessionActivitySlotSupplier(),
+	})
+	s.NoError(err)
+
+	sharedWorkerCacheLock.Lock()
+	refcountBefore := sharedWorkerCachePtr.workerRefcount
+	sharedWorkerCacheLock.Unlock()
+
+	client := NewServiceClient(s.service, nil, ClientOptions{Namespace: "testNamespace"})
+	s.Panics(func() {
+		NewAggregatedWorker(client, "testTaskQueue", WorkerOptions{
+			Tuner:           tuner,
+			SysInfoProvider: &FakeSystemInfoSupplier{},
+		})
+	})
+
+	sharedWorkerCacheLock.Lock()
+	s.Equal(refcountBefore, sharedWorkerCachePtr.workerRefcount)
+	sharedWorkerCacheLock.Unlock()
 }
 
 func (s *internalWorkerTestSuite) TestCleanupIsBestEffort() {
@@ -2115,7 +2401,7 @@ type mockPollActivityTaskQueueRequest struct {
 	tps float64
 }
 
-func (m *mockPollActivityTaskQueueRequest) Matches(x interface{}) bool {
+func (m *mockPollActivityTaskQueueRequest) Matches(x any) bool {
 	v, ok := x.(*workflowservice.PollActivityTaskQueueRequest)
 	if !ok {
 		return false
@@ -2204,6 +2490,93 @@ func setupPollingMocks(namespace string, service *workflowservicemock.MockWorkfl
 	service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil).AnyTimes()
 }
 
+func (s *internalWorkerTestSuite) TestDescribeNamespacePollerGroupsSeedWorkflowNormalAndStickyPolls() {
+	namespace := "testNamespace"
+	taskQueue := "seeded-workflow-tq"
+	groupID := "seeded-group"
+	service := workflowservicemock.NewMockWorkflowServiceClient(s.mockCtrl)
+	service.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+	expectDescribeNamespaceWithPollerGroup(service, namespace, groupID)
+	service.EXPECT().ShutdownWorker(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.ShutdownWorkerResponse{}, nil).AnyTimes()
+	service.EXPECT().PollActivityTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.PollActivityTaskQueueResponse{}, nil).AnyTimes()
+
+	polls := make(chan *workflowservice.PollWorkflowTaskQueueRequest, 20)
+	releaseNormalPoll := make(chan struct{})
+	var releaseNormalPollOnce sync.Once
+	defer releaseNormalPollOnce.Do(func() { close(releaseNormalPoll) })
+	var blockNormalPollOnce sync.Once
+	service.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest, opts ...grpc.CallOption) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
+			select {
+			case polls <- proto.Clone(req).(*workflowservice.PollWorkflowTaskQueueRequest):
+			default:
+			}
+			if req.GetPollerGroupId() == groupID && req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_NORMAL {
+				blockNormalPollOnce.Do(func() {
+					select {
+					case <-releaseNormalPoll:
+					case <-ctx.Done():
+					}
+				})
+			}
+			return &workflowservice.PollWorkflowTaskQueueResponse{}, nil
+		},
+	).AnyTimes()
+
+	client := NewServiceClient(service, nil, ClientOptions{Namespace: namespace})
+	worker := NewAggregatedWorker(client, taskQueue, WorkerOptions{
+		WorkflowTaskPollerBehavior: seededTestAutoscalingPollerBehavior(),
+		ActivityTaskPollerBehavior: NewPollerBehaviorSimpleMaximum(PollerBehaviorSimpleMaximumOptions{MaximumNumberOfPollers: 1}),
+		NexusTaskPollerBehavior:    NewPollerBehaviorSimpleMaximum(PollerBehaviorSimpleMaximumOptions{MaximumNumberOfPollers: 1}),
+	})
+	require.NoError(s.T(), worker.Start())
+	defer worker.Stop()
+
+	var sawNormal, sawSticky bool
+	require.Eventually(s.T(), func() bool {
+		for {
+			select {
+			case req := <-polls:
+				if req.GetPollerGroupId() != groupID {
+					continue
+				}
+				switch req.GetTaskQueue().GetKind() {
+				case enumspb.TASK_QUEUE_KIND_NORMAL:
+					sawNormal = true
+				case enumspb.TASK_QUEUE_KIND_STICKY:
+					sawSticky = true
+				}
+			default:
+				return sawNormal && sawSticky
+			}
+		}
+	}, 2*time.Second, 10*time.Millisecond)
+	releaseNormalPollOnce.Do(func() { close(releaseNormalPoll) })
+}
+
+func expectDescribeNamespaceWithPollerGroup(service *workflowservicemock.MockWorkflowServiceClient, namespace string, groupID string) {
+	service.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.DescribeNamespaceResponse{
+		NamespaceInfo: &namespacepb.NamespaceInfo{
+			Name:  namespace,
+			State: enumspb.NAMESPACE_STATE_REGISTERED,
+			Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+				PollerAutoscaling: true,
+			},
+		},
+		PollerGroupsInfo: testPollerGroupsInfo(1, []*taskqueuepb.PollerGroupInfo{
+			{Id: groupID, Weight: 1},
+		}),
+	}, nil).AnyTimes()
+}
+
+func seededTestAutoscalingPollerBehavior() PollerBehavior {
+	return NewPollerBehaviorAutoscaling(PollerBehaviorAutoscalingOptions{
+		InitialNumberOfPollers: 2,
+		MinimumNumberOfPollers: 1,
+		MaximumNumberOfPollers: 2,
+	})
+}
+
 func createWorkerWithDataConverter(service *workflowservicemock.MockWorkflowServiceClient) *AggregatedWorker {
 	return createWorkerWithThrottle(service, 0.0, iconverter.NewTestDataConverter())
 }
@@ -2212,7 +2585,7 @@ func (s *internalWorkerTestSuite) testCompleteActivityHelper(opt ClientOptions) 
 	t := s.T()
 	mockService := s.service
 	wfClient := NewServiceClient(mockService, nil, opt)
-	var completedRequest, canceledRequest, failedRequest interface{}
+	var completedRequest, canceledRequest, failedRequest any
 	mockService.EXPECT().RespondActivityTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.RespondActivityTaskCompletedResponse{}, nil).Do(
 		func(ctx context.Context, request *workflowservice.RespondActivityTaskCompletedRequest, opts ...grpc.CallOption) {
 			completedRequest = request
@@ -2255,7 +2628,7 @@ func (s *internalWorkerTestSuite) TestCompleteActivityWithContextAwareDataConver
 	response := &workflowservice.RespondActivityTaskCompletedResponse{}
 
 	s.service.EXPECT().RespondActivityTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
-		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RespondActivityTaskCompletedRequest, _ ...any) {
 			dc := client.dataConverter
 			results := dc.ToStrings(req.Result)
 			s.Equal("\"t?st\"", results[0])
@@ -2268,7 +2641,7 @@ func (s *internalWorkerTestSuite) TestCompleteActivityById() {
 	t := s.T()
 	mockService := s.service
 	wfClient := NewServiceClient(mockService, nil, ClientOptions{Namespace: "testNamespace"})
-	var completedRequest, canceledRequest, failedRequest interface{}
+	var completedRequest, canceledRequest, failedRequest any
 	mockService.EXPECT().RespondActivityTaskCompletedById(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.RespondActivityTaskCompletedByIdResponse{}, nil).Do(
 		func(ctx context.Context, request *workflowservice.RespondActivityTaskCompletedByIdRequest, opts ...grpc.CallOption) {
 			completedRequest = request
@@ -2306,7 +2679,7 @@ func (s *internalWorkerTestSuite) TestCompleteActivityByIDWithContextAwareDataCo
 	response := &workflowservice.RespondActivityTaskCompletedByIdResponse{}
 
 	s.service.EXPECT().RespondActivityTaskCompletedById(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
-		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...any) {
 			dc := client.dataConverter
 			results := dc.ToStrings(req.Result)
 			s.Equal("\"t?st\"", results[0])
@@ -2350,7 +2723,7 @@ func (s *internalWorkerTestSuite) TestCompleteActivityByID_DelegatesToWithOption
 
 	response := &workflowservice.RespondActivityTaskCompletedByIdResponse{}
 	s.service.EXPECT().RespondActivityTaskCompletedById(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
-		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...any) {
 			s.Equal(DefaultNamespace, req.Namespace)
 			s.Equal("wid", req.WorkflowId)
 			s.Equal("rid", req.RunId)
@@ -2367,14 +2740,17 @@ func (s *internalWorkerTestSuite) TestRecordActivityHeartbeatByIDWithOptions_Ser
 	client := NewServiceClient(s.service, nil, ClientOptions{DataConverter: dc})
 
 	heartbeatResponse := workflowservice.RecordActivityTaskHeartbeatByIdResponse{CancelRequested: false}
-	s.service.EXPECT().RecordActivityTaskHeartbeatById(gomock.Any(), gomock.Any(), gomock.Any()).Return(&heartbeatResponse, nil)
+	s.service.EXPECT().RecordActivityTaskHeartbeatById(gomock.Any(), gomock.Any(), gomock.Any()).Return(&heartbeatResponse, nil).
+		Do(func(_ interface{}, req *workflowservice.RecordActivityTaskHeartbeatByIdRequest, _ ...interface{}) {
+			s.Equal("workflow:wid", req.ResourceId)
+		})
 
 	err := client.RecordActivityHeartbeatByIDWithOptions(context.Background(), RecordActivityHeartbeatByIDOptions{
 		Namespace:    DefaultNamespace,
 		WorkflowID:   "wid",
 		RunID:        "rid",
 		ActivityID:   "aid",
-		Details:      []interface{}{"progress"},
+		Details:      []any{"progress"},
 		ActivityType: "MyActivity",
 		WorkflowType: "MyWorkflow",
 		TaskQueue:    "my-queue",
@@ -2397,7 +2773,10 @@ func (s *internalWorkerTestSuite) TestCompleteActivityWithOptions_SerializationC
 	client := NewServiceClient(s.service, nil, ClientOptions{DataConverter: dc})
 
 	response := &workflowservice.RespondActivityTaskCompletedResponse{}
-	s.service.EXPECT().RespondActivityTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil)
+	s.service.EXPECT().RespondActivityTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
+		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedRequest, _ ...interface{}) {
+			s.Equal("workflow:wid", req.ResourceId)
+		})
 
 	err := client.CompleteActivityWithOptions(context.Background(), CompleteActivityOptions{
 		TaskToken:    []byte("token"),
@@ -2426,8 +2805,9 @@ func (s *internalWorkerTestSuite) TestCompleteActivity_DelegatesToWithOptions() 
 
 	response := &workflowservice.RespondActivityTaskCompletedResponse{}
 	s.service.EXPECT().RespondActivityTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
-		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RespondActivityTaskCompletedRequest, _ ...any) {
 			s.Equal([]byte("token"), req.TaskToken)
+			s.Empty(req.ResourceId)
 		})
 
 	err := client.CompleteActivity(context.Background(), []byte("token"), "result", nil)
@@ -2466,7 +2846,7 @@ func (s *internalWorkerTestSuite) TestCompleteActivityByActivityID_DelegatesToWi
 
 	response := &workflowservice.RespondActivityTaskCompletedByIdResponse{}
 	s.service.EXPECT().RespondActivityTaskCompletedById(gomock.Any(), gomock.Any(), gomock.Any()).Return(response, nil).
-		Do(func(_ interface{}, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RespondActivityTaskCompletedByIdRequest, _ ...any) {
 			s.Equal(DefaultNamespace, req.Namespace)
 			s.Equal("aid", req.ActivityId)
 		})
@@ -2481,11 +2861,14 @@ func (s *internalWorkerTestSuite) TestRecordActivityHeartbeatWithOptions_Seriali
 	client := NewServiceClient(s.service, nil, ClientOptions{DataConverter: dc})
 
 	heartbeatResponse := workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: false}
-	s.service.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(&heartbeatResponse, nil)
+	s.service.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(&heartbeatResponse, nil).
+		Do(func(_ interface{}, req *workflowservice.RecordActivityTaskHeartbeatRequest, _ ...interface{}) {
+			s.Equal("workflow:wid", req.ResourceId)
+		})
 
 	err := client.RecordActivityHeartbeatWithOptions(context.Background(), RecordActivityHeartbeatOptions{
 		TaskToken:    []byte("token"),
-		Details:      []interface{}{"progress"},
+		Details:      []any{"progress"},
 		Namespace:    DefaultNamespace,
 		WorkflowID:   "wid",
 		ActivityType: "MyActivity",
@@ -2510,8 +2893,9 @@ func (s *internalWorkerTestSuite) TestRecordActivityHeartbeat_DelegatesToWithOpt
 
 	heartbeatResponse := workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: false}
 	s.service.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(&heartbeatResponse, nil).
-		Do(func(_ interface{}, req *workflowservice.RecordActivityTaskHeartbeatRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.RecordActivityTaskHeartbeatRequest, _ ...any) {
 			s.Equal([]byte("token"), req.TaskToken)
+			s.Empty(req.ResourceId)
 		})
 
 	err := client.RecordActivityHeartbeat(context.Background(), []byte("token"), "progress")
@@ -2574,7 +2958,7 @@ type activitiesCallingOptionsWorkflow struct {
 }
 
 func (w activitiesCallingOptionsWorkflow) Execute(ctx Context, input []byte) (result []byte, err error) {
-	type exeType func(activity interface{}, args ...interface{}) Future
+	type exeType func(activity any, args ...any) Future
 	type exeAndCtx struct {
 		exe exeType
 		ctx Context
@@ -2585,14 +2969,14 @@ func (w activitiesCallingOptionsWorkflow) Execute(ctx Context, input []byte) (re
 		StartToCloseTimeout:    5 * time.Second,
 	}
 	nonlocalCtx := WithActivityOptions(ctx, ao)
-	nonlocalExecutor := func(activity interface{}, args ...interface{}) Future {
+	nonlocalExecutor := func(activity any, args ...any) Future {
 		return ExecuteActivity(nonlocalCtx, activity, args...)
 	}
 	localOptions := LocalActivityOptions{
 		StartToCloseTimeout: time.Second * 5,
 	}
 	localCtx := WithLocalActivityOptions(ctx, localOptions)
-	localExecutor := func(activity interface{}, args ...interface{}) Future {
+	localExecutor := func(activity any, args ...any) Future {
 		return ExecuteLocalActivity(localCtx, activity, args...)
 	}
 	nonlocal := exeAndCtx{exe: nonlocalExecutor, ctx: nonlocalCtx}
@@ -2868,7 +3252,7 @@ func TestVariousActivitySchedulingOption(t *testing.T) {
 	testVariousActivitySchedulingOptionWithDataConverter(t, w.Execute)
 }
 
-func testVariousActivitySchedulingOption(t *testing.T, wf interface{}) {
+func testVariousActivitySchedulingOption(t *testing.T, wf any) {
 	ts := &WorkflowTestSuite{}
 	env := ts.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(wf)
@@ -2878,7 +3262,7 @@ func testVariousActivitySchedulingOption(t *testing.T, wf interface{}) {
 	require.NoError(t, env.GetWorkflowError())
 }
 
-func testVariousActivitySchedulingOptionWithDataConverter(t *testing.T, wf interface{}) {
+func testVariousActivitySchedulingOptionWithDataConverter(t *testing.T, wf any) {
 	ts := &WorkflowTestSuite{}
 	env := ts.NewTestWorkflowEnvironment()
 	env.SetDataConverter(iconverter.NewTestDataConverter())
@@ -3008,7 +3392,7 @@ func testActivityErrorWithDetailsHelper(ctx context.Context, t *testing.T, dataC
 
 func TestActivityErrorWithDetailsWithDataConverter(t *testing.T) {
 	dc := iconverter.NewTestDataConverter()
-	ctx, _ := newActivityContext(context.Background(), nil, &activityEnvironment{dataConverter: dc})
+	ctx, _ := newActivityContext(t.Context(), nil, &activityEnvironment{dataConverter: dc})
 	testActivityErrorWithDetailsHelper(ctx, t, dc)
 }
 
@@ -3075,7 +3459,7 @@ func testActivityCanceledErrorHelper(ctx context.Context, t *testing.T, dataConv
 
 func TestActivityCanceledErrorWithDataConverter(t *testing.T) {
 	dc := iconverter.NewTestDataConverter()
-	ctx, _ := newActivityContext(context.Background(), nil, &activityEnvironment{dataConverter: dc})
+	ctx, _ := newActivityContext(t.Context(), nil, &activityEnvironment{dataConverter: dc})
 	testActivityCanceledErrorHelper(ctx, t, dc)
 }
 
@@ -3106,7 +3490,7 @@ func testActivityExecutionVariousTypesHelper(ctx context.Context, t *testing.T, 
 
 func TestActivityExecutionVariousTypesWithDataConverter(t *testing.T) {
 	dc := iconverter.NewTestDataConverter()
-	ctx, _ := newActivityContext(context.Background(), nil, &activityEnvironment{
+	ctx, _ := newActivityContext(t.Context(), nil, &activityEnvironment{
 		dataConverter: dc,
 	})
 	testActivityExecutionVariousTypesHelper(ctx, t, dc)
@@ -3121,7 +3505,7 @@ func TestActivityNilArgs(t *testing.T) {
 		return nil
 	}
 
-	args := []interface{}{nil, nil, nil, nil}
+	args := []any{nil, nil, nil, nil}
 	_, err := getValidatedActivityFunction(activityFn, args, newRegistry())
 	require.NoError(t, err)
 
@@ -3129,7 +3513,7 @@ func TestActivityNilArgs(t *testing.T) {
 	data, err := encodeArgs(dataConverter, args)
 	require.NoError(t, err)
 
-	reflectArgs, err := decodeArgs(dataConverter, reflect.TypeOf(activityFn), data)
+	reflectArgs, err := decodeArgs(dataConverter, reflect.TypeFor[func(name string, idx int, strptr *string, wt *commonpb.WorkflowType) error](), data)
 	require.NoError(t, err)
 
 	reflectResults := reflect.ValueOf(activityFn).Call(reflectArgs)
@@ -3140,11 +3524,7 @@ func TestWorkerOptionInvalid(t *testing.T) {
 	require.Panics(t, func() {
 		NewAggregatedWorker(&WorkflowClient{}, "worker-options-tq", WorkerOptions{MaxConcurrentWorkflowTaskPollers: 1})
 	})
-	require.Panics(t, func() {
-		NewAggregatedWorker(&WorkflowClient{}, "worker-options-tq", WorkerOptions{MaxConcurrentWorkflowTaskExternalStorageVisits: -1})
-	})
 	for _, value := range []int{0, -1} {
-		value := value
 		require.PanicsWithValue(
 			t,
 			"MaxEagerActivityReservationsPerWorkflowTask must be positive; set DisableEagerActivities to disable eager activity execution",
@@ -3163,6 +3543,7 @@ func TestWorkerOptionDefaults(t *testing.T) {
 	client := &WorkflowClient{}
 	taskQueue := "worker-options-tq"
 	aggWorker := NewAggregatedWorker(client, taskQueue, WorkerOptions{})
+	t.Cleanup(aggWorker.cacheLease.release)
 
 	workflowWorker := aggWorker.workflowWorker
 	require.Equal(
@@ -3203,7 +3584,6 @@ func TestWorkerOptionDefaults(t *testing.T) {
 		MetricsHandler:                 workflowWorker.executionParameters.MetricsHandler,
 		Identity:                       workflowWorker.executionParameters.Identity,
 		BackgroundContext:              workflowWorker.executionParameters.BackgroundContext,
-		payloadVisitorConcurrency:      3,
 	}
 
 	assertWorkerExecutionParamsEqual(t, expected, workflowWorker.executionParameters)
@@ -3226,29 +3606,29 @@ func TestWorkerOptionNonDefaults(t *testing.T) {
 		namespace:          "worker-options-test",
 		registry:           nil,
 		identity:           "143@worker-options-test-1",
-		dataConverter:      &converter.CompositeDataConverter{},
+		dataConverter:      MakeTransferAware(&converter.CompositeDataConverter{}),
 		failureConverter:   GetDefaultFailureConverter(),
 		contextPropagators: nil,
 		logger:             ilog.NewNopLogger(),
 	}
 
 	options := WorkerOptions{
-		TaskQueueActivitiesPerSecond:                   8888,
-		MaxConcurrentSessionExecutionSize:              3333,
-		MaxConcurrentWorkflowTaskExecutionSize:         2222,
-		MaxConcurrentActivityExecutionSize:             1111,
-		MaxConcurrentLocalActivityExecutionSize:        101,
-		MaxConcurrentWorkflowTaskPollers:               11,
-		MaxConcurrentActivityTaskPollers:               12,
-		WorkerLocalActivitiesPerSecond:                 222,
-		WorkerActivitiesPerSecond:                      99,
-		StickyScheduleToStartTimeout:                   555 * time.Minute,
-		BackgroundActivityContext:                      context.Background(),
-		MaxConcurrentWorkflowTaskExternalStorageVisits: 7,
-		MaxEagerActivityReservationsPerWorkflowTask:    &maxEagerActivityReservationsPerWorkflowTask,
+		TaskQueueActivitiesPerSecond:                8888,
+		MaxConcurrentSessionExecutionSize:           3333,
+		MaxConcurrentWorkflowTaskExecutionSize:      2222,
+		MaxConcurrentActivityExecutionSize:          1111,
+		MaxConcurrentLocalActivityExecutionSize:     101,
+		MaxConcurrentWorkflowTaskPollers:            11,
+		MaxConcurrentActivityTaskPollers:            12,
+		WorkerLocalActivitiesPerSecond:              222,
+		WorkerActivitiesPerSecond:                   99,
+		StickyScheduleToStartTimeout:                555 * time.Minute,
+		BackgroundActivityContext:                   t.Context(),
+		MaxEagerActivityReservationsPerWorkflowTask: &maxEagerActivityReservationsPerWorkflowTask,
 	}
 
 	aggWorker := NewAggregatedWorker(client, taskQueue, options)
+	t.Cleanup(aggWorker.cacheLease.release)
 
 	workflowWorker := aggWorker.workflowWorker
 	require.Equal(
@@ -3276,12 +3656,11 @@ func TestWorkerOptionNonDefaults(t *testing.T) {
 		TaskQueueActivitiesPerSecond:   options.TaskQueueActivitiesPerSecond,
 		WorkerLocalActivitiesPerSecond: options.WorkerLocalActivitiesPerSecond,
 		StickyScheduleToStartTimeout:   options.StickyScheduleToStartTimeout,
-		DataConverter:                  client.dataConverter,
+		DataConverter:                  MakeTransferAware(client.dataConverter),
 		FailureConverter:               client.failureConverter,
 		Logger:                         client.logger,
 		MetricsHandler:                 client.metricsHandler,
 		Identity:                       client.identity,
-		payloadVisitorConcurrency:      options.MaxConcurrentWorkflowTaskExternalStorageVisits,
 	}
 
 	assertWorkerExecutionParamsEqual(t, expected, workflowWorker.executionParameters)
@@ -3295,6 +3674,7 @@ func TestLocalActivityWorkerOnly(t *testing.T) {
 	client := &WorkflowClient{}
 	taskQueue := "worker-options-tq"
 	aggWorker := NewAggregatedWorker(client, taskQueue, WorkerOptions{LocalActivityWorkerOnly: true})
+	t.Cleanup(aggWorker.cacheLease.release)
 
 	workflowWorker := aggWorker.workflowWorker
 	require.True(t, workflowWorker.executionParameters.Identity != "")
@@ -3331,7 +3711,6 @@ func TestLocalActivityWorkerOnly(t *testing.T) {
 		MetricsHandler:                 workflowWorker.executionParameters.MetricsHandler,
 		Identity:                       workflowWorker.executionParameters.Identity,
 		BackgroundContext:              workflowWorker.executionParameters.BackgroundContext,
-		payloadVisitorConcurrency:      3,
 	}
 
 	assertWorkerExecutionParamsEqual(t, expected, workflowWorker.executionParameters)
@@ -3343,7 +3722,7 @@ func TestLocalActivityWorkerOnly(t *testing.T) {
 }
 
 func assertWorkerExecutionParamsEqual(t *testing.T, paramsA workerExecutionParameters, paramsB workerExecutionParameters) {
-	require.Equal(t, paramsA.TaskQueue, paramsA.TaskQueue)
+	require.Equal(t, paramsA.TaskQueue, paramsB.TaskQueue)
 	require.Equal(t, paramsA.Identity, paramsB.Identity)
 	require.Equal(t, paramsA.DataConverter, paramsB.DataConverter)
 	require.Equal(t, paramsA.Tuner, paramsB.Tuner)
@@ -3354,11 +3733,10 @@ func assertWorkerExecutionParamsEqual(t *testing.T, paramsA workerExecutionParam
 	require.Equal(t, paramsA.ActivityTaskPollerBehavior, paramsB.ActivityTaskPollerBehavior)
 	require.Equal(t, paramsA.WorkflowPanicPolicy, paramsB.WorkflowPanicPolicy)
 	require.Equal(t, paramsA.EnableLoggingInReplay, paramsB.EnableLoggingInReplay)
-	require.Equal(t, paramsA.payloadVisitorConcurrency, paramsB.payloadVisitorConcurrency)
 }
 
 // Encode function args
-func testEncodeFunctionArgs(dataConverter converter.DataConverter, args ...interface{}) *commonpb.Payloads {
+func testEncodeFunctionArgs(dataConverter converter.DataConverter, args ...any) *commonpb.Payloads {
 	input, err := encodeArgs(dataConverter, args)
 	if err != nil {
 		fmt.Println(err)
@@ -3405,10 +3783,12 @@ func TestIsNonRetriableError(t *testing.T) {
 
 func TestWorkerRegisterDisabledWorkflow(t *testing.T) {
 	// Expect panic
-	var recovered interface{}
+	var recovered any
+	client := &WorkflowClient{}
 	func() {
 		defer func() { recovered = recover() }()
-		worker := NewAggregatedWorker(&WorkflowClient{}, "some-task-queue", WorkerOptions{DisableWorkflowWorker: true})
+		worker := NewAggregatedWorker(client, "some-task-queue", WorkerOptions{DisableWorkflowWorker: true})
+		t.Cleanup(worker.cacheLease.release)
 		worker.RegisterWorkflow(testReplayWorkflow)
 	}()
 	require.Equal(t, "workflow worker disabled, cannot register workflow", recovered)
@@ -3416,7 +3796,7 @@ func TestWorkerRegisterDisabledWorkflow(t *testing.T) {
 
 func TestWorkerBuildIDAndSessionPanic(t *testing.T) {
 	// Expect panic
-	var recovered interface{}
+	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
 		worker := NewAggregatedWorker(&WorkflowClient{}, "some-task-queue", WorkerOptions{
@@ -3426,6 +3806,74 @@ func TestWorkerBuildIDAndSessionPanic(t *testing.T) {
 		worker.RegisterWorkflow(testReplayWorkflow)
 	}()
 	require.Equal(t, "cannot set both EnableSessionWorker and UseBuildIDForVersioning", recovered)
+}
+
+func (s *internalWorkerTestSuite) TestSessionWorkerMetricsAndHeartbeatIsolation() {
+	const taskQueue = "session-metrics-task-queue"
+	handler := metrics.NewCapturingHandler()
+	client := NewServiceClient(s.service, nil, ClientOptions{
+		Namespace:               "testNamespace",
+		MetricsHandler:          handler,
+		WorkerHeartbeatInterval: time.Second,
+	})
+	worker := NewAggregatedWorker(client, taskQueue, WorkerOptions{
+		EnableSessionWorker:                true,
+		DisableWorkflowWorker:              true,
+		MaxConcurrentActivityExecutionSize: 2,
+		MaxConcurrentSessionExecutionSize:  3,
+	})
+	s.T().Cleanup(worker.cacheLease.release)
+
+	ordinary := worker.activityWorker
+	ordinarySlots := ordinary.worker.slotSupplier
+	permit, err := ordinarySlots.ReserveSlot(s.T().Context(), &ordinary.worker.options.slotReservationData)
+	s.Require().NoError(err)
+	ordinarySlots.MarkSlotUsed(permit)
+	defer ordinarySlots.ReleaseSlot(permit, SlotReleaseReasonTaskProcessed)
+	ordinaryPollers := ordinary.poller.(*activityTaskPoller).numPollerMetric
+	ordinaryPollers.increment()
+	defer ordinaryPollers.decrement()
+	ordinary.executionParameters.MetricsHandler.Timer(metrics.ActivityExecutionLatency).Record(time.Second)
+	ordinary.executionParameters.MetricsHandler.Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
+
+	session := worker.sessionWorker
+	for _, sessionActivityWorker := range []*activityWorker{session.activityWorker, session.creationWorker} {
+		slots := sessionActivityWorker.worker.slotSupplier
+		permit, err := slots.ReserveSlot(s.T().Context(), &sessionActivityWorker.worker.options.slotReservationData)
+		s.Require().NoError(err)
+		slots.ReleaseSlot(permit, SlotReleaseReasonUnused)
+		poller := sessionActivityWorker.poller.(*activityTaskPoller)
+		poller.numPollerMetric.increment()
+		poller.numPollerMetric.decrement()
+		poller.pollTimeTracker.recordPollSuccess(metrics.PollerTypeActivityTask)
+		poller.metricsHandler.Timer(metrics.ActivityExecutionLatency).Record(time.Second)
+		poller.metricsHandler.Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
+	}
+
+	gauges := make(map[string]map[string]float64)
+	for _, gauge := range handler.Gauges() {
+		switch gauge.Name {
+		case metrics.WorkerTaskSlotsUsed, metrics.WorkerTaskSlotsAvailable, metrics.NumPoller:
+			if gauges[gauge.Name] == nil {
+				gauges[gauge.Name] = make(map[string]float64)
+			}
+			gauges[gauge.Name][gauge.Tags[metrics.TaskQueueTagName]] = gauge.Value()
+		}
+	}
+	sessionQueue := session.getActivityWorkerTaskQueue()
+	creationQueue := session.getCreationWorkerTaskQueue()
+	s.Equal(map[string]float64{taskQueue: 1, sessionQueue: 0, creationQueue: 0}, gauges[metrics.WorkerTaskSlotsUsed])
+	s.Equal(map[string]float64{taskQueue: 1, sessionQueue: 2, creationQueue: 3}, gauges[metrics.WorkerTaskSlotsAvailable])
+	s.Equal(map[string]float64{taskQueue: 1, sessionQueue: 0, creationQueue: 0}, gauges[metrics.NumPoller])
+
+	heartbeat := worker.heartbeatCallback()
+	slots := heartbeat.GetActivityTaskSlotsInfo()
+	s.Equal(int32(1), slots.GetCurrentUsedSlots())
+	s.Equal(int32(1), slots.GetCurrentAvailableSlots())
+	s.Equal(int32(1), slots.GetTotalProcessedTasks())
+	s.Equal(int32(1), slots.GetTotalFailedTasks())
+	s.Equal(int32(1), heartbeat.GetActivityPollerInfo().GetCurrentPollers())
+	s.Nil(heartbeat.GetActivityPollerInfo().GetLastSuccessfulPollTime())
 }
 
 func (s *internalWorkerTestSuite) TestSessionWorkerShutdownSendsShutdownWorkerForSessionTaskQueues() {
@@ -3507,10 +3955,15 @@ func (s *internalWorkerTestSuite) TestSessionWorkerShutdownSetsNoRepollOnSession
 }
 
 func (s *internalWorkerTestSuite) TestSessionWorkerShutdownDrainModeMatchesAggregateWorker() {
+	s.service.EXPECT().ShutdownWorker(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.ShutdownWorkerResponse{}, nil).AnyTimes()
+
 	client := NewServiceClient(s.service, nil, ClientOptions{Namespace: "testNamespace"})
 	worker := NewAggregatedWorker(client, "session-shutdown-task-queue", WorkerOptions{
 		EnableSessionWorker: true,
 	})
+	defer worker.Stop()
+
 	s.NotNil(worker.sessionWorker)
 
 	s.False(worker.sessionWorker.creationWorker.worker.shouldDrainOnShutdown(),
@@ -3546,6 +3999,38 @@ func TestHistoryFromJSON(t *testing.T) {
 
 func aliasNameClash1(context.Context) (string, error) { return "func1", nil }
 func aliasNameClash2(context.Context) (string, error) { return "func2", nil }
+
+// Two distinct closures might have the same FuncForPC name, causing a registry
+// collision. This can be confusing, so we try to hint at what went wrong.
+func TestFunctionLiteralDuplicateRegistrationHint(t *testing.T) {
+	t.Run("workflow", func(t *testing.T) {
+		registry := newRegistry()
+		workflowFn := func(Context) error { return nil }
+		registry.RegisterWorkflow(workflowFn)
+
+		err := runAndCatchPanic(func() { registry.RegisterWorkflow(workflowFn) })
+		require.ErrorContains(t, err, workflowLiteralRegistrationHint)
+	})
+
+	t.Run("activity", func(t *testing.T) {
+		registry := newRegistry()
+		activityFn := func(context.Context) error { return nil }
+		registry.RegisterActivity(activityFn)
+
+		err := runAndCatchPanic(func() { registry.RegisterActivity(activityFn) })
+		require.ErrorContains(t, err, activityLiteralRegistrationHint)
+	})
+
+	// We do expect some false positives and false negatives, but most declared
+	// functions (like the one below) shouldn't print the hint.
+	t.Run("declared function", func(t *testing.T) {
+		registry := newRegistry()
+		registry.RegisterActivity(aliasNameClash1)
+
+		err := runAndCatchPanic(func() { registry.RegisterActivity(aliasNameClash1) })
+		require.NotContains(t, err.Error(), activityLiteralRegistrationHint)
+	})
+}
 
 type aliasNameClashStruct struct{}
 

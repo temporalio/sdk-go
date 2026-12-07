@@ -4,17 +4,24 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	"go.temporal.io/sdk/log"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
-const defaultPayloadSizeThreshold = 256 * 1024
+const (
+	defaultPayloadSizeThreshold    = 256 * 1024
+	defaultMaxDriverOperations     = 64
+	defaultMaxOperationsPerMessage = 8
+)
 
 // StorageParameters holds the validated, ready-to-use storage configuration
 // built from a [ExternalStorage] value via [ExternalStorageToParams].
@@ -22,6 +29,109 @@ type StorageParameters struct {
 	driverMap            map[string]StorageDriver
 	driverSelector       StorageDriverSelector
 	payloadSizeThreshold int
+
+	maxOperationsPerMessage  int
+	maxDriverOperations      int
+	driverOperationSemaphore *semaphore.Weighted
+
+	logger    log.Logger
+	namespace string
+}
+
+// WithOwnDriverOperationLimit returns a copy of p with its own MaxDriverOperations limit,
+// independent of the limit p uses.
+func (p StorageParameters) WithOwnDriverOperationLimit() StorageParameters {
+	maxDriverOperations := p.maxDriverOperations
+	if maxDriverOperations <= 0 {
+		maxDriverOperations = defaultMaxDriverOperations
+	}
+	p.driverOperationSemaphore = semaphore.NewWeighted(int64(maxDriverOperations))
+	return p
+}
+
+// WithLogger returns a copy of p that logs through logger.
+func (p StorageParameters) WithLogger(logger log.Logger) StorageParameters {
+	p.logger = logger
+	return p
+}
+
+// WithNamespace returns a copy of p that reports namespace to selectors and
+// drivers as the namespace performing the operation.
+func (p StorageParameters) WithNamespace(namespace string) StorageParameters {
+	p.namespace = namespace
+	return p
+}
+
+// semaphoreLimiter applies the storage limits to a single driver call.
+type semaphoreLimiter[T any] struct {
+	perMessageSemaphore      *semaphore.Weighted
+	driverOperationSemaphore *semaphore.Weighted
+	permitTaken              atomic.Bool
+}
+
+func (l *semaphoreLimiter[T]) Permit(ctx context.Context, item T, fn func() error) error {
+	l.permitTaken.Store(true)
+	if err := l.perMessageSemaphore.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer l.perMessageSemaphore.Release(1)
+	if err := l.driverOperationSemaphore.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer l.driverOperationSemaphore.Release(1)
+	return fn()
+}
+
+// MaxOperationsPerMessage returns the resolved per message operation limit.
+func (p StorageParameters) MaxOperationsPerMessage() int {
+	if p.maxOperationsPerMessage <= 0 {
+		return defaultMaxOperationsPerMessage
+	}
+	return p.maxOperationsPerMessage
+}
+
+// messageSemaphoreKey is the context key for a message's operation limit.
+type messageSemaphoreKey struct{}
+
+// WithMessageLimit returns ctx carrying one MaxOperationsPerMessage limit.
+func (p StorageParameters) WithMessageLimit(ctx context.Context) context.Context {
+	limit := semaphore.NewWeighted(int64(p.MaxOperationsPerMessage()))
+	return context.WithValue(ctx, messageSemaphoreKey{}, limit)
+}
+
+// messageSemaphoreFrom returns the semaphore on ctx, or a new one if ctx carries none.
+func messageSemaphoreFrom(ctx context.Context, p StorageParameters) *semaphore.Weighted {
+	if limit, ok := ctx.Value(messageSemaphoreKey{}).(*semaphore.Weighted); ok && limit != nil {
+		return limit
+	}
+	return semaphore.NewWeighted(int64(p.MaxOperationsPerMessage()))
+}
+
+// newLimiter builds the limiter for one driver call. Every driver called while
+// visiting one message shares messageSemaphore.
+func newLimiter[T any](messageSemaphore *semaphore.Weighted, p StorageParameters) *semaphoreLimiter[T] {
+	driverOperationSemaphore := p.driverOperationSemaphore
+	if driverOperationSemaphore == nil {
+		driverOperationSemaphore = semaphore.NewWeighted(defaultMaxDriverOperations)
+	}
+	return &semaphoreLimiter[T]{
+		perMessageSemaphore:      messageSemaphore,
+		driverOperationSemaphore: driverOperationSemaphore,
+	}
+}
+
+// permitUsage reports whether a limiter was used.
+type permitUsage interface{ tookPermit() bool }
+
+func (l *semaphoreLimiter[T]) tookPermit() bool { return l.permitTaken.Load() }
+
+func warnIfLimiterUnused(logger log.Logger, l permitUsage, driverName, operation string) {
+	if logger == nil || l.tookPermit() {
+		return
+	}
+	logger.Warn("Storage driver performed an operation without using Limiter. "+
+		"Its operations are not limited.",
+		"DriverName", driverName, "Operation", operation)
 }
 
 // IsStorageReference reports whether p is an external-storage reference payload.
@@ -65,10 +175,28 @@ func ExternalStorageToParams(options ExternalStorage) (StorageParameters, error)
 		sizeThreshold = defaultPayloadSizeThreshold
 	}
 
+	maxDriverOperations := options.Concurrency.MaxDriverOperations
+	if maxDriverOperations == 0 {
+		maxDriverOperations = defaultMaxDriverOperations
+	}
+	if maxDriverOperations < 0 {
+		return StorageParameters{}, fmt.Errorf("Concurrency.MaxDriverOperations must not be negative")
+	}
+	maxOperationsPerMessage := options.Concurrency.MaxOperationsPerMessage
+	if maxOperationsPerMessage == 0 {
+		maxOperationsPerMessage = defaultMaxOperationsPerMessage
+	}
+	if maxOperationsPerMessage < 0 {
+		return StorageParameters{}, fmt.Errorf("Concurrency.MaxOperationsPerMessage must not be negative")
+	}
+
 	return StorageParameters{
-		driverMap:            driverMap,
-		driverSelector:       selector,
-		payloadSizeThreshold: sizeThreshold,
+		driverMap:                driverMap,
+		driverSelector:           selector,
+		payloadSizeThreshold:     sizeThreshold,
+		maxOperationsPerMessage:  maxOperationsPerMessage,
+		maxDriverOperations:      maxDriverOperations,
+		driverOperationSemaphore: semaphore.NewWeighted(int64(maxDriverOperations)),
 	}, nil
 }
 
@@ -77,7 +205,7 @@ type singleDriverSelector struct {
 	driver StorageDriver
 }
 
-func (s singleDriverSelector) SelectDriver(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+func (s singleDriverSelector) SelectDriver(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 	return s.driver, nil
 }
 
@@ -94,8 +222,11 @@ func driversEqual(a, b StorageDriver) (equal bool) {
 	return a == b
 }
 
+// StorageOperationCallback is notified as each batch of storage operations completes. Batches
+// may run concurrently, so a batch reports the start and end of its span rather than a duration,
+// leaving the caller to decide how overlapping spans combine.
 type StorageOperationCallback interface {
-	PayloadBatchCompleted(count int, size int64, duration time.Duration, driverNames []string)
+	PayloadBatchCompleted(count int, size int64, start, end time.Time, driverNames []string)
 }
 
 type contextKey string
@@ -203,6 +334,12 @@ type externalRetrievalVisitor struct {
 	params StorageParameters
 }
 
+// WithMessageLimit gives every driver called while visiting one message a
+// single MaxOperationsPerMessage limit.
+func (v *externalRetrievalVisitor) WithMessageLimit(ctx context.Context) context.Context {
+	return v.params.WithMessageLimit(ctx)
+}
+
 func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	startTime := time.Now()
 
@@ -251,22 +388,27 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	// Fan out to each driver concurrently. The errgroup context is used as the
 	// StorageDriverRetrieveContext so a failing driver cancels in-flight siblings.
-	// Intentionally creating an empty context so the retrieval path cannot use ambient
+	// The caller's values are withheld so the retrieval path cannot use ambient
 	// information for determing how to retrieve payloads. Drivers should only use information
 	// from the StorageDriverClaim to retrieve payloads.
-	eg, egCtx := errgroup.WithContext(context.Background())
-	driverCtx := StorageDriverRetrieveContext{Context: egCtx}
+	messageSemaphore := messageSemaphoreFrom(ctx.Context, v.params)
+	eg, egCtx := errgroup.WithContext(withoutValues{ctx.Context})
+	limiters := make([]*semaphoreLimiter[StorageDriverClaim], len(driverOrder))
 	sizes := make([]int64, len(driverOrder))
 
 	externalCount := 0
 	for i, name := range driverOrder {
 		batch := driverBatches[name]
 		externalCount += len(batch.claims)
+		limiter := newLimiter[StorageDriverClaim](messageSemaphore, v.params)
+		limiters[i] = limiter
+		driverCtx := StorageDriverRetrieveContext{Context: egCtx, Limiter: limiter}
 		eg.Go(func() error {
 			retrieved, err := callDriverRetrieve(batch.driver, driverCtx, batch.claims)
 			if err != nil {
 				return fmt.Errorf("storage driver %q retrieve failed: %w", name, err)
 			}
+			warnIfLimiterUnused(v.params.logger, limiter, name, "retrieve")
 			if len(retrieved) != len(batch.claims) {
 				return fmt.Errorf("storage driver %q returned %d payloads for %d claims", name, len(retrieved), len(batch.claims))
 			}
@@ -290,10 +432,19 @@ func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	if callbackValue := ctx.Value(storageOperationCallbackContextKey); callbackValue != nil {
 		if callback, isCallback := callbackValue.(StorageOperationCallback); isCallback {
-			callback.PayloadBatchCompleted(externalCount, externalTotalSize, time.Since(startTime), driverOrder)
+			callback.PayloadBatchCompleted(externalCount, externalTotalSize, startTime, time.Now(), driverOrder)
 		}
 	}
 	return result, nil
+}
+
+// withoutValues keeps a context's cancellation and deadline but hides its values.
+type withoutValues struct {
+	context.Context
+}
+
+func (withoutValues) Value(any) any {
+	return nil
 }
 
 func NewExternalRetrievalVisitor(params StorageParameters) PayloadVisitor {
@@ -302,6 +453,12 @@ func NewExternalRetrievalVisitor(params StorageParameters) PayloadVisitor {
 
 type externalStorageVisitor struct {
 	params StorageParameters
+}
+
+// WithMessageLimit gives every driver called while visiting one message a
+// single MaxOperationsPerMessage limit.
+func (v *externalStorageVisitor) WithMessageLimit(ctx context.Context) context.Context {
+	return v.params.WithMessageLimit(ctx)
 }
 
 func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
@@ -322,7 +479,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 
 	result := make([]*commonpb.Payload, len(payloads))
 	target := StorageTargetFromContext(ctx.Context)
-	driverCtx := StorageDriverStoreContext{Context: ctx.Context, Target: target}
+	selectCtx := StorageDriverSelectContext{Context: ctx.Context, Target: target, Namespace: v.params.namespace}
 
 	for i, p := range payloads {
 		if proto.Size(p) < v.params.payloadSizeThreshold {
@@ -330,7 +487,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 			continue
 		}
 
-		selected, err := callDriverSelector(v.params.driverSelector, driverCtx, p)
+		selected, err := callDriverSelector(v.params.driverSelector, selectCtx, p)
 		if err != nil {
 			return nil, fmt.Errorf("storage driver selector failed: %w", err)
 		}
@@ -361,19 +518,24 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 
 	// Fan out to each driver concurrently. The errgroup context is used as the
 	// StorageDriverStoreContext so a failing driver cancels in-flight siblings.
+	messageSemaphore := messageSemaphoreFrom(ctx.Context, v.params)
 	eg, egCtx := errgroup.WithContext(ctx.Context)
-	storeDrCtx := StorageDriverStoreContext{Context: egCtx, Target: target}
+	limiters := make([]*semaphoreLimiter[*commonpb.Payload], len(driverOrder))
 	sizes := make([]int64, len(driverOrder))
 
 	externalCount := 0
 	for i, name := range driverOrder {
 		batch := driverBatches[name]
 		externalCount += len(batch.payloads)
+		limiter := newLimiter[*commonpb.Payload](messageSemaphore, v.params)
+		limiters[i] = limiter
+		storeDrCtx := StorageDriverStoreContext{Context: egCtx, Target: target, Namespace: v.params.namespace, Limiter: limiter}
 		eg.Go(func() error {
 			claims, err := callDriverStore(batch.driver, storeDrCtx, batch.payloads)
 			if err != nil {
 				return fmt.Errorf("storage driver %q store failed: %w", name, err)
 			}
+			warnIfLimiterUnused(v.params.logger, limiter, name, "store")
 			if len(claims) != len(batch.payloads) {
 				return fmt.Errorf("storage driver %q returned %d claims for %d payloads", name, len(claims), len(batch.payloads))
 			}
@@ -406,7 +568,7 @@ func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads
 
 	if callbackValue := ctx.Value(storageOperationCallbackContextKey); callbackValue != nil {
 		if callback, isCallback := callbackValue.(StorageOperationCallback); isCallback {
-			callback.PayloadBatchCompleted(externalCount, externalTotalSize, time.Since(startTime), driverOrder)
+			callback.PayloadBatchCompleted(externalCount, externalTotalSize, startTime, time.Now(), driverOrder)
 		}
 	}
 	return result, nil
@@ -416,7 +578,7 @@ func NewExternalStorageVisitor(params StorageParameters) PayloadVisitor {
 	return &externalStorageVisitor{params: params}
 }
 
-func callDriverSelector(s StorageDriverSelector, ctx StorageDriverStoreContext, p *commonpb.Payload) (driver StorageDriver, err error) {
+func callDriverSelector(s StorageDriverSelector, ctx StorageDriverSelectContext, p *commonpb.Payload) (driver StorageDriver, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("panicked: %v", r)

@@ -97,9 +97,10 @@ type (
 		// The current timeout resolution implementation is in seconds and uses math.Ceil(d.Seconds()) as the duration. But is
 		// subjected to change in the future.
 		//
-		// WorkflowRun has three methods:
+		// WorkflowRun provides:
 		//  - GetID() string: which return workflow ID (which is same as StartWorkflowOptions.ID if provided)
 		//  - GetRunID() string: which return the first started workflow run ID (please see below)
+		//  - GetFirstExecutionRunID() string: which returns the first execution run ID in the workflow chain
 		//  - Get(ctx context.Context, valuePtr interface{}) error: which will fill the workflow
 		//    execution result to valuePtr, if workflow execution is a success, or return corresponding
 		//    error. This is a blocking API.
@@ -112,15 +113,16 @@ type (
 		// GetRunID() will always return "run ID 1" and  Get(ctx context.Context, valuePtr interface{}) will return the result of second run.
 		//
 		// NOTE: DO NOT USE THIS API INSIDE A WORKFLOW, USE workflow.ExecuteChildWorkflow instead
-		ExecuteWorkflow(ctx context.Context, options StartWorkflowOptions, workflow interface{}, args ...interface{}) (WorkflowRun, error)
+		ExecuteWorkflow(ctx context.Context, options StartWorkflowOptions, workflow any, args ...any) (WorkflowRun, error)
 
 		// GetWorkflow retrieves a workflow execution and return a WorkflowRun instance
 		//  - workflow ID of the workflow.
 		//  - runID can be default(empty string). if empty string then it will pick the last running execution of that workflow ID.
 		//
-		// WorkflowRun has three methods:
+		// WorkflowRun provides:
 		//  - GetID() string: which return workflow ID (which is same as StartWorkflowOptions.ID if provided)
 		//  - GetRunID() string: which return the first started workflow run ID (please see below)
+		//  - GetFirstExecutionRunID() string: which is empty for handles returned by GetWorkflow
 		//  - Get(ctx context.Context, valuePtr interface{}) error: which will fill the workflow
 		//    execution result to valuePtr, if workflow execution is a success, or return corresponding
 		//    error. This is a blocking API.
@@ -138,7 +140,7 @@ type (
 		//  - serviceerror.NotFound
 		//  - serviceerror.Internal
 		//  - serviceerror.Unavailable
-		SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg interface{}) error
+		SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg any) error
 
 		// SignalWithStartWorkflow sends a signal to a running workflow.
 		// If the workflow is not running or not found, it starts the workflow and then sends the signal in transaction.
@@ -153,11 +155,11 @@ type (
 		//  - serviceerror.InvalidArgument
 		//  - serviceerror.Internal
 		//  - serviceerror.Unavailable
-		SignalWithStartWorkflow(ctx context.Context, workflowID string, signalName string, signalArg interface{},
-			options StartWorkflowOptions, workflow interface{}, workflowArgs ...interface{}) (WorkflowRun, error)
+		SignalWithStartWorkflow(ctx context.Context, workflowID string, signalName string, signalArg any,
+			options StartWorkflowOptions, workflow any, workflowArgs ...any) (WorkflowRun, error)
 
 		// NewWithStartWorkflowOperation returns a WithStartWorkflowOperation for use in UpdateWithStartWorkflow.
-		NewWithStartWorkflowOperation(options StartWorkflowOptions, workflow interface{}, args ...interface{}) WithStartWorkflowOperation
+		NewWithStartWorkflowOperation(options StartWorkflowOptions, workflow any, args ...any) WithStartWorkflowOperation
 
 		// CancelWorkflow cancels a workflow in execution
 		//  - workflow ID of the workflow.
@@ -183,7 +185,7 @@ type (
 		//  - serviceerror.InvalidArgument
 		//  - serviceerror.Internal
 		//  - serviceerror.Unavailable
-		TerminateWorkflow(ctx context.Context, workflowID string, runID string, reason string, details ...interface{}) error
+		TerminateWorkflow(ctx context.Context, workflowID string, runID string, reason string, details ...any) error
 
 		// TerminateWorkflowWithOptions terminates a workflow execution.
 		// The options can specify the first execution run ID to ensure the request
@@ -227,7 +229,7 @@ type (
 		// FailureConverterWithSerializationContext), consider using
 		// CompleteActivityWithOptions to provide full activity metadata
 		// (ActivityType, WorkflowType, TaskQueue) to your codec.
-		CompleteActivity(ctx context.Context, taskToken []byte, result interface{}, err error) error
+		CompleteActivity(ctx context.Context, taskToken []byte, result any, err error) error
 
 		// CompleteActivityWithOptions reports activity completed with full context options.
 		// Similar to CompleteActivity but accepts a struct with optional ActivitySerializationContext
@@ -255,7 +257,7 @@ type (
 		// FailureConverterWithSerializationContext), consider using
 		// CompleteActivityByIDWithOptions to provide full activity metadata
 		// (ActivityType, WorkflowType, TaskQueue) to your codec.
-		CompleteActivityByID(ctx context.Context, namespace, workflowID, runID, activityID string, result interface{}, err error) error
+		CompleteActivityByID(ctx context.Context, namespace, workflowID, runID, activityID string, result any, err error) error
 
 		// CompleteActivityByIDWithOptions reports activity completed with full context options.
 		// Similar to CompleteActivityByID but accepts a struct with optional ActivitySerializationContext
@@ -281,7 +283,7 @@ type (
 		// FailureConverterWithSerializationContext), consider using
 		// CompleteActivityByActivityIDWithOptions to provide full activity metadata
 		// (ActivityType, WorkflowType, TaskQueue) to your codec.
-		CompleteActivityByActivityID(ctx context.Context, namespace, activityID, activityRunID string, result interface{}, err error) error
+		CompleteActivityByActivityID(ctx context.Context, namespace, activityID, activityRunID string, result any, err error) error
 
 		// CompleteActivityByActivityIDWithOptions reports standalone activity completed with full context options.
 		// Similar to CompleteActivityByActivityID but accepts a struct with optional
@@ -299,7 +301,7 @@ type (
 		// FailureConverterWithSerializationContext), consider using
 		// RecordActivityHeartbeatWithOptions to provide full activity metadata
 		// (ActivityType, WorkflowType, TaskQueue) to your codec.
-		RecordActivityHeartbeat(ctx context.Context, taskToken []byte, details ...interface{}) error
+		RecordActivityHeartbeat(ctx context.Context, taskToken []byte, details ...any) error
 
 		// RecordActivityHeartbeatWithOptions records heartbeat with full context options.
 		// Similar to RecordActivityHeartbeat but accepts a struct with optional
@@ -307,6 +309,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity.
 		// The errors it can return:
 		//  - serviceerror.NotFound
@@ -317,7 +320,7 @@ type (
 		// FailureConverterWithSerializationContext), consider using
 		// RecordActivityHeartbeatByIDWithOptions to provide full activity metadata
 		// (ActivityType, WorkflowType, TaskQueue) to your codec.
-		RecordActivityHeartbeatByID(ctx context.Context, namespace, workflowID, runID, activityID string, details ...interface{}) error
+		RecordActivityHeartbeatByID(ctx context.Context, namespace, workflowID, runID, activityID string, details ...any) error
 
 		// RecordActivityHeartbeatByIDWithOptions records heartbeat with full context options.
 		// Similar to RecordActivityHeartbeatByID but accepts a struct with optional
@@ -416,7 +419,7 @@ type (
 		//  - serviceerror.Unavailable
 		//  - serviceerror.NotFound
 		//  - serviceerror.QueryFailed
-		QueryWorkflow(ctx context.Context, workflowID string, runID string, queryType string, args ...interface{}) (converter.EncodedValue, error)
+		QueryWorkflow(ctx context.Context, workflowID string, runID string, queryType string, args ...any) (converter.EncodedValue, error)
 
 		// QueryWorkflowWithOptions queries a given workflow execution and returns the query result synchronously.
 		// See QueryWorkflowWithOptionsRequest and QueryWorkflowWithOptionsResponse for more information.
@@ -434,9 +437,12 @@ type (
 		//  - serviceerror.Internal
 		//  - serviceerror.Unavailable
 		//  - serviceerror.NotFound
+		//
+		// Deprecated: Use DescribeWorkflow and its response's RawResponse field instead.
 		DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 
 		// DescribeWorkflow returns information about the specified workflow execution.
+		// The response's RawResponse field contains the full server response.
 		// The errors it can return:
 		//  - serviceerror.InvalidArgument
 		//  - serviceerror.Internal
@@ -654,7 +660,7 @@ type (
 
 		// Result completes the Activity as successful with this value.
 		// If both Result and Err are set, Err takes precedence.
-		Result interface{}
+		Result any
 
 		// Err completes the Activity as failed with this error.
 		// If both Result and Err are set, Err takes precedence.
@@ -686,19 +692,19 @@ type (
 	//
 	// Exposed as: [go.temporal.io/sdk/client.RecordActivityHeartbeatByIDOptions]
 	RecordActivityHeartbeatByIDOptions struct {
-		// Namespace is the Temporal Namespace containing the Workflow Execution.
+		// Namespace is the Temporal Namespace containing the Activity.
 		// If empty, the Client's Namespace is used.
 		// This is the request Namespace used to locate the Activity, matching the
 		// namespace parameter on RecordActivityHeartbeatByID.
 		Namespace string
 
 		// WorkflowID is the ID of the Workflow Execution that scheduled the Activity.
-		//
-		// This field is required.
+		// Leave empty to heartbeat a Standalone Activity.
 		WorkflowID string
 
-		// RunID is the Run ID of the Workflow Execution that scheduled the Activity.
-		// Leave empty to target the latest run for WorkflowID.
+		// RunID is the Run ID of the Workflow Execution that scheduled the Activity,
+		// or the Run ID of the Activity itself for a Standalone Activity.
+		// Leave empty to target the latest run.
 		RunID string
 
 		// ActivityID is the ID of the Activity to heartbeat.
@@ -709,7 +715,7 @@ type (
 		// Details are the Activity heartbeat details to report.
 		// These values are encoded with the Client's DataConverter and may be
 		// stored externally if ExternalStorage is configured.
-		Details []interface{}
+		Details []any
 
 		// Optional fields for ActivitySerializationContext.
 
@@ -741,7 +747,7 @@ type (
 
 		// Result completes the Activity as successful with this value.
 		// If both Result and Err are set, Err takes precedence.
-		Result interface{}
+		Result any
 
 		// Err completes the Activity as failed or canceled with this error.
 		// If both Result and Err are set, Err takes precedence.
@@ -774,6 +780,15 @@ type (
 		// TaskQueue is the optional Task Queue to include in the Activity
 		// serialization context when encoding Result or Err.
 		TaskQueue string
+
+		// NexusSerializationContext is the Nexus serialization context to encode Result and Err with,
+		// in place of the Activity serialization context. When completing a standalone Activity started by a
+		// Nexus operation handler, set it to the value of activity.GetInfo(ctx).NexusSerializationContext
+		// captured in the Activity, because the Nexus caller decodes the result with that context.
+		// Leave nil otherwise.
+		//
+		// NOTE: Experimental
+		NexusSerializationContext *converter.NexusSerializationContext
 	}
 
 	// CompleteActivityByActivityIDOptions provides options for CompleteActivityByActivityIDWithOptions.
@@ -803,7 +818,7 @@ type (
 
 		// Result completes the Activity as successful with this value.
 		// If both Result and Err are set, Err takes precedence.
-		Result interface{}
+		Result any
 
 		// Err completes the Activity as failed or canceled with this error.
 		// If both Result and Err are set, Err takes precedence.
@@ -826,6 +841,15 @@ type (
 		// TaskQueue is the optional Task Queue to include in the Activity
 		// serialization context when encoding Result or Err.
 		TaskQueue string
+
+		// NexusSerializationContext is the Nexus serialization context to encode Result and Err with,
+		// in place of the Activity serialization context. When completing a standalone Activity started by a
+		// Nexus operation handler, set it to the value of activity.GetInfo(ctx).NexusSerializationContext
+		// captured in the Activity, because the Nexus caller decodes the result with that context.
+		// Leave nil otherwise.
+		//
+		// NOTE: Experimental
+		NexusSerializationContext *converter.NexusSerializationContext
 	}
 
 	// RecordActivityHeartbeatOptions provides options for RecordActivityHeartbeatWithOptions.
@@ -844,7 +868,7 @@ type (
 		// Details are the Activity heartbeat details to report.
 		// These values are encoded with the Client's DataConverter and may be
 		// stored externally if ExternalStorage is configured.
-		Details []interface{}
+		Details []any
 
 		// Optional fields for ActivitySerializationContext.
 
@@ -870,6 +894,15 @@ type (
 		// TaskQueue is the optional Task Queue to include in the Activity
 		// serialization context when encoding Details.
 		TaskQueue string
+
+		// NexusSerializationContext is the Nexus serialization context to encode Details with, in
+		// place of the Activity serialization context. When heartbeating a standalone Activity started
+		// by a Nexus operation handler, set it to the value of activity.GetInfo(ctx).NexusSerializationContext
+		// captured in the Activity, because the worker and the Nexus caller decode the details with that
+		// context. Leave nil otherwise.
+		//
+		// NOTE: Experimental
+		NexusSerializationContext *converter.NexusSerializationContext
 	}
 
 	// ClientOptions are optional parameters for Client creation.
@@ -940,6 +973,17 @@ type (
 		// default: no extra options
 		ConnectionOptions ConnectionOptions
 
+		// RPCTimeout limits the duration of an SDK RPC, including retries. A shorter
+		// deadline on the call's context takes precedence. This can be raised to
+		// allow RPCs to take longer than the default 10 seconds.
+		//
+		// Calls with dedicated timeouts, such as long polls and GetSystemInfo, are
+		// not affected. This does not apply to direct calls on WorkflowService or
+		// OperatorService.
+		//
+		// Zero uses the default of 10 seconds. Negative values are not allowed.
+		RPCTimeout time.Duration
+
 		// Optional: HeadersProvider will be invoked on every outgoing gRPC request and gives user ability to
 		// set custom request headers. This can be used to set auth headers for example.
 		HeadersProvider HeadersProvider
@@ -968,8 +1012,6 @@ type (
 		//
 		// Plugins themselves should never mutate this field, the behavior is
 		// undefined.
-		//
-		// NOTE: Experimental
 		Plugins []ClientPlugin
 
 		// WorkerHeartbeatInterval is the interval at which the worker will send heartbeats to the server.
@@ -980,19 +1022,26 @@ type (
 		// NOTE: Experimental
 		WorkerHeartbeatInterval time.Duration
 
-		// SdkName overrides the SDK name reported in worker heartbeats. When empty,
+		// SdkName overrides the SDK name reported in worker heartbeats and workflow task completions. When empty,
 		// the built-in SDKName ("temporal-go") is used. This is intended for SDKs that
 		// embed the Go SDK to run another language (e.g. roadrunner-temporal for PHP),
-		// so heartbeats report the wrapping SDK instead of temporal-go.
+		// so the server records the wrapping SDK instead of temporal-go.
 		//
 		// NOTE: Experimental
 		SdkName string
 
-		// SdkVersion overrides the SDK version reported in worker heartbeats. When empty,
+		// SdkVersion overrides the SDK version reported in worker heartbeats and workflow task completions. When empty,
 		// the built-in SDKVersion is used. See SdkName.
 		//
 		// NOTE: Experimental
 		SdkVersion string
+
+		// DisableWorkerEnvironmentInfo disables reporting the runtime (Go version), detected hosting
+		// environments (Docker, Kubernetes, cloud platforms), and OS platform in worker heartbeats.
+		// This information is sent once per worker, with the first heartbeat accepted by the server.
+		//
+		// NOTE: Experimental
+		DisableWorkerEnvironmentInfo bool
 
 		// ExternalStorage configures external payload storage for this client.
 		// When set, payloads that exceed ExternalStorage.PayloadSizeThreshold
@@ -1018,7 +1067,7 @@ type (
 	// Result is either nil if API call is allowed or an error, in which case request would be interrupted and
 	// the error will be propagated back through the interceptor chain.
 	TrafficController interface {
-		CheckCallAllowed(ctx context.Context, method string, req, reply interface{}) error
+		CheckCallAllowed(ctx context.Context, method string, req, reply any) error
 	}
 
 	// ConnectionOptions is provided by SDK consumers to control optional connection params.
@@ -1142,7 +1191,7 @@ type (
 		Reason string
 
 		// Details are additional values attached to the termination event.
-		Details []interface{}
+		Details []any
 	}
 
 	// StartWorkflowOptions configuration parameters for starting a workflow execution.
@@ -1238,7 +1287,7 @@ type (
 		CronSchedule string
 
 		// Memo - Optional non-indexed info that will be shown in list workflow.
-		Memo map[string]interface{}
+		Memo map[string]any
 
 		// SearchAttributes - Optional indexed info that can be used in query of List/Scan/Count workflow APIs. The key and value type must be registered on Temporal server side.
 		// Use GetSearchAttributes API to get valid key and corresponding value type.
@@ -1247,7 +1296,7 @@ type (
 		// Deprecated: use TypedSearchAttributes instead.
 		//
 		// [Visibility]: https://docs.temporal.io/visibility
-		SearchAttributes map[string]interface{}
+		SearchAttributes map[string]any
 
 		// TypedSearchAttributes - Specifies Search Attributes that will be attached to the Workflow. Search Attributes are
 		// additional indexed information attributed to workflow and used for search and visibility. The search attributes
@@ -1295,9 +1344,15 @@ type (
 
 		// Priority - Optional priority settings that control relative ordering of
 		// task processing when tasks are backed up in a queue.
-		//
-		// WARNING: Task queue priority is currently experimental.
 		Priority Priority
+
+		// TimeSkippingConfig - Optional per-workflow time skipping v2 configuration.
+		// If set, forwarded to the server on StartWorkflowExecution and enables the
+		// workflow's virtual clock behavior (fast-forward, propagation, session
+		// skip bounds).
+		//
+		// NOTE: Experimental
+		TimeSkippingConfig *TimeSkippingConfig
 
 		// responseInfo - Optional pointer to store information of StartWorkflowExecution response.
 		// Only settable by the SDK - e.g. [temporalnexus.workflowRunOperation].
@@ -1336,6 +1391,8 @@ type (
 
 	withStartWorkflowOperationImpl struct {
 		input *ClientExecuteWorkflowInput
+		// idGenerated indicates that StartWorkflowOptions.ID was empty and the SDK generated one.
+		idGenerated bool
 		// flag to ensure the operation is only executed once
 		executed atomic.Bool
 		// doneCh is closed by withStartWorkflowOperationImpl.set() once workflowRun/err is available.
@@ -1391,8 +1448,6 @@ type (
 	// For all fields, the field not present or equal to zero/empty string means to
 	// inherit the value from the calling workflow, or if there is no calling
 	// workflow, then use the default value.
-	//
-	// WARNING: Task queue priority is currently experimental.
 	//
 	// Exposed as: [go.temporal.io/sdk/temporal.Priority]
 	Priority struct {
@@ -1539,6 +1594,10 @@ func newClient(ctx context.Context, options ClientOptions, existing Client) (Cli
 		return nil, fmt.Errorf("cannot set both TLS and TLSDisabled in ConnectionOptions")
 	}
 
+	if options.RPCTimeout < 0 {
+		return nil, fmt.Errorf("RPCTimeout must not be negative: %v", options.RPCTimeout)
+	}
+
 	if options.Credentials != nil {
 		if err := options.Credentials.applyToOptions(&options.ConnectionOptions); err != nil {
 			return nil, err
@@ -1585,6 +1644,7 @@ func newClientPluginRoot(ctx context.Context, options ClientPluginNewClientOptio
 		}
 	} else if existing, _ = options.FromExisting.(*WorkflowClient); existing != nil {
 		connection = existing.conn
+		options.ClientOptions.ConnectionOptions.excludeInternalFromRetry = existing.excludeInternalFromRetry
 	} else if options.FromExisting != nil {
 		return nil, fmt.Errorf("existing client must have been created directly from a client package call")
 	}
@@ -1625,6 +1685,7 @@ func newDialParameters(options *ClientOptions, excludeInternalFromRetry *atomic.
 
 // NewServiceClient creates workflow client from workflowservice.WorkflowServiceClient. Must be used internally in unit tests only.
 func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClient, conn *grpc.ClientConn, options ClientOptions) *WorkflowClient {
+	headerCodec := headerCodecFromDataConverter(options.DataConverter)
 	// Namespace can be empty in unit tests.
 	if options.Namespace == "" {
 		options.Namespace = DefaultNamespace
@@ -1637,6 +1698,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	if options.DataConverter == nil {
 		options.DataConverter = converter.GetDefaultDataConverter()
 	}
+	options.DataConverter = MakeTransferAware(options.DataConverter)
 
 	if options.FailureConverter == nil {
 		options.FailureConverter = GetDefaultFailureConverter()
@@ -1656,9 +1718,9 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 
 	// Collect set of applicable worker plugins and interceptors
 	var workerPlugins []WorkerPlugin
-	var clientPluginNames []string
+	var clientPlugins []ClientPlugin
 	for _, plugin := range options.Plugins {
-		clientPluginNames = append(clientPluginNames, plugin.Name())
+		clientPlugins = append(clientPlugins, plugin)
 		if workerPlugin, _ := plugin.(WorkerPlugin); workerPlugin != nil {
 			workerPlugins = append(workerPlugins, workerPlugin)
 		}
@@ -1686,6 +1748,7 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	if err != nil {
 		panic(fmt.Sprintf("invalid ExternalStorage options: %v", err))
 	}
+	storageParams = storageParams.WithNamespace(options.Namespace)
 
 	storageDriverTypes := collectStorageDriverTypes(options.ExternalStorage.Drivers)
 
@@ -1713,16 +1776,18 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 		logger:                   options.Logger,
 		identity:                 options.Identity,
 		dataConverter:            options.DataConverter,
+		headerCodec:              headerCodec,
 		failureConverter:         options.FailureConverter,
 		contextPropagators:       options.ContextPropagators,
 		workerPlugins:            workerPlugins,
 		workerInterceptors:       workerInterceptors,
-		clientPluginNames:        clientPluginNames,
+		clientPlugins:            clientPlugins,
 		excludeInternalFromRetry: options.ConnectionOptions.excludeInternalFromRetry,
 		eagerDispatcher: &eagerWorkflowDispatcher{
 			workersByTaskQueue: make(map[string]map[eagerWorker]struct{}),
 		},
 		getSystemInfoTimeout:    options.ConnectionOptions.GetSystemInfoTimeout,
+		rpcTimeout:              options.RPCTimeout,
 		workerHeartbeatInterval: heartbeatInterval,
 		workerGroupingKey:       uuid.NewString(),
 		sdkName:                 sdkName,
@@ -1733,13 +1798,13 @@ func NewServiceClient(workflowServiceClient workflowservice.WorkflowServiceClien
 	}
 
 	if heartbeatInterval > 0 {
-		client.heartbeatManager = newHeartbeatManager(client, heartbeatInterval, client.logger)
+		client.heartbeatManager = newHeartbeatManager(client, heartbeatInterval, client.logger, options.DisableWorkerEnvironmentInfo)
 	}
 
 	// Create outbound interceptor by wrapping backwards through chain
 	client.interceptor = &workflowClientInterceptor{
 		client:                 client,
-		inboundPayloadVisitor:  extstore.NewExternalRetrievalVisitor(storageParams),
+		inboundPayloadVisitor:  extstore.NewExternalRetrievalVisitor(storageParams.WithLogger(client.logger)),
 		outboundPayloadVisitor: client.newOutboundPayloadVisitor(),
 	}
 	for i := len(options.Interceptors) - 1; i >= 0; i-- {
@@ -1778,6 +1843,10 @@ func (op *withStartWorkflowOperationImpl) set(workflowRun WorkflowRun, err error
 //
 // Exposed as: [go.temporal.io/sdk/client.NewNamespaceClient]
 func NewNamespaceClient(options ClientOptions) (NamespaceClient, error) {
+	if options.RPCTimeout < 0 {
+		return nil, fmt.Errorf("RPCTimeout must not be negative: %v", options.RPCTimeout)
+	}
+
 	// Initialize root tags
 	if options.MetricsHandler == nil {
 		options.MetricsHandler = metrics.NopHandler
@@ -1807,12 +1876,13 @@ func newNamespaceServiceClient(workflowServiceClient workflowservice.WorkflowSer
 		metricsHandler:   options.MetricsHandler,
 		logger:           options.Logger,
 		identity:         options.Identity,
+		rpcTimeout:       options.RPCTimeout,
 	}
 }
 
 // NewValue creates a new converter.EncodedValue which can be used to decode binary data returned by Temporal.  For example:
-// User had Activity.RecordHeartbeat(ctx, "my-heartbeat") and then got response from calling Client.DescribeWorkflowExecution.
-// The response contains binary field PendingActivityInfo.HeartbeatDetails,
+// User had Activity.RecordHeartbeat(ctx, "my-heartbeat") and then got a response from calling Client.DescribeWorkflow.
+// The response's RawResponse contains the binary field PendingActivityInfo.HeartbeatDetails,
 // which can be decoded by using:
 //
 //	var result string // This need to be same type as the one passed to RecordHeartbeat
@@ -1824,8 +1894,8 @@ func NewValue(data *commonpb.Payloads) converter.EncodedValue {
 }
 
 // NewValues creates a new converter.EncodedValues which can be used to decode binary data returned by Temporal. For example:
-// User had Activity.RecordHeartbeat(ctx, "my-heartbeat", 123) and then got response from calling Client.DescribeWorkflowExecution.
-// The response contains binary field PendingActivityInfo.HeartbeatDetails,
+// User had Activity.RecordHeartbeat(ctx, "my-heartbeat", 123) and then got a response from calling Client.DescribeWorkflow.
+// The response's RawResponse contains the binary field PendingActivityInfo.HeartbeatDetails,
 // which can be decoded by using:
 //
 //	var result1 string
@@ -1889,8 +1959,12 @@ func (m mTLSCredentials) applyToOptions(opts *ConnectionOptions) error {
 		opts.TLS = &tls.Config{}
 	} else if len(opts.TLS.Certificates) != 0 {
 		return fmt.Errorf("cannot apply mTLS credentials, certificates already exist on TLS options")
+	} else {
+		opts.TLS = opts.TLS.Clone()
 	}
-	opts.TLS.Certificates = append(opts.TLS.Certificates, tls.Certificate(m))
+
+	// Use a new slice because Clone shares the certificate backing array.
+	opts.TLS.Certificates = []tls.Certificate{tls.Certificate(m)}
 	return nil
 }
 
@@ -1960,6 +2034,23 @@ func SetRequestIDOnNexusOperation(opts nexusTemporalOperationOptions, requestID 
 		return
 	}
 	opts.setRequestID(requestID)
+}
+
+// StartWorkflowOptionsFromWithStartOperation is an internal only method returning a pointer to the
+// start options held by a WithStartWorkflowOperation, so Nexus operations can set links and a
+// request ID on the start request of an update-with-start.
+func StartWorkflowOptionsFromWithStartOperation(op WithStartWorkflowOperation) (*StartWorkflowOptions, error) {
+	impl, ok := op.(*withStartWorkflowOperationImpl)
+	if !ok {
+		return nil, fmt.Errorf("%w: startOperation must be created by NewWithStartWorkflowOperation", errInvalidWithStartWorkflowOperation)
+	}
+	if impl.err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidWithStartWorkflowOperation, impl.err)
+	}
+	if impl.idGenerated {
+		return nil, fmt.Errorf("%w: StartWorkflowOptions.ID must be set", errInvalidWithStartWorkflowOperation)
+	}
+	return impl.input.Options, nil
 }
 
 // SetOnConflictOptionsOnStartWorkflowOptions is an internal only method for setting conflict

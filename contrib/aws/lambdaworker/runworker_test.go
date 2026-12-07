@@ -3,6 +3,7 @@ package lambdaworker
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -47,7 +48,7 @@ func newTestDeps() (workerDeps, *mockWorker, *mockClient) {
 		newWorker: func(_ client.Client, _ string, _ worker.Options) worker.Worker {
 			return w
 		},
-		startLambda: func(handler interface{}, options ...lambda.Option) {
+		startLambda: func(handler any, options ...lambda.Option) {
 			// Invoke the handler once to simulate a single Lambda invocation.
 			if h, ok := handler.(func(context.Context) error); ok {
 				_ = h(testInvocationContext())
@@ -67,6 +68,10 @@ func newTestDeps() (workerDeps, *mockWorker, *mockClient) {
 		extractLambdaCtx: func(context.Context) (string, string, bool) {
 			return "req-123", "arn:aws:lambda:us-east-1:123:function:my-func", true
 		},
+		workerInfo: func(worker.Worker) (worker.Info, error) {
+			return worker.Info{}, nil
+		},
+		jitter: func(time.Duration) time.Duration { return 0 },
 	}
 	return deps, w, c
 }
@@ -135,7 +140,7 @@ func TestRunWorkerInternal_DialError_HandlerReturnsError(t *testing.T) {
 	}
 
 	var handlerErr error
-	deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+	deps.startLambda = func(handler any, options ...lambda.Option) {
 		if h, ok := handler.(func(context.Context) error); ok {
 			handlerErr = h(testInvocationContext())
 		}
@@ -173,7 +178,7 @@ func TestRunWorkerInternal_WorkerStartError(t *testing.T) {
 	c.On("Close").Once()
 
 	var handlerErr error
-	deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+	deps.startLambda = func(handler any, options ...lambda.Option) {
 		if h, ok := handler.(func(context.Context) error); ok {
 			handlerErr = h(testInvocationContext())
 		}
@@ -406,7 +411,7 @@ func TestRunWorkerInternal_OnShutdownCalled(t *testing.T) {
 
 func TestRunWorkerInternal_OnShutdownCalledPerInvocation(t *testing.T) {
 	deps, w, c := newTestDeps()
-	deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+	deps.startLambda = func(handler any, options ...lambda.Option) {
 		if h, ok := handler.(func(context.Context) error); ok {
 			_ = h(testInvocationContext())
 			_ = h(testInvocationContext())
@@ -537,7 +542,7 @@ func TestRunWorkerInternal_TightDeadlineReturnsError(t *testing.T) {
 		deps, w, c := newTestDeps()
 
 		// 2s deadline with 1500ms buffer → ~500ms workTime (≤ 1s), error.
-		deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+		deps.startLambda = func(handler any, options ...lambda.Option) {
 			if h, ok := handler.(func(context.Context) error); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
@@ -558,16 +563,19 @@ func TestRunWorkerInternal_TightDeadlineReturnsError(t *testing.T) {
 }
 
 type capturingLogger struct {
+	infos  []string
 	warns  []string
 	errors []string
 }
 
-func (l *capturingLogger) Debug(string, ...interface{}) {}
-func (l *capturingLogger) Info(string, ...interface{})  {}
-func (l *capturingLogger) Warn(msg string, _ ...interface{}) {
+func (l *capturingLogger) Debug(string, ...any) {}
+func (l *capturingLogger) Info(msg string, _ ...any) {
+	l.infos = append(l.infos, msg)
+}
+func (l *capturingLogger) Warn(msg string, _ ...any) {
 	l.warns = append(l.warns, msg)
 }
-func (l *capturingLogger) Error(msg string, _ ...interface{}) {
+func (l *capturingLogger) Error(msg string, _ ...any) {
 	l.errors = append(l.errors, msg)
 }
 
@@ -582,7 +590,7 @@ func TestRunWorkerInternal_TightDeadlineLogsWarning(t *testing.T) {
 		// Use a small custom buffer so workTime lands in the warning band
 		// (> 1s but < 5s) without a long wait. 2s deadline, 500ms buffer → ~1.5s
 		// work time.
-		deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+		deps.startLambda = func(handler any, options ...lambda.Option) {
 			if h, ok := handler.(func(context.Context) error); ok {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
@@ -614,7 +622,7 @@ func TestRunWorkerInternal_PerInvocationLifecycle(t *testing.T) {
 		dialCount++
 		return c, nil
 	}
-	deps.startLambda = func(handler interface{}, options ...lambda.Option) {
+	deps.startLambda = func(handler any, options ...lambda.Option) {
 		if h, ok := handler.(func(context.Context) error); ok {
 			// Invoke handler multiple times to simulate sequential Lambda invocations.
 			_ = h(testInvocationContext())
@@ -636,4 +644,25 @@ func TestRunWorkerInternal_PerInvocationLifecycle(t *testing.T) {
 	assert.Equal(t, 3, dialCount, "client.Dial should be called once per invocation")
 	w.AssertExpectations(t)
 	c.AssertExpectations(t)
+}
+
+func TestDefaultLoadConfig_SecretsManagerExtension(t *testing.T) {
+	t.Setenv("TEMPORAL_CONFIG_FILE", filepath.Join(t.TempDir(), "temporal.toml"))
+	t.Setenv("TEMPORAL_API_KEY", "")
+	t.Setenv("TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_ID", "")
+
+	opts, err := defaultDeps().loadConfig()
+	require.NoError(t, err)
+	assert.Empty(t, opts.Plugins)
+
+	// Secrets aren't fetched until a client is created, so loading needs no AWS access
+	t.Setenv("TEMPORAL_EXT_AWS_SECRETS_MANAGER_API_KEY_ID", "my-api-key-secret")
+	opts, err = defaultDeps().loadConfig()
+	require.NoError(t, err)
+	require.Len(t, opts.Plugins, 1)
+	assert.Equal(t, "go.temporal.io/sdk/contrib/aws/secretsmanager", opts.Plugins[0].Name())
+
+	t.Setenv("TEMPORAL_API_KEY", "my-api-key")
+	_, err = defaultDeps().loadConfig()
+	require.ErrorContains(t, err, "API key secret ID cannot be set with an API key")
 }

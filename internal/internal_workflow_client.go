@@ -58,6 +58,7 @@ const (
 	defaultGetHistoryTimeout       = 65 * time.Second
 	defaultGetSystemInfoTimeout    = 5 * time.Second
 	pollUpdateTimeout              = 60 * time.Second
+	pollTimeSkippingTimeout        = 60 * time.Second
 	maxListArchivedWorkflowTimeout = 3 * time.Minute
 )
 
@@ -72,11 +73,12 @@ type (
 		metricsHandler           metrics.Handler
 		identity                 string
 		dataConverter            converter.DataConverter
+		headerCodec              converter.PayloadCodec
 		failureConverter         converter.FailureConverter
 		contextPropagators       []ContextPropagator
 		workerPlugins            []WorkerPlugin
 		workerInterceptors       []WorkerInterceptor
-		clientPluginNames        []string
+		clientPlugins            []ClientPlugin
 		interceptor              ClientOutboundInterceptor
 		excludeInternalFromRetry *atomic.Bool
 		capabilities             *workflowservice.GetSystemInfoResponse_Capabilities
@@ -85,6 +87,7 @@ type (
 		namespaceDataLock        sync.RWMutex
 		eagerDispatcher          *eagerWorkflowDispatcher
 		getSystemInfoTimeout     time.Duration
+		rpcTimeout               time.Duration
 		workerHeartbeatInterval  time.Duration
 		workerGroupingKey        string
 		sdkName                  string
@@ -99,10 +102,11 @@ type (
 		payloadWarningLimits payloadLimits
 	}
 
-	// namespaceData holds cached namespace capabilities and limits.
+	// namespaceData caches DescribeNamespace fields needed when workers start.
 	namespaceData struct {
-		capabilities *namespacepb.NamespaceInfo_Capabilities
-		limits       *namespacepb.NamespaceInfo_Limits
+		capabilities     *namespacepb.NamespaceInfo_Capabilities
+		limits           *namespacepb.NamespaceInfo_Limits
+		pollerGroupsInfo *taskqueuepb.PollerGroupsInfo
 	}
 
 	// namespaceClient is the client for managing namespaces.
@@ -112,6 +116,7 @@ type (
 		metricsHandler   metrics.Handler
 		logger           log.Logger
 		identity         string
+		rpcTimeout       time.Duration
 	}
 
 	// WorkflowRun represents a started non child workflow
@@ -123,6 +128,11 @@ type (
 		// empty string if no such run. Note, this value may change after Get is
 		// called if there was a later run for this run.
 		GetRunID() string
+
+		// GetFirstExecutionRunID returns the run ID of the first execution in the
+		// workflow execution chain. The value may be empty if the server did not
+		// return it, such as when using GetWorkflow or an older server version.
+		GetFirstExecutionRunID() string
 
 		// Get will fill the workflow execution result to valuePtr, if workflow
 		// execution is a success, or return corresponding error. If valuePtr is
@@ -141,7 +151,7 @@ type (
 		// Note, values should not be reused for extraction here because merging on
 		// top of existing values may result in unexpected behavior similar to
 		// json.Unmarshal.
-		Get(ctx context.Context, valuePtr interface{}) error
+		Get(ctx context.Context, valuePtr any) error
 
 		// GetWithOptions will fill the workflow execution result to valuePtr, if
 		// workflow execution is a success, or return corresponding error. If
@@ -152,7 +162,7 @@ type (
 		// Note, values should not be reused for extraction here because merging on
 		// top of existing values may result in unexpected behavior similar to
 		// json.Unmarshal.
-		GetWithOptions(ctx context.Context, valuePtr interface{}, options WorkflowRunGetOptions) error
+		GetWithOptions(ctx context.Context, valuePtr any, options WorkflowRunGetOptions) error
 	}
 
 	// WorkflowRunGetOptions are options for WorkflowRun.GetWithOptions.
@@ -167,11 +177,17 @@ type (
 
 	// workflowRunImpl is an implementation of WorkflowRun
 	workflowRunImpl struct {
-		workflowType          string
-		workflowID            string
-		firstRunID            string
-		currentRunID          func() string
-		iterFn                func(ctx context.Context, runID string) HistoryEventIterator
+		workflowType        string
+		workflowID          string
+		firstExecutionRunID string
+		currentRunID        func() string
+		// resultRunID supplies the result interceptor's target without resolving currentRunID.
+		resultRunID string
+		client      *WorkflowClient
+		// iterFn returns an iterator over the close event of runID. onSerializationContext is called
+		// while fetching history whenever the server returns the run's propagated Nexus serialization
+		// context, which only Nexus-started workflows have. GetWithOptions uses it to decode the close event.
+		iterFn                func(ctx context.Context, runID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator
 		dataConverter         converter.DataConverter
 		failureConverter      converter.FailureConverter
 		registry              *registry
@@ -226,7 +242,7 @@ type (
 // subjected to change in the future.
 //
 // NOTE: the context.Context should have a fairly large timeout, since workflow execution may take a while to be finished
-func (wc *WorkflowClient) ExecuteWorkflow(ctx context.Context, options StartWorkflowOptions, workflow interface{}, args ...interface{}) (WorkflowRun, error) {
+func (wc *WorkflowClient) ExecuteWorkflow(ctx context.Context, options StartWorkflowOptions, workflow any, args ...any) (WorkflowRun, error) {
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return nil, err
 	}
@@ -248,11 +264,18 @@ func (wc *WorkflowClient) ExecuteWorkflow(ctx context.Context, options StartWork
 // The current timeout resolution implementation is in seconds and uses math.Ceil(d.Seconds()) as the duration. But is
 // subjected to change in the future.
 func (wc *WorkflowClient) GetWorkflow(ctx context.Context, workflowID string, runID string) WorkflowRun {
+	return wc.interceptor.GetWorkflowRun(ctx, &ClientGetWorkflowRunInput{
+		WorkflowID: workflowID,
+		RunID:      runID,
+	})
+}
+
+func (wc *WorkflowClient) getWorkflow(ctx context.Context, workflowID string, runID string) WorkflowRun {
 	// We intentionally don't "ensureIntialized" here because there is no direct
 	// error return path. Rather we let GetWorkflowHistory do it.
 
-	iterFn := func(fnCtx context.Context, fnRunID string) HistoryEventIterator {
-		return wc.GetWorkflowHistory(fnCtx, workflowID, fnRunID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT)
+	iterFn := func(fnCtx context.Context, fnRunID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator {
+		return wc.getWorkflowHistory(fnCtx, workflowID, fnRunID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, wc.metricsHandler, onSerializationContext)
 	}
 
 	// The ID may not actually have been set - if not, we have to (lazily) ask the server for info about the workflow
@@ -283,18 +306,19 @@ func (wc *WorkflowClient) GetWorkflow(ctx context.Context, workflowID string, ru
 	}
 	return &workflowRunImpl{
 		workflowID:            workflowID,
-		firstRunID:            runID,
 		currentRunID:          currentRunID,
+		resultRunID:           runID,
+		client:                wc,
 		iterFn:                iterFn,
 		dataConverter:         converter.WithDataConverterSerializationContext(wc.dataConverter, gwCtx),
 		failureConverter:      converter.WithFailureConverterSerializationContext(wc.failureConverter, gwCtx),
 		registry:              wc.registry,
-		inboundPayloadVisitor: extstore.NewExternalRetrievalVisitor(wc.storageParams),
+		inboundPayloadVisitor: wc.newInboundPayloadVisitor(),
 	}
 }
 
 // SignalWorkflow signals a workflow in execution.
-func (wc *WorkflowClient) SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg interface{}) error {
+func (wc *WorkflowClient) SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg any) error {
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return err
 	}
@@ -312,8 +336,8 @@ func (wc *WorkflowClient) SignalWorkflow(ctx context.Context, workflowID string,
 
 // SignalWithStartWorkflow sends a signal to a running workflow.
 // If the workflow is not running or not found, it starts the workflow and then sends the signal in transaction.
-func (wc *WorkflowClient) SignalWithStartWorkflow(ctx context.Context, workflowID string, signalName string, signalArg interface{},
-	options StartWorkflowOptions, workflowFunc interface{}, workflowArgs ...interface{},
+func (wc *WorkflowClient) SignalWithStartWorkflow(ctx context.Context, workflowID string, signalName string, signalArg any,
+	options StartWorkflowOptions, workflowFunc any, workflowArgs ...any,
 ) (WorkflowRun, error) {
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return nil, err
@@ -335,7 +359,7 @@ func (wc *WorkflowClient) SignalWithStartWorkflow(ctx context.Context, workflowI
 	if err := validateFunctionArgs(workflowFunc, workflowArgs, true); err != nil {
 		return nil, err
 	}
-	workflowType, err := getWorkflowFunctionName(wc.registry, workflowFunc)
+	workflowType, err := GetWorkflowFunctionName(wc.registry, workflowFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -353,8 +377,8 @@ func (wc *WorkflowClient) SignalWithStartWorkflow(ctx context.Context, workflowI
 	})
 }
 
-func (wc *WorkflowClient) NewWithStartWorkflowOperation(options StartWorkflowOptions, workflow interface{}, args ...interface{}) WithStartWorkflowOperation {
-	op := &withStartWorkflowOperationImpl{doneCh: make(chan struct{})}
+func (wc *WorkflowClient) NewWithStartWorkflowOperation(options StartWorkflowOptions, workflow any, args ...any) WithStartWorkflowOperation {
+	op := &withStartWorkflowOperationImpl{doneCh: make(chan struct{}), idGenerated: options.ID == ""}
 	if options.WorkflowIDConflictPolicy == enumspb.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED {
 		op.err = errors.New("WorkflowIDConflictPolicy must be set in StartWorkflowOptions for update-with-start")
 		return op
@@ -394,7 +418,7 @@ func (wc *WorkflowClient) CancelWorkflowWithOptions(ctx context.Context, options
 // TerminateWorkflow terminates a workflow execution.
 // workflowID is required, other parameters are optional.
 // If runID is omit, it will terminate currently running workflow (if there is one) based on the workflowID.
-func (wc *WorkflowClient) TerminateWorkflow(ctx context.Context, workflowID string, runID string, reason string, details ...interface{}) error {
+func (wc *WorkflowClient) TerminateWorkflow(ctx context.Context, workflowID string, runID string, reason string, details ...any) error {
 	return wc.TerminateWorkflowWithOptions(ctx, TerminateWorkflowOptions{
 		WorkflowID: workflowID,
 		RunID:      runID,
@@ -426,7 +450,12 @@ func (wc *WorkflowClient) GetWorkflowHistory(
 	isLongPoll bool,
 	filterType enumspb.HistoryEventFilterType,
 ) HistoryEventIterator {
-	return wc.getWorkflowHistory(ctx, workflowID, runID, isLongPoll, filterType, wc.metricsHandler)
+	return wc.interceptor.GetWorkflowHistory(ctx, &ClientGetWorkflowHistoryInput{
+		WorkflowID: workflowID,
+		RunID:      runID,
+		IsLongPoll: isLongPoll,
+		FilterType: filterType,
+	}).Iterator
 }
 
 func (wc *WorkflowClient) getWorkflowHistory(
@@ -436,6 +465,7 @@ func (wc *WorkflowClient) getWorkflowHistory(
 	isLongPoll bool,
 	filterType enumspb.HistoryEventFilterType,
 	rpcMetricsHandler metrics.Handler,
+	onSerializationContext func(converter.NexusSerializationContext),
 ) HistoryEventIterator {
 	namespace := wc.namespace
 	paginate := func(nextToken []byte) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
@@ -459,6 +489,11 @@ func (wc *WorkflowClient) getWorkflowHistory(
 			if err != nil {
 				return nil, err
 			}
+			if onSerializationContext != nil {
+				if propagated := response.GetPropagatedNexusSerializationContext(); propagated != nil {
+					onSerializationContext(nexusSerializationContextFromProto(propagated))
+				}
+			}
 			if isLongPoll && len(response.History.Events) == 0 && len(response.NextPageToken) != 0 {
 				request.NextPageToken = response.NextPageToken
 				continue Loop
@@ -480,7 +515,7 @@ func (wc *WorkflowClient) getWorkflowExecutionHistory(ctx context.Context, rpcMe
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler), grpcLongPoll(isLongPoll), defaultGrpcRetryParameters(ctx), func(builder *grpcContextBuilder) {
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, grpcMetricsHandler(rpcMetricsHandler), grpcLongPoll(isLongPoll), defaultGrpcRetryParameters(ctx), func(builder *grpcContextBuilder) {
 		if isLongPoll {
 			builder.Timeout = defaultGetHistoryTimeout
 		}
@@ -507,7 +542,7 @@ func (wc *WorkflowClient) getWorkflowExecutionHistory(ctx context.Context, rpcMe
 // should be called when that activity is completed with the actual result and error. If err is nil, activity task
 // completed event will be reported; if err is CanceledError, activity task canceled event will be reported; otherwise,
 // activity task failed event will be reported.
-func (wc *WorkflowClient) CompleteActivity(ctx context.Context, taskToken []byte, result interface{}, err error) error {
+func (wc *WorkflowClient) CompleteActivity(ctx context.Context, taskToken []byte, result any, err error) error {
 	return wc.CompleteActivityWithOptions(ctx, CompleteActivityOptions{
 		TaskToken: taskToken,
 		Result:    result,
@@ -533,8 +568,12 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 		TaskQueue:    opts.TaskQueue,
 		IsLocal:      false, // async completion is only for non-local activities
 	}
-	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), actCtx)
-	failureConverter := converter.WithFailureConverterSerializationContext(wc.failureConverter, actCtx)
+	var serializationContext converter.SerializationContext = actCtx
+	if opts.NexusSerializationContext != nil {
+		serializationContext = *opts.NexusSerializationContext
+	}
+	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), serializationContext)
+	failureConverter := converter.WithFailureConverterSerializationContext(wc.failureConverter, serializationContext)
 	var data *commonpb.Payloads
 	if opts.Result != nil {
 		var err0 error
@@ -547,24 +586,30 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 	// We do allow canceled error to be passed here
 	cancelAllowed := true
 	request := convertActivityResultToRespondRequest(wc.identity, opts.TaskToken,
-		data, opts.Err, dataConverter, failureConverter, wc.namespace, cancelAllowed, nil, nil, nil)
+		data, opts.Err, dataConverter, failureConverter, wc.namespace, cancelAllowed, nil, nil, nil,
+		opts.WorkflowID, "")
 	if msg, ok := request.(proto.Message); ok {
-		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
-			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
-			WorkflowID:   opts.WorkflowID,
-			WorkflowType: opts.WorkflowType,
-		})
+		// A task token alone doesn't identify the activity, so the result is left
+		// untargeted unless the caller names the workflow.
+		storeCtx := ctx
+		if opts.WorkflowID != "" {
+			storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+				Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+				WorkflowID:   opts.WorkflowID,
+				WorkflowType: opts.WorkflowType,
+			})
+		}
 		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
 			return err
 		}
 	}
-	return reportActivityComplete(ctx, wc.workflowService, request, wc.metricsHandler)
+	return reportActivityComplete(ctx, wc.workflowService, request, wc.metricsHandler, wc.rpcTimeout)
 }
 
 // CompleteActivityByID reports workflow activity completed. Similar to CompleteActivity
 // It takes namespace name, workflowID, runID, activityID as arguments.
 func (wc *WorkflowClient) CompleteActivityByID(ctx context.Context, namespace, workflowID, runID, activityID string,
-	result interface{}, err error,
+	result any, err error,
 ) error {
 	return wc.CompleteActivityByIDWithOptions(ctx, CompleteActivityByIDOptions{
 		Namespace:  namespace,
@@ -620,12 +665,12 @@ func (wc *WorkflowClient) CompleteActivityByIDWithOptions(ctx context.Context, o
 			return err
 		}
 	}
-	return reportActivityCompleteByID(ctx, wc.workflowService, request, wc.metricsHandler)
+	return reportActivityCompleteByID(ctx, wc.workflowService, request, wc.metricsHandler, wc.rpcTimeout)
 }
 
 // CompleteActivityByActivityID reports standalone activity completed. Similar to CompleteActivity
 func (wc *WorkflowClient) CompleteActivityByActivityID(ctx context.Context, namespace, activityID, activityRunID string,
-	result interface{}, err error,
+	result any, err error,
 ) error {
 	return wc.CompleteActivityByActivityIDWithOptions(ctx, CompleteActivityByActivityIDOptions{
 		Namespace:     namespace,
@@ -650,8 +695,12 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 		TaskQueue:    opts.TaskQueue,
 		IsLocal:      false, // async completion is only for non-local activities
 	}
-	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), actCtx)
-	failureConverter := converter.WithFailureConverterSerializationContext(wc.failureConverter, actCtx)
+	var serializationContext converter.SerializationContext = actCtx
+	if opts.NexusSerializationContext != nil {
+		serializationContext = *opts.NexusSerializationContext
+	}
+	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), serializationContext)
+	failureConverter := converter.WithFailureConverterSerializationContext(wc.failureConverter, serializationContext)
 	var data *commonpb.Payloads
 	if opts.Result != nil {
 		var err0 error
@@ -676,11 +725,11 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 			return err
 		}
 	}
-	return reportActivityCompleteByID(ctx, wc.workflowService, request, wc.metricsHandler)
+	return reportActivityCompleteByID(ctx, wc.workflowService, request, wc.metricsHandler, wc.rpcTimeout)
 }
 
 // RecordActivityHeartbeat records heartbeat for an activity.
-func (wc *WorkflowClient) RecordActivityHeartbeat(ctx context.Context, taskToken []byte, details ...interface{}) error {
+func (wc *WorkflowClient) RecordActivityHeartbeat(ctx context.Context, taskToken []byte, details ...any) error {
 	return wc.RecordActivityHeartbeatWithOptions(ctx, RecordActivityHeartbeatOptions{
 		TaskToken: taskToken,
 		Details:   details,
@@ -701,26 +750,41 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		TaskQueue:    opts.TaskQueue,
 		IsLocal:      false, // async heartbeat is only for non-local activities
 	}
-	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), actCtx)
+	var serializationContext converter.SerializationContext = actCtx
+	if opts.NexusSerializationContext != nil {
+		serializationContext = *opts.NexusSerializationContext
+	}
+	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), serializationContext)
 	data, err := encodeArgs(dataConverter, opts.Details)
 	if err != nil {
 		return err
 	}
 	request := &workflowservice.RecordActivityTaskHeartbeatRequest{
-		TaskToken: opts.TaskToken,
-		Details:   data,
-		Identity:  wc.identity,
-		Namespace: cmp.Or(opts.Namespace, wc.namespace),
+		TaskToken:  opts.TaskToken,
+		Details:    data,
+		Identity:   wc.identity,
+		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
+		ResourceId: getWorkflowResourceId(opts.WorkflowID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
+	// A task token alone doesn't identify the activity, so the details are left
+	// untargeted unless the caller names the workflow.
+	storeCtx := ctx
+	if opts.WorkflowID != "" {
+		storeCtx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
+			WorkflowID:   opts.WorkflowID,
+			WorkflowType: opts.WorkflowType,
+		})
+	}
+	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
 		return err
 	}
-	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request)
+	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request, wc.rpcTimeout)
 }
 
 // RecordActivityHeartbeatByID records heartbeat for an activity.
 func (wc *WorkflowClient) RecordActivityHeartbeatByID(ctx context.Context,
-	namespace, workflowID, runID, activityID string, details ...interface{},
+	namespace, workflowID, runID, activityID string, details ...any,
 ) error {
 	return wc.RecordActivityHeartbeatByIDWithOptions(ctx, RecordActivityHeartbeatByIDOptions{
 		Namespace:  namespace,
@@ -757,11 +821,26 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 		ActivityId: opts.ActivityID,
 		Details:    data,
 		Identity:   wc.identity,
+		ResourceId: getActivityResourceId(opts.WorkflowID, opts.ActivityID),
 	}
-	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
+	var storageTarget extstore.StorageDriverTargetInfo = extstore.StorageDriverWorkflowInfo{
+		Namespace:    byIDRequest.Namespace,
+		WorkflowID:   opts.WorkflowID,
+		RunID:        opts.RunID,
+		WorkflowType: opts.WorkflowType,
+	}
+	if opts.WorkflowID == "" {
+		storageTarget = extstore.StorageDriverActivityInfo{
+			Namespace:    byIDRequest.Namespace,
+			ActivityID:   opts.ActivityID,
+			RunID:        opts.RunID,
+			ActivityType: opts.ActivityType,
+		}
+	}
+	if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, storageTarget), wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
 		return err
 	}
-	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest)
+	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest, wc.rpcTimeout)
 }
 
 // ListClosedWorkflow gets closed workflow executions based on request filters
@@ -778,7 +857,7 @@ func (wc *WorkflowClient) ListClosedWorkflow(ctx context.Context, request *workf
 	if request.GetNamespace() == "" {
 		request.Namespace = wc.namespace
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.ListClosedWorkflowExecutions(grpcCtx, request)
 	if err != nil {
@@ -801,7 +880,7 @@ func (wc *WorkflowClient) ListOpenWorkflow(ctx context.Context, request *workflo
 	if request.GetNamespace() == "" {
 		request.Namespace = wc.namespace
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.ListOpenWorkflowExecutions(grpcCtx, request)
 	if err != nil {
@@ -819,7 +898,7 @@ func (wc *WorkflowClient) ListWorkflow(ctx context.Context, request *workflowser
 	if request.GetNamespace() == "" {
 		request.Namespace = wc.namespace
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.ListWorkflowExecutions(grpcCtx, request)
 	if err != nil {
@@ -849,7 +928,7 @@ func (wc *WorkflowClient) ListArchivedWorkflow(ctx context.Context, request *wor
 			}
 		}
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(timeout), defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, grpcTimeout(timeout), defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.ListArchivedWorkflowExecutions(grpcCtx, request)
 	if err != nil {
@@ -869,7 +948,7 @@ func (wc *WorkflowClient) ScanWorkflow(ctx context.Context, request *workflowser
 	if request.GetNamespace() == "" {
 		request.Namespace = wc.namespace
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	//lint:ignore SA1019 the server API was deprecated.
 	response, err := wc.workflowService.ScanWorkflowExecutions(grpcCtx, request)
@@ -888,7 +967,7 @@ func (wc *WorkflowClient) CountWorkflow(ctx context.Context, request *workflowse
 	if request.GetNamespace() == "" {
 		request.Namespace = wc.namespace
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.CountWorkflowExecutions(grpcCtx, request)
 	if err != nil {
@@ -903,7 +982,7 @@ func (wc *WorkflowClient) GetSearchAttributes(ctx context.Context) (*workflowser
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.GetSearchAttributes(grpcCtx, &workflowservice.GetSearchAttributesRequest{})
 	if err != nil {
@@ -918,6 +997,8 @@ func (wc *WorkflowClient) GetSearchAttributes(ctx context.Context) (*workflowser
 //   - serviceerror.Internal
 //   - serviceerror.Unavailable
 //   - serviceerror.NotFound
+//
+// Deprecated: Use DescribeWorkflow and its response's RawResponse field instead.
 func (wc *WorkflowClient) DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return nil, err
@@ -930,7 +1011,7 @@ func (wc *WorkflowClient) DescribeWorkflowExecution(ctx context.Context, workflo
 			RunId:      runID,
 		},
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := wc.workflowService.DescribeWorkflowExecution(grpcCtx, request)
 	if err != nil {
@@ -969,7 +1050,7 @@ func (wc *WorkflowClient) DescribeWorkflow(ctx context.Context, workflowID, runI
 //   - serviceerror.Unavailable
 //   - serviceerror.NotFound
 //   - serviceerror.QueryFailed
-func (wc *WorkflowClient) QueryWorkflow(ctx context.Context, workflowID string, runID string, queryType string, args ...interface{}) (converter.EncodedValue, error) {
+func (wc *WorkflowClient) QueryWorkflow(ctx context.Context, workflowID string, runID string, queryType string, args ...any) (converter.EncodedValue, error) {
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return nil, err
 	}
@@ -1007,7 +1088,7 @@ type UpdateWorkflowOptions struct {
 
 	// Args is an optional field used to identify the arguments passed to the
 	// update.
-	Args []interface{}
+	Args []any
 
 	// WaitForStage is a required field which specifies which stage to wait until returning.
 	// See https://docs.temporal.io/develop/go/message-passing#send-update-from-client for more details.
@@ -1083,7 +1164,7 @@ type WorkflowUpdateHandle interface {
 	UpdateID() string
 
 	// Get blocks on the outcome of the update.
-	Get(ctx context.Context, valuePtr interface{}) error
+	Get(ctx context.Context, valuePtr any) error
 }
 
 // GetWorkflowUpdateHandleOptions encapsulates the parameters needed to unambiguously
@@ -1144,7 +1225,7 @@ type QueryWorkflowWithOptionsRequest struct {
 	QueryType string
 
 	// Args is an optional field used to identify the arguments passed to the query.
-	Args []interface{}
+	Args []any
 
 	// QueryRejectCondition is an optional field used to reject queries based on workflow state.
 	// QUERY_REJECT_CONDITION_NONE indicates that query should not be rejected.
@@ -1200,6 +1281,8 @@ type WorkflowExecutionMetadata struct {
 // WorkflowExecutionDescription defines the response to DescribeWorkflow.
 type WorkflowExecutionDescription struct {
 	WorkflowExecutionMetadata
+	// Raw server response this struct was built from.
+	RawResponse           *workflowservice.DescribeWorkflowExecutionResponse
 	dc                    converter.DataConverter
 	inboundPayloadVisitor PayloadVisitor
 	staticSummaryPayload  *commonpb.Payload
@@ -1256,7 +1339,7 @@ func (w *WorkflowExecutionDescription) GetStaticDetails() (string, error) {
 // Returns ErrNoData if the memo is nil or the key is not present.
 //
 // NOTE: Experimental
-func (w *WorkflowExecutionDescription) GetMemoValue(key string, valuePtr interface{}) error {
+func (w *WorkflowExecutionDescription) GetMemoValue(key string, valuePtr any) error {
 	if w.Memo == nil {
 		return ErrNoData
 	}
@@ -1285,7 +1368,13 @@ func (wc *WorkflowClient) QueryWorkflowWithOptions(ctx context.Context, request 
 	}
 
 	// Set header before interceptor run
-	ctx, err := contextWithHeaderPropagated(ctx, request.Header, wc.contextPropagators)
+	ctx = contextWithNewHeader(ctx)
+	header := request.Header
+	if header != nil {
+		header = proto.Clone(header).(*commonpb.Header)
+	}
+	ctx, err := contextWithHeaderPropagated(ctx, header, wc.contextPropagators,
+		wc.workflowHeaderCodec(request.WorkflowID))
 	if err != nil {
 		return nil, err
 	}
@@ -1332,7 +1421,7 @@ func (wc *WorkflowClient) DescribeTaskQueue(ctx context.Context, taskQueue strin
 		TaskQueueType: taskQueueType,
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.DescribeTaskQueue(grpcCtx, request)
 	if err != nil {
@@ -1354,7 +1443,7 @@ func (wc *WorkflowClient) ResetWorkflowExecution(ctx context.Context, request *w
 		request.RequestId = uuid.NewString()
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.ResetWorkflowExecution(grpcCtx, request)
 	if err != nil {
@@ -1378,7 +1467,7 @@ func (wc *WorkflowClient) UpdateWorkerBuildIdCompatibility(ctx context.Context, 
 	}
 	request.Namespace = wc.namespace
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	_, err = wc.workflowService.UpdateWorkerBuildIdCompatibility(grpcCtx, request)
 	return err
@@ -1393,7 +1482,7 @@ func (wc *WorkflowClient) GetWorkerBuildIdCompatibility(ctx context.Context, opt
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.GetWorkerBuildIdCompatibilityRequest{
@@ -1415,7 +1504,7 @@ func (wc *WorkflowClient) GetWorkerTaskReachability(ctx context.Context, options
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.GetWorkerTaskReachabilityRequest{
@@ -1442,7 +1531,7 @@ func (wc *WorkflowClient) UpdateWorkflowExecutionOptions(ctx context.Context, re
 		return WorkflowExecutionOptions{}, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	requestMsg, err := request.validateAndConvertToProto(wc.namespace)
@@ -1474,7 +1563,7 @@ func (wc *WorkflowClient) DescribeTaskQueueEnhanced(ctx context.Context, options
 		return TaskQueueDescription{}, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.DescribeTaskQueue(grpcCtx, request)
 	if err != nil {
@@ -1503,7 +1592,7 @@ func (wc *WorkflowClient) UpdateWorkerVersioningRules(ctx context.Context, optio
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.UpdateWorkerVersioningRules(grpcCtx, request)
 	if err != nil {
@@ -1523,7 +1612,7 @@ func (wc *WorkflowClient) GetWorkerVersioningRules(ctx context.Context, options 
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	resp, err := wc.workflowService.GetWorkerVersioningRules(grpcCtx, request)
@@ -1659,7 +1748,7 @@ func (wc *WorkflowClient) loadCapabilities(ctx context.Context) (*workflowservic
 	}
 
 	// Fetch the capabilities
-	grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(wc.getSystemInfoTimeout))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, grpcTimeout(wc.getSystemInfoTimeout))
 	defer cancel()
 	resp, err := wc.workflowService.GetSystemInfo(grpcCtx, &workflowservice.GetSystemInfoRequest{})
 	if err != nil && !isUnknownMethodUnimplemented(err) {
@@ -1700,7 +1789,7 @@ func (wc *WorkflowClient) loadNamespaceData(metricsHandler metrics.Handler) (nam
 		return *cached, nil
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(metricsHandler), defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, grpcMetricsHandler(metricsHandler), defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.DescribeNamespace(grpcCtx, &workflowservice.DescribeNamespaceRequest{Namespace: wc.namespace})
 	var unimplemented *serviceerror.Unimplemented
@@ -1711,6 +1800,7 @@ func (wc *WorkflowClient) loadNamespaceData(metricsHandler metrics.Handler) (nam
 	if resp != nil {
 		data.capabilities = resp.GetNamespaceInfo().GetCapabilities()
 		data.limits = resp.GetNamespaceInfo().GetLimits()
+		data.pollerGroupsInfo = resp.GetPollerGroupsInfo()
 	}
 	if data.capabilities == nil {
 		data.capabilities = &namespacepb.NamespaceInfo_Capabilities{}
@@ -1734,8 +1824,7 @@ func (wc *WorkflowClient) ensureInitialized(ctx context.Context) error {
 // ScheduleClient implements Client.ScheduleClient.
 func (wc *WorkflowClient) ScheduleClient() ScheduleClient {
 	return &scheduleClient{
-		workflowClient:         wc,
-		outboundPayloadVisitor: wc.newOutboundPayloadVisitor(),
+		workflowClient: wc,
 	}
 }
 
@@ -1758,7 +1847,7 @@ func (wc *WorkflowClient) recordWorkerHeartbeat(ctx context.Context, request *wo
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := wc.workflowService.RecordWorkerHeartbeat(grpcCtx, request)
 	if err != nil {
@@ -1792,12 +1881,21 @@ func (wc *WorkflowClient) Close() {
 	}
 }
 
+func (wc *WorkflowClient) newInboundPayloadVisitor() PayloadVisitor {
+	return extstore.NewExternalRetrievalVisitor(wc.storageParams.WithLogger(wc.logger))
+}
+
 func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
+	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(), wc.newPayloadLimitsCheckVisitor())
+}
+
+func (wc *WorkflowClient) newStoragePayloadVisitor() PayloadVisitor {
+	return extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger))
+}
+
+func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
 	payloadLimitVisitor, _ := newPayloadLimitsVisitor(wc.payloadWarningLimits, wc.logger)
-	return newCompositePayloadVisitor(
-		extstore.NewExternalStorageVisitor(wc.storageParams),
-		payloadLimitVisitor,
-	)
+	return payloadLimitVisitor
 }
 
 // Register a namespace with temporal server
@@ -1807,7 +1905,7 @@ func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
 //   - serviceerror.Internal
 //   - serviceerror.Unavailable
 func (nc *namespaceClient) Register(ctx context.Context, request *workflowservice.RegisterNamespaceRequest) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, nc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	var err error
 	_, err = nc.workflowService.RegisterNamespace(grpcCtx, request)
@@ -1828,7 +1926,7 @@ func (nc *namespaceClient) Describe(ctx context.Context, namespace string) (*wor
 		Namespace: namespace,
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, nc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := nc.workflowService.DescribeNamespace(grpcCtx, request)
 	if err != nil {
@@ -1844,7 +1942,7 @@ func (nc *namespaceClient) Describe(ctx context.Context, namespace string) (*wor
 //   - serviceerror.Internal
 //   - serviceerror.Unavailable
 func (nc *namespaceClient) Update(ctx context.Context, request *workflowservice.UpdateNamespaceRequest) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, nc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	_, err := nc.workflowService.UpdateNamespace(grpcCtx, request)
 	return err
@@ -1913,68 +2011,102 @@ func (workflowRun *workflowRunImpl) GetRunID() string {
 	return workflowRun.currentRunID()
 }
 
+func (workflowRun *workflowRunImpl) GetFirstExecutionRunID() string {
+	return workflowRun.firstExecutionRunID
+}
+
 func (workflowRun *workflowRunImpl) GetID() string {
 	return workflowRun.workflowID
 }
 
-func (workflowRun *workflowRunImpl) Get(ctx context.Context, valuePtr interface{}) error {
+func (workflowRun *workflowRunImpl) Get(ctx context.Context, valuePtr any) error {
 	return workflowRun.GetWithOptions(ctx, valuePtr, WorkflowRunGetOptions{})
 }
 
 func (workflowRun *workflowRunImpl) GetWithOptions(
 	ctx context.Context,
-	valuePtr interface{},
+	valuePtr any,
 	options WorkflowRunGetOptions,
 ) error {
-	iter := workflowRun.iterFn(ctx, workflowRun.currentRunID())
+	out, err := workflowRun.client.interceptor.GetWorkflowResult(ctx, &ClientGetWorkflowResultInput{
+		WorkflowID:  workflowRun.workflowID,
+		RunID:       workflowRun.resultRunID,
+		Options:     options,
+		workflowRun: workflowRun,
+	})
+	if err != nil {
+		return err
+	}
+	if out.Error != nil {
+		return out.Error
+	}
+	if valuePtr == nil || out.Result == nil {
+		return nil
+	}
+	if reflect.TypeOf(valuePtr).Kind() != reflect.Pointer {
+		return errors.New("value parameter is not a pointer")
+	}
+	return out.Result.Get(valuePtr)
+}
+
+func (workflowRun *workflowRunImpl) getResult(
+	ctx context.Context,
+	options WorkflowRunGetOptions,
+) (*ClientGetWorkflowResultOutput, error) {
+	var propagatedContext *converter.NexusSerializationContext
+	iter := workflowRun.iterFn(ctx, workflowRun.currentRunID(), func(context converter.NexusSerializationContext) {
+		propagatedContext = &context
+	})
 	if !iter.HasNext() {
 		panic("could not get last history event for workflow")
 	}
 	closeEvent, err := iter.Next()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := visitProtoPayloads(ctx, workflowRun.inboundPayloadVisitor, closeEvent, 0); err != nil {
-		return err
+		return nil, err
+	}
+	dataConverter := workflowRun.dataConverter
+	failureConverter := workflowRun.failureConverter
+	if propagatedContext != nil {
+		dataConverter = converter.WithDataConverterSerializationContext(dataConverter, *propagatedContext)
+		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, *propagatedContext)
 	}
 
 	switch closeEvent.GetEventType() {
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED:
 		attributes := closeEvent.GetWorkflowExecutionCompletedEventAttributes()
 		if !options.DisableFollowingRuns && attributes.NewExecutionRunId != "" {
-			return workflowRun.follow(ctx, valuePtr, attributes.NewExecutionRunId, options)
+			return workflowRun.follow(ctx, attributes.NewExecutionRunId, options)
 		}
-		if valuePtr == nil || attributes.Result == nil {
-			return nil
+		if attributes.Result == nil {
+			return &ClientGetWorkflowResultOutput{}, nil
 		}
-		rf := reflect.ValueOf(valuePtr)
-		if rf.Type().Kind() != reflect.Ptr {
-			return errors.New("value parameter is not a pointer")
-		}
-		return workflowRun.dataConverter.FromPayloads(attributes.Result, valuePtr)
+		return &ClientGetWorkflowResultOutput{Result: newEncodedValue(attributes.Result, dataConverter)}, nil
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED:
 		attributes := closeEvent.GetWorkflowExecutionFailedEventAttributes()
 		if !options.DisableFollowingRuns && attributes.NewExecutionRunId != "" {
-			return workflowRun.follow(ctx, valuePtr, attributes.NewExecutionRunId, options)
+			return workflowRun.follow(ctx, attributes.NewExecutionRunId, options)
 		}
-		err = workflowRun.failureConverter.FailureToError(attributes.GetFailure())
+		err = failureConverter.FailureToError(attributes.GetFailure())
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
 		attributes := closeEvent.GetWorkflowExecutionCanceledEventAttributes()
-		details := newEncodedValues(attributes.Details, workflowRun.dataConverter)
+		details := newEncodedValues(attributes.Details, dataConverter)
 		err = NewCanceledError(details)
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
 		err = newTerminatedError()
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT:
 		attributes := closeEvent.GetWorkflowExecutionTimedOutEventAttributes()
 		if !options.DisableFollowingRuns && attributes.NewExecutionRunId != "" {
-			return workflowRun.follow(ctx, valuePtr, attributes.NewExecutionRunId, options)
+			return workflowRun.follow(ctx, attributes.NewExecutionRunId, options)
 		}
 		err = NewTimeoutError("Workflow timeout", enumspb.TIMEOUT_TYPE_START_TO_CLOSE, nil)
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
 		attributes := closeEvent.GetWorkflowExecutionContinuedAsNewEventAttributes()
 		if !options.DisableFollowingRuns {
-			return workflowRun.follow(ctx, valuePtr, attributes.NewExecutionRunId, options)
+			return workflowRun.follow(ctx, attributes.NewExecutionRunId, options)
 		}
 		err := &ContinueAsNewError{
 			WorkflowType:  &WorkflowType{Name: attributes.GetWorkflowType().GetName()},
@@ -1988,9 +2120,9 @@ func (workflowRun *workflowRunImpl) GetWithOptions(
 		if attributes.WorkflowTaskTimeout != nil {
 			err.WorkflowTaskTimeout = attributes.WorkflowTaskTimeout.AsDuration()
 		}
-		return err
+		return &ClientGetWorkflowResultOutput{Error: err}, nil
 	default:
-		return fmt.Errorf("unexpected event type %s when handling workflow execution result", closeEvent.GetEventType())
+		return nil, fmt.Errorf("unexpected event type %s when handling workflow execution result", closeEvent.GetEventType())
 	}
 
 	err = NewWorkflowExecutionError(
@@ -1999,7 +2131,7 @@ func (workflowRun *workflowRunImpl) GetWithOptions(
 		workflowRun.workflowType,
 		err)
 
-	return err
+	return &ClientGetWorkflowResultOutput{Error: err}, nil
 }
 
 // follow is used by Get to follow a chain of executions linked by NewExecutionRunId, so that Get
@@ -2008,18 +2140,18 @@ func (workflowRun *workflowRunImpl) GetWithOptions(
 // policy or cron schedule).
 func (workflowRun *workflowRunImpl) follow(
 	ctx context.Context,
-	valuePtr interface{},
 	newRunID string,
 	options WorkflowRunGetOptions,
-) error {
+) (*ClientGetWorkflowResultOutput, error) {
 	workflowRun.currentRunID = func() string { return newRunID }
-	return workflowRun.GetWithOptions(ctx, valuePtr, options)
+	workflowRun.resultRunID = newRunID
+	return workflowRun.getResult(ctx, options)
 }
 
 // encodeMemoValue encodes a single memo value. useUserDC controls whether the user's data converter
 // is attempted first. Client-side callers should pass sdkFlagsAllowed[SDKFlagMemoUserDCEncode];
 // workflow-side callers should pass the result of TryUse(SDKFlagMemoUserDCEncode) for replay safety.
-func encodeMemoValue(value interface{}, dc converter.DataConverter, useUserDC bool) (*commonpb.Payload, error) {
+func encodeMemoValue(value any, dc converter.DataConverter, useUserDC bool) (*commonpb.Payload, error) {
 	if useUserDC {
 		payload, dcErr := dc.ToPayload(value)
 		if dcErr == nil {
@@ -2041,10 +2173,10 @@ func encodeMemoValue(value interface{}, dc converter.DataConverter, useUserDC bo
 	return payload, nil
 }
 
-// getWorkflowMemo encodes a memo map into a proto Memo. useUserDC controls whether the user's
+// GetWorkflowMemo encodes a memo map into a proto Memo. useUserDC controls whether the user's
 // data converter is attempted first. Client-side callers should pass sdkFlagsAllowed[SDKFlagMemoUserDCEncode];
 // workflow-side callers should pass the result of TryUse(SDKFlagMemoUserDCEncode) for replay safety.
-func getWorkflowMemo(input map[string]interface{}, dc converter.DataConverter, useUserDC bool) (*commonpb.Memo, error) {
+func GetWorkflowMemo(input map[string]any, dc converter.DataConverter, useUserDC bool) (*commonpb.Memo, error) {
 	if input == nil {
 		return nil, nil
 	}
@@ -2072,8 +2204,8 @@ type workflowClientInterceptor struct {
 
 func createStartWorkflowInput(
 	options StartWorkflowOptions,
-	workflow interface{},
-	args []interface{},
+	workflow any,
+	args []any,
 	registry *registry,
 ) (*ClientExecuteWorkflowInput, error) {
 	if options.ID == "" {
@@ -2082,7 +2214,7 @@ func createStartWorkflowInput(
 	if err := validateFunctionArgs(workflow, args, true); err != nil {
 		return nil, err
 	}
-	workflowType, err := getWorkflowFunctionName(registry, workflow)
+	workflowType, err := GetWorkflowFunctionName(registry, workflow)
 
 	if err != nil {
 		return nil, err
@@ -2123,48 +2255,50 @@ func (w *workflowClientInterceptor) createStartWorkflowRequest(
 		return nil, err
 	}
 
-	memo, err := getWorkflowMemo(in.Options.Memo, dataConverter, sdkFlagsAllowed[SDKFlagMemoUserDCEncode])
+	memo, err := GetWorkflowMemo(in.Options.Memo, dataConverter, sdkFlagsAllowed[SDKFlagMemoUserDCEncode])
 	if err != nil {
 		return nil, err
 	}
 
-	searchAttr, err := serializeSearchAttributes(in.Options.SearchAttributes, in.Options.TypedSearchAttributes)
+	searchAttr, err := SerializeSearchAttributes(in.Options.SearchAttributes, in.Options.TypedSearchAttributes)
 	if err != nil {
 		return nil, err
 	}
 
 	// get workflow headers from the context
-	header, err := headerPropagated(ctx, w.client.contextPropagators)
+	header, err := headerPropagated(ctx, w.client.contextPropagators, w.client.workflowHeaderCodec(workflowID))
 	if err != nil {
 		return nil, err
 	}
 
 	// run propagators to extract information about tracing and other stuff, store in headers field
 	startRequest := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:                w.client.namespace,
-		WorkflowId:               workflowID,
-		WorkflowType:             &commonpb.WorkflowType{Name: in.WorkflowType},
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: in.Options.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-		Input:                    input,
-		WorkflowExecutionTimeout: durationpb.New(executionTimeout),
-		WorkflowRunTimeout:       durationpb.New(runTimeout),
-		WorkflowTaskTimeout:      durationpb.New(workflowTaskTimeout),
-		Identity:                 w.client.identity,
-		WorkflowIdReusePolicy:    in.Options.WorkflowIDReusePolicy,
-		WorkflowIdConflictPolicy: in.Options.WorkflowIDConflictPolicy,
-		RetryPolicy:              convertToPBRetryPolicy(in.Options.RetryPolicy),
-		CronSchedule:             in.Options.CronSchedule,
-		Memo:                     memo,
-		SearchAttributes:         searchAttr,
-		Header:                   header,
-		CompletionCallbacks:      in.Options.callbacks,
-		Links:                    in.Options.links,
-		VersioningOverride:       versioningOverrideToProto(in.Options.VersioningOverride),
-		OnConflictOptions:        in.Options.onConflictOptions.ToProto(),
-		Priority:                 convertToPBPriority(in.Options.Priority),
+		Namespace:                           w.client.namespace,
+		WorkflowId:                          workflowID,
+		WorkflowType:                        &commonpb.WorkflowType{Name: in.WorkflowType},
+		TaskQueue:                           &taskqueuepb.TaskQueue{Name: in.Options.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Input:                               input,
+		WorkflowExecutionTimeout:            durationpb.New(executionTimeout),
+		WorkflowRunTimeout:                  durationpb.New(runTimeout),
+		WorkflowTaskTimeout:                 durationpb.New(workflowTaskTimeout),
+		Identity:                            w.client.identity,
+		WorkflowIdReusePolicy:               in.Options.WorkflowIDReusePolicy,
+		WorkflowIdConflictPolicy:            in.Options.WorkflowIDConflictPolicy,
+		RetryPolicy:                         ConvertToPBRetryPolicy(in.Options.RetryPolicy),
+		CronSchedule:                        in.Options.CronSchedule,
+		Memo:                                memo,
+		SearchAttributes:                    searchAttr,
+		Header:                              header,
+		CompletionCallbacks:                 in.Options.callbacks,
+		Links:                               in.Options.links,
+		VersioningOverride:                  VersioningOverrideToProto(in.Options.VersioningOverride),
+		OnConflictOptions:                   in.Options.onConflictOptions.ToProto(),
+		Priority:                            ConvertToPBPriority(in.Options.Priority),
+		PropagatedNexusSerializationContext: propagatedNexusSerializationContextFromGoContext(ctx),
+		TimeSkippingConfig:                  in.Options.TimeSkippingConfig.toProto(),
 	}
 
-	startRequest.UserMetadata, err = buildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
+	startRequest.UserMetadata, err = BuildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
 	if err != nil {
 		return nil, err
 	}
@@ -2206,12 +2340,12 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, grpcMetricsHandler(
 		w.client.metricsHandler.WithTags(metrics.RPCTags(in.WorkflowType, metrics.NoneTagValue, in.Options.TaskQueue))),
 		defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
-	var runID string
+	var runID, firstExecutionRunID string
 	response, err := w.client.workflowService.StartWorkflowExecution(grpcCtx, startRequest)
 
 	eagerWorkflowTask := response.GetEagerWorkflowTask()
@@ -2224,35 +2358,39 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 	// Allow already-started error
 	if e, ok := err.(*serviceerror.WorkflowExecutionAlreadyStarted); ok && !in.Options.WorkflowExecutionErrorWhenAlreadyStarted {
 		runID = e.RunId
+		firstExecutionRunID = e.FirstExecutionRunId
 	} else if err != nil {
 		return nil, err
 	} else {
-		runID = response.RunId
+		runID = response.GetRunId()
+		firstExecutionRunID = response.GetFirstExecutionRunId()
 	}
 
 	if responseInfo := in.Options.responseInfo; responseInfo != nil {
 		responseInfo.Link = response.GetLink()
 	}
 
-	iterFn := func(fnCtx context.Context, fnRunID string) HistoryEventIterator {
+	iterFn := func(fnCtx context.Context, fnRunID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator {
 		metricsHandler := w.client.metricsHandler.WithTags(metrics.RPCTags(in.WorkflowType,
 			metrics.NoneTagValue, in.Options.TaskQueue))
 		return w.client.getWorkflowHistory(fnCtx, workflowID, fnRunID, true,
-			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler)
+			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler, onSerializationContext)
 	}
 
-	wfCtx := converter.WorkflowSerializationContext{
+	serializationContext := serializationContextFor(converter.WorkflowSerializationContext{
 		Namespace:  w.client.namespace,
 		WorkflowID: workflowID,
-	}
+	}, startRequest.GetPropagatedNexusSerializationContext())
 	return &workflowRunImpl{
 		workflowType:          in.WorkflowType,
 		workflowID:            workflowID,
-		firstRunID:            runID,
+		firstExecutionRunID:   firstExecutionRunID,
 		currentRunID:          func() string { return runID },
+		resultRunID:           runID,
+		client:                w.client,
 		iterFn:                iterFn,
-		dataConverter:         converter.WithDataConverterSerializationContext(w.client.dataConverter, wfCtx),
-		failureConverter:      converter.WithFailureConverterSerializationContext(w.client.failureConverter, wfCtx),
+		dataConverter:         converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext),
+		failureConverter:      converter.WithFailureConverterSerializationContext(w.client.failureConverter, serializationContext),
 		registry:              w.client.registry,
 		inboundPayloadVisitor: w.inboundPayloadVisitor,
 	}, nil
@@ -2285,7 +2423,11 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 	}
 
 	// Create update request
-	updateReq, err := w.createUpdateWorkflowRequest(ctx, updateInput)
+	headerWorkflowID := updateInput.WorkflowID
+	if headerWorkflowID == "" {
+		headerWorkflowID = startReq.WorkflowId
+	}
+	updateReq, err := w.createUpdateWorkflowRequest(ctx, updateInput, w.client.workflowHeaderCodec(headerWorkflowID))
 	if err != nil {
 		return nil, err
 	}
@@ -2293,27 +2435,29 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 		updateReq.WorkflowExecution.WorkflowId = startReq.WorkflowId
 	}
 
-	iterFn := func(fnCtx context.Context, fnRunID string) HistoryEventIterator {
+	iterFn := func(fnCtx context.Context, fnRunID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator {
 		metricsHandler := w.client.metricsHandler.WithTags(metrics.RPCTags(startOp.input.WorkflowType,
 			metrics.NoneTagValue, startOp.input.Options.TaskQueue))
 		return w.client.getWorkflowHistory(fnCtx, startOp.input.Options.ID, fnRunID, true,
-			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler)
+			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler, onSerializationContext)
 	}
-	startWfCtx := converter.WorkflowSerializationContext{
+	startWfCtx := serializationContextFor(converter.WorkflowSerializationContext{
 		Namespace:  w.client.namespace,
 		WorkflowID: startOp.input.Options.ID,
-	}
+	}, startReq.GetPropagatedNexusSerializationContext())
 	onStart := func(startResp *workflowservice.StartWorkflowExecutionResponse) {
 		runID := startResp.RunId
 		startOp.set(&workflowRunImpl{
-			workflowType:     startOp.input.WorkflowType,
-			workflowID:       startOp.input.Options.ID,
-			firstRunID:       runID,
-			currentRunID:     func() string { return runID },
-			iterFn:           iterFn,
-			dataConverter:    converter.WithDataConverterSerializationContext(w.client.dataConverter, startWfCtx),
-			failureConverter: converter.WithFailureConverterSerializationContext(w.client.failureConverter, startWfCtx),
-			registry:         w.client.registry,
+			workflowType:        startOp.input.WorkflowType,
+			workflowID:          startOp.input.Options.ID,
+			firstExecutionRunID: startResp.GetFirstExecutionRunId(),
+			currentRunID:        func() string { return runID },
+			resultRunID:         runID,
+			client:              w.client,
+			iterFn:              iterFn,
+			dataConverter:       converter.WithDataConverterSerializationContext(w.client.dataConverter, startWfCtx),
+			failureConverter:    converter.WithFailureConverterSerializationContext(w.client.failureConverter, startWfCtx),
+			registry:            w.client.registry,
 		}, nil)
 	}
 
@@ -2323,6 +2467,10 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 	updateResp, err := w.updateWithStartWorkflow(ctx, startReq, updateReq, onStart, metricsHandler)
 	if err != nil {
 		return nil, err
+	}
+
+	if responseInfo := updateInput.responseInfo; responseInfo != nil {
+		responseInfo.Link = updateResp.GetLink()
 	}
 
 	handle, err := w.updateHandleFromResponse(ctx, updateReq.WaitPolicy.LifecycleStage, updateResp)
@@ -2359,6 +2507,7 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 			startOp,
 			updateOp,
 		},
+		ResourceId: getWorkflowResourceId(startRequest.WorkflowId),
 	}
 
 	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
@@ -2376,6 +2525,7 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 		multiResp, err := func() (*workflowservice.ExecuteMultiOperationResponse, error) {
 			grpcCtx, cancel := newGRPCContext(
 				ctx,
+				w.client.rpcTimeout,
 				grpcTimeout(pollUpdateTimeout),
 				grpcLongPoll(true),
 				grpcMetricsHandler(rpcMetricsHandler),
@@ -2468,6 +2618,9 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 		}
 	}
 	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, updateResp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 	return updateResp, nil
@@ -2485,7 +2638,7 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 	}
 
 	// get workflow headers from the context
-	header, err := headerPropagated(ctx, w.client.contextPropagators)
+	header, err := headerPropagated(ctx, w.client.contextPropagators, w.client.workflowHeaderCodec(in.WorkflowID))
 	if err != nil {
 		return err
 	}
@@ -2520,7 +2673,7 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 		return err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	response, err := w.client.workflowService.SignalWorkflowExecution(grpcCtx, request)
 	if err != nil {
@@ -2561,25 +2714,32 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		return nil, err
 	}
 
-	memo, err := getWorkflowMemo(in.Options.Memo, dataConverter, sdkFlagsAllowed[SDKFlagMemoUserDCEncode])
+	memo, err := GetWorkflowMemo(in.Options.Memo, dataConverter, sdkFlagsAllowed[SDKFlagMemoUserDCEncode])
 	if err != nil {
 		return nil, err
 	}
 
-	searchAttr, err := serializeSearchAttributes(in.Options.SearchAttributes, in.Options.TypedSearchAttributes)
+	searchAttr, err := SerializeSearchAttributes(in.Options.SearchAttributes, in.Options.TypedSearchAttributes)
 	if err != nil {
 		return nil, err
 	}
 
 	// get workflow headers from the context
-	header, err := headerPropagated(ctx, w.client.contextPropagators)
+	header, err := headerPropagated(ctx, w.client.contextPropagators, w.client.workflowHeaderCodec(in.Options.ID))
 	if err != nil {
 		return nil, err
 	}
 
+	// A signalWithStart issued through NexusClient.GetWorkflowClient reuses the operation's request
+	// ID so a retried Nexus task dedupes against the first attempt instead of signaling twice.
+	requestID, _ := ctx.Value(NexusOperationRequestIDKey).(string)
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+
 	signalWithStartRequest := &workflowservice.SignalWithStartWorkflowExecutionRequest{
 		Namespace:                w.client.namespace,
-		RequestId:                uuid.NewString(),
+		RequestId:                requestID,
 		WorkflowId:               in.Options.ID,
 		WorkflowType:             &commonpb.WorkflowType{Name: in.WorkflowType},
 		TaskQueue:                &taskqueuepb.TaskQueue{Name: in.Options.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -2590,15 +2750,16 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		SignalName:               in.SignalName,
 		SignalInput:              signalInput,
 		Identity:                 w.client.identity,
-		RetryPolicy:              convertToPBRetryPolicy(in.Options.RetryPolicy),
+		RetryPolicy:              ConvertToPBRetryPolicy(in.Options.RetryPolicy),
 		CronSchedule:             in.Options.CronSchedule,
 		Memo:                     memo,
 		SearchAttributes:         searchAttr,
 		WorkflowIdReusePolicy:    in.Options.WorkflowIDReusePolicy,
 		WorkflowIdConflictPolicy: in.Options.WorkflowIDConflictPolicy,
 		Header:                   header,
-		VersioningOverride:       versioningOverrideToProto(in.Options.VersioningOverride),
-		Priority:                 convertToPBPriority(in.Options.Priority),
+		VersioningOverride:       VersioningOverrideToProto(in.Options.VersioningOverride),
+		Priority:                 ConvertToPBPriority(in.Options.Priority),
+		TimeSkippingConfig:       in.Options.TimeSkippingConfig.toProto(),
 	}
 
 	// If this signalWithStart was issued from inside a Nexus operation handler, forward the inbound
@@ -2612,7 +2773,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		signalWithStartRequest.WorkflowStartDelay = durationpb.New(in.Options.StartDelay)
 	}
 
-	signalWithStartRequest.UserMetadata, err = buildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
+	signalWithStartRequest.UserMetadata, err = BuildUserMetadata(in.Options.StaticSummary, in.Options.StaticDetails, dataConverter)
 	if err != nil {
 		return nil, err
 	}
@@ -2629,7 +2790,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 	var response *workflowservice.SignalWithStartWorkflowExecutionResponse
 
 	// Start creating workflow request.
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	response, err = w.client.workflowService.SignalWithStartWorkflowExecution(grpcCtx, signalWithStartRequest)
@@ -2645,11 +2806,11 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		nctx.AddResponseLink(response.GetSignalLink())
 	}
 
-	iterFn := func(fnCtx context.Context, fnRunID string) HistoryEventIterator {
+	iterFn := func(fnCtx context.Context, fnRunID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator {
 		metricsHandler := w.client.metricsHandler.WithTags(metrics.RPCTags(in.WorkflowType,
 			metrics.NoneTagValue, in.Options.TaskQueue))
 		return w.client.getWorkflowHistory(fnCtx, in.Options.ID, fnRunID, true,
-			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler)
+			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler, onSerializationContext)
 	}
 
 	swsCtx := converter.WorkflowSerializationContext{
@@ -2660,14 +2821,35 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 	return &workflowRunImpl{
 		workflowType:          in.WorkflowType,
 		workflowID:            in.Options.ID,
-		firstRunID:            runID,
+		firstExecutionRunID:   response.GetFirstExecutionRunId(),
 		currentRunID:          func() string { return runID },
+		resultRunID:           runID,
+		client:                w.client,
 		iterFn:                iterFn,
 		dataConverter:         converter.WithDataConverterSerializationContext(w.client.dataConverter, swsCtx),
 		failureConverter:      converter.WithFailureConverterSerializationContext(w.client.failureConverter, swsCtx),
 		registry:              w.client.registry,
 		inboundPayloadVisitor: w.inboundPayloadVisitor,
 	}, nil
+}
+
+func (w *workflowClientInterceptor) GetWorkflowRun(ctx context.Context, in *ClientGetWorkflowRunInput) WorkflowRun {
+	return w.client.getWorkflow(ctx, in.WorkflowID, in.RunID)
+}
+
+func (w *workflowClientInterceptor) GetWorkflowResult(ctx context.Context, in *ClientGetWorkflowResultInput) (*ClientGetWorkflowResultOutput, error) {
+	run := in.workflowRun
+	if in.WorkflowID != run.workflowID || in.RunID != run.resultRunID {
+		// Redirection affects this wait, not the original handle's current run.
+		run = w.client.getWorkflow(ctx, in.WorkflowID, in.RunID).(*workflowRunImpl)
+	}
+	return run.getResult(ctx, in.Options)
+}
+
+func (w *workflowClientInterceptor) GetWorkflowHistory(ctx context.Context, in *ClientGetWorkflowHistoryInput) *ClientGetWorkflowHistoryOutput {
+	return &ClientGetWorkflowHistoryOutput{
+		Iterator: w.client.getWorkflowHistory(ctx, in.WorkflowID, in.RunID, in.IsLongPoll, in.FilterType, w.client.metricsHandler, nil),
+	}
 }
 
 func (w *workflowClientInterceptor) CancelWorkflow(ctx context.Context, in *ClientCancelWorkflowInput) error {
@@ -2682,7 +2864,7 @@ func (w *workflowClientInterceptor) CancelWorkflow(ctx context.Context, in *Clie
 		FirstExecutionRunId: in.FirstExecutionRunID,
 		Reason:              in.Reason,
 	}
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	_, err := w.client.workflowService.RequestCancelWorkflowExecution(grpcCtx, request)
 	return err
@@ -2719,7 +2901,7 @@ func (w *workflowClientInterceptor) TerminateWorkflow(ctx context.Context, in *C
 		return err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	_, err = w.client.workflowService.TerminateWorkflowExecution(grpcCtx, request)
@@ -2739,7 +2921,7 @@ func (w *workflowClientInterceptor) DescribeWorkflow(
 		},
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	resp, err := w.client.workflowService.DescribeWorkflowExecution(grpcCtx, req)
 	if err != nil {
@@ -2795,6 +2977,7 @@ func (w *workflowClientInterceptor) DescribeWorkflow(
 	}
 	o := &WorkflowExecutionDescription{
 		WorkflowExecutionMetadata: m,
+		RawResponse:               resp,
 		dc: converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
 			Namespace:  w.client.namespace,
 			WorkflowID: in.WorkflowID,
@@ -2819,7 +3002,7 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 	})
 
 	// get workflow headers from the context
-	header, err := headerPropagated(ctx, w.client.contextPropagators)
+	header, err := headerPropagated(ctx, w.client.contextPropagators, w.client.workflowHeaderCodec(in.WorkflowID))
 	if err != nil {
 		return nil, err
 	}
@@ -2854,7 +3037,7 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	resp, err := w.client.workflowService.QueryWorkflow(grpcCtx, req)
@@ -2866,6 +3049,9 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 		return nil, err
 	}
 
+	if nctx, ok := NexusOperationContextFromGoContext(ctx); ok {
+		nctx.AddResponseLink(resp.GetLink())
+	}
 	if resp.QueryRejected != nil {
 		return nil, &QueryRejectedError{
 			queryRejected: resp.QueryRejected,
@@ -2879,7 +3065,7 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 	in *ClientUpdateWorkflowInput,
 ) (WorkflowUpdateHandle, error) {
 	var resp *workflowservice.UpdateWorkflowExecutionResponse
-	req, err := w.createUpdateWorkflowRequest(ctx, in)
+	req, err := w.createUpdateWorkflowRequest(ctx, in, w.client.workflowHeaderCodec(in.WorkflowID))
 	if err != nil {
 		return nil, err
 	}
@@ -2896,7 +3082,7 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 	for {
 		var err error
 		resp, err = func() (*workflowservice.UpdateWorkflowExecutionResponse, error) {
-			grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(pollUpdateTimeout), grpcLongPoll(true), defaultGrpcRetryParameters(ctx))
+			grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, grpcTimeout(pollUpdateTimeout), grpcLongPoll(true), defaultGrpcRetryParameters(ctx))
 			defer cancel()
 
 			return w.client.workflowService.UpdateWorkflowExecution(grpcCtx, req)
@@ -2916,6 +3102,9 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 	}
 
 	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+		if ctx.Err() != nil {
+			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+		}
 		return nil, err
 	}
 
@@ -2968,6 +3157,7 @@ func createUpdateWorkflowInput(options *UpdateWorkflowOptions) (*ClientUpdateWor
 func (w *workflowClientInterceptor) createUpdateWorkflowRequest(
 	ctx context.Context,
 	in *ClientUpdateWorkflowInput,
+	headerCodec converter.PayloadCodec,
 ) (*workflowservice.UpdateWorkflowExecutionRequest, error) {
 	dataConverter := WithContext(ctx, w.client.dataConverter)
 	if dataConverter == nil {
@@ -2982,7 +3172,7 @@ func (w *workflowClientInterceptor) createUpdateWorkflowRequest(
 		return nil, err
 	}
 
-	header, err := headerPropagated(ctx, w.client.contextPropagators)
+	header, err := headerPropagated(ctx, w.client.contextPropagators, headerCodec)
 	if err != nil {
 		return nil, err
 	}
@@ -2996,9 +3186,10 @@ func (w *workflowClientInterceptor) createUpdateWorkflowRequest(
 		},
 		FirstExecutionRunId: in.FirstExecutionRunID,
 		Request: &updatepb.Request{
-			RequestId:           in.requestID,
-			CompletionCallbacks: in.callbacks,
-			Links:               in.links,
+			RequestId:                           in.requestID,
+			CompletionCallbacks:                 in.callbacks,
+			Links:                               in.links,
+			PropagatedNexusSerializationContext: propagatedNexusSerializationContextFromGoContext(ctx),
 			Meta: &updatepb.Meta{
 				UpdateId: in.UpdateID,
 				Identity: w.client.identity,
@@ -3023,8 +3214,6 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 		Namespace:  w.client.namespace,
 		WorkflowID: in.UpdateRef.GetWorkflowExecution().GetWorkflowId(),
 	}
-	dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, wfCtx)
-	fc := converter.WithFailureConverterSerializationContext(w.client.failureConverter, wfCtx)
 
 	pollReq := workflowservice.PollWorkflowExecutionUpdateRequest{
 		Namespace: w.client.namespace,
@@ -3037,6 +3226,7 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 	for {
 		ctx, cancel := newGRPCContext(
 			parentCtx,
+			w.client.rpcTimeout,
 			grpcLongPoll(true),
 			grpcTimeout(pollUpdateTimeout),
 		)
@@ -3061,15 +3251,21 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 		}
 
 		if err := visitProtoPayloads(parentCtx, w.inboundPayloadVisitor, resp, 0); err != nil {
+			if parentCtx.Err() != nil {
+				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+			}
 			return nil, err
 		}
 
+		serializationContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
 		switch v := resp.GetOutcome().GetValue().(type) {
 		case *updatepb.Outcome_Failure:
+			fc := converter.WithFailureConverterSerializationContext(w.client.failureConverter, serializationContext)
 			return &ClientPollWorkflowUpdateOutput{
 				Error: fc.FailureToError(v.Failure),
 			}, nil
 		case *updatepb.Outcome_Success:
+			dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext)
 			return &ClientPollWorkflowUpdateOutput{
 				Result: newEncodedValue(v.Success, dc),
 			}, nil
@@ -3107,10 +3303,10 @@ func (w *workflowClientInterceptor) updateHandleFromResponse(
 		}
 	}
 
-	uhCtx := converter.WorkflowSerializationContext{
+	uhCtx := serializationContextFor(converter.WorkflowSerializationContext{
 		Namespace:  w.client.namespace,
 		WorkflowID: resp.GetUpdateRef().GetWorkflowExecution().GetWorkflowId(),
-	}
+	}, resp.GetPropagatedNexusSerializationContext())
 	dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, uhCtx)
 	fc := converter.WithFailureConverterSerializationContext(w.client.failureConverter, uhCtx)
 
@@ -3146,7 +3342,7 @@ func (uh *baseUpdateHandle) UpdateID() string {
 	return uh.ref.GetUpdateId()
 }
 
-func (ch *completedUpdateHandle) Get(ctx context.Context, valuePtr interface{}) error {
+func (ch *completedUpdateHandle) Get(ctx context.Context, valuePtr any) error {
 	if ch.err != nil || valuePtr == nil {
 		return ch.err
 	}
@@ -3156,7 +3352,7 @@ func (ch *completedUpdateHandle) Get(ctx context.Context, valuePtr interface{}) 
 	return nil
 }
 
-func (luh *lazyUpdateHandle) Get(ctx context.Context, valuePtr interface{}) error {
+func (luh *lazyUpdateHandle) Get(ctx context.Context, valuePtr any) error {
 	resp, err := luh.client.PollWorkflowUpdate(ctx, luh.ref)
 	if err != nil {
 		return err
@@ -3175,7 +3371,7 @@ func (q *QueryRejectedError) Error() string {
 	return fmt.Sprintf("query rejected: %s", q.queryRejected.Status.String())
 }
 
-func buildUserMetadata(
+func BuildUserMetadata(
 	summary string,
 	details string,
 	dataConverter converter.DataConverter,

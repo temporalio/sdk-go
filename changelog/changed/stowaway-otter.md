@@ -1,0 +1,1 @@
+**Experimental**: A Nexus worker logs a warning when it cannot retrieve or store a payload in external storage. The worker also increments `temporal_nexus_task_execution_failed` with the failure reason `handler_error_INTERNAL`. The failure converter for the task failure now receives the `converter.NexusSerializationContext` of the operation.

@@ -1,12 +1,16 @@
-<!--
-Release notes for go.temporal.io/sdk/contrib/aws/lambdaworker/otel.
-Loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-
-Add user-facing changes below under the appropriate heading (create the heading
-if it does not yet exist): Added, Changed, Deprecated, Breaking Changes, Fixed,
-or Security.
--->
-
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-11-25
+
+### Changed
+
+- Internal refactor to build providers, resolve configuration, install the metrics handler and tracing interceptor, and flush through the shared `go.temporal.io/sdk/contrib/opentelemetry/otlpworker` module. No public API change.
+
+### :boom: Breaking Changes
+
+- Raised the minimum supported Go version to 1.26.0.
+
+### Security
+
+- Updated OpenTelemetry to v1.47.0 through `otlpworker` to fix an [attribute length limit bypass](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-q7gw-24fr-5p69) and [excessive memory allocation when parsing baggage](https://github.com/open-telemetry/opentelemetry-go/security/advisories/GHSA-rrfc-gjm9-cgrj).
+

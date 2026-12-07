@@ -15,6 +15,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -176,7 +177,7 @@ func TestExternalStorageToParams_PointerAndValueReceiverDrivers(t *testing.T) {
 	//valDriver := valueReceiverDriver{name: "val-driver"}
 	valDriver := newValDriver("val-driver")
 
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		return ptrDriver, nil
 	}}
 	params, err := ExternalStorageToParams(ExternalStorage{
@@ -202,7 +203,7 @@ func TestExternalStorageToParams_SingleDriverSynthesizesSelector(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, params.driverSelector)
-	selected, err := params.driverSelector.SelectDriver(StorageDriverStoreContext{Context: context.Background()}, nil)
+	selected, err := params.driverSelector.SelectDriver(StorageDriverSelectContext{Context: t.Context()}, nil)
 	require.NoError(t, err)
 	require.Equal(t, driver, selected)
 }
@@ -335,7 +336,7 @@ func TestStoreVisitor_NoDriverNoop(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p := makePayload(t, "hello")
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(p, result[0]))
 }
@@ -351,7 +352,7 @@ func TestStoreVisitor_BelowThreshold_NotStored(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p := makePayload(t, "small")
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(p, result[0]), "small payload should be unchanged")
 	require.Equal(t, 0, driver.storeCount)
@@ -370,7 +371,7 @@ func TestStoreVisitor_AtThreshold_Stored(t *testing.T) {
 	p := makeOversizedPayload(t, threshold)
 	require.GreaterOrEqual(t, proto.Size(p), threshold)
 
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.Equal(t, metadataEncodingProtoJSON, string(result[0].Metadata[metadataEncoding]))
 	require.Equal(t, 1, driver.storeCount)
@@ -387,7 +388,7 @@ func TestStoreVisitor_AboveThreshold_Stored(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p := makeOversizedPayload(t, threshold+1)
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.Equal(t, metadataEncodingProtoJSON, string(result[0].Metadata[metadataEncoding]))
 	require.Equal(t, 1, driver.storeCount)
@@ -407,7 +408,7 @@ func TestStoreVisitor_MultiplePayloads_Batched(t *testing.T) {
 	small := &commonpb.Payload{Data: []byte("x")} // proto.Size ≈ 3, well below threshold
 	big2 := makeOversizedPayload(t, threshold)
 
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{big1, small, big2})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{big1, small, big2})
 	require.NoError(t, err)
 	require.Len(t, result, 3)
 	require.Equal(t, metadataEncodingProtoJSON, string(result[0].Metadata[metadataEncoding]))
@@ -420,7 +421,7 @@ func TestStoreVisitor_MultiplePayloads_Batched(t *testing.T) {
 
 func TestStoreVisitor_SelectorNil_PayloadInline(t *testing.T) {
 	driver := newTestDriver("d")
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		return nil, nil
 	}}
 	params, err := ExternalStorageToParams(ExternalStorage{
@@ -431,16 +432,92 @@ func TestStoreVisitor_SelectorNil_PayloadInline(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p := makeOversizedPayload(t, defaultPayloadSizeThreshold+1)
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.Empty(t, result[0].ExternalPayloads, "selector returned nil so payload should be inline")
 	require.Equal(t, 0, driver.storeCount)
 }
 
+func TestStoreVisitor_SelectorReceivesSelectContextWithTarget(t *testing.T) {
+	driver := newTestDriver("d")
+	target := StorageDriverWorkflowInfo{
+		Namespace:    "ns",
+		WorkflowType: "MyWorkflow",
+		WorkflowID:   "wf-id",
+		RunID:        "run-id",
+	}
+	var selectCtx StorageDriverSelectContext
+	selector := &funcDriverSelector{fn: func(ctx StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
+		selectCtx = ctx
+		return driver, nil
+	}}
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:        []StorageDriver{driver},
+		DriverSelector: selector,
+	})
+	require.NoError(t, err)
+	visitor := NewExternalStorageVisitor(params)
+
+	ctx := WithStorageTarget(t.Context(), target)
+	p := makeOversizedPayload(t, defaultPayloadSizeThreshold+1)
+	_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{p})
+	require.NoError(t, err)
+	require.Equal(t, target, selectCtx.Target)
+	require.NotNil(t, selectCtx.Context)
+}
+
+type storeContextRecordingDriver struct {
+	*testStorageDriver
+	storeCtx StorageDriverStoreContext
+}
+
+func (d *storeContextRecordingDriver) Store(ctx StorageDriverStoreContext, payloads []*commonpb.Payload) ([]StorageDriverClaim, error) {
+	d.storeCtx = ctx
+	return d.testStorageDriver.Store(ctx, payloads)
+}
+
+func TestStoreVisitor_ContextsCarryNamespace(t *testing.T) {
+	target := StorageDriverWorkflowInfo{Namespace: "target-ns", WorkflowID: "wf-id"}
+	for _, tc := range []struct {
+		name   string
+		target StorageDriverTargetInfo
+	}{
+		{name: "with target", target: target},
+		{name: "without target"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &storeContextRecordingDriver{testStorageDriver: newTestDriver("d")}
+			var selectCtx StorageDriverSelectContext
+			selector := &funcDriverSelector{fn: func(ctx StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
+				selectCtx = ctx
+				return driver, nil
+			}}
+			params, err := ExternalStorageToParams(ExternalStorage{
+				Drivers:        []StorageDriver{driver},
+				DriverSelector: selector,
+			})
+			require.NoError(t, err)
+			visitor := NewExternalStorageVisitor(params.WithNamespace("ambient-ns"))
+
+			ctx := t.Context()
+			if tc.target != nil {
+				ctx = WithStorageTarget(ctx, tc.target)
+			}
+			p := makeOversizedPayload(t, defaultPayloadSizeThreshold+1)
+			_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{p})
+			require.NoError(t, err)
+			require.Equal(t, "ambient-ns", selectCtx.Namespace)
+			require.Equal(t, tc.target, selectCtx.Target)
+			require.Equal(t, "ambient-ns", driver.storeCtx.Namespace)
+			require.Equal(t, tc.target, driver.storeCtx.Target)
+		})
+	}
+}
+
 func TestStoreVisitor_SelectorBelowThreshold_NotCalled(t *testing.T) {
 	driver := newTestDriver("d")
 	selectorCalled := false
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		selectorCalled = true
 		return driver, nil
 	}}
@@ -453,7 +530,7 @@ func TestStoreVisitor_SelectorBelowThreshold_NotCalled(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p := makePayload(t, "small")
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.False(t, selectorCalled, "selector must not be invoked for sub-threshold payloads")
 	require.Empty(t, result[0].ExternalPayloads)
@@ -464,7 +541,7 @@ func TestStoreVisitor_SelectorRoutes_TwoDrivers(t *testing.T) {
 	d1 := newTestDriver("d1")
 	d2 := newTestDriver("d2")
 	i := 0
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		defer func() { i++ }()
 		if i%2 == 0 {
 			return d1, nil
@@ -481,7 +558,7 @@ func TestStoreVisitor_SelectorRoutes_TwoDrivers(t *testing.T) {
 
 	p1 := makePayload(t, "a")
 	p2 := makePayload(t, "b")
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{p1, p2})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{p1, p2})
 	require.NoError(t, err)
 	require.Equal(t, 1, d1.storeCount)
 	require.Equal(t, 1, d2.storeCount)
@@ -489,7 +566,7 @@ func TestStoreVisitor_SelectorRoutes_TwoDrivers(t *testing.T) {
 
 func TestStoreVisitor_SelectorUnregisteredDriver(t *testing.T) {
 	unregistered := newTestDriver("my-unregistered-driver")
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		return unregistered, nil
 	}}
 	params, err := ExternalStorageToParams(ExternalStorage{
@@ -500,13 +577,13 @@ func TestStoreVisitor_SelectorUnregisteredDriver(t *testing.T) {
 	require.NoError(t, err)
 	visitor := NewExternalStorageVisitor(params)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{makePayload(t, "x")})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-unregistered-driver")
 }
 
 func TestStoreVisitor_SelectorError(t *testing.T) {
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		return nil, errors.New("selector error")
 	}}
 	params, err := ExternalStorageToParams(ExternalStorage{
@@ -517,7 +594,7 @@ func TestStoreVisitor_SelectorError(t *testing.T) {
 	require.NoError(t, err)
 	visitor := NewExternalStorageVisitor(params)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{makePayload(t, "x")})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "selector error")
 }
@@ -531,7 +608,7 @@ func TestStoreVisitor_WrongClaimCount(t *testing.T) {
 	require.NoError(t, err)
 	visitor := NewExternalStorageVisitor(params)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{makePayload(t, "x")})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-bad-count-driver")
 }
@@ -546,7 +623,7 @@ func TestStoreVisitor_StoreError(t *testing.T) {
 	require.NoError(t, err)
 	visitor := NewExternalStorageVisitor(params)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{makePayload(t, "x")})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-bad-error-driver")
 	require.Contains(t, err.Error(), "store failed")
@@ -561,7 +638,7 @@ func TestStoreVisitor_StorePanic(t *testing.T) {
 	require.NoError(t, err)
 	visitor := NewExternalStorageVisitor(params)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{makePayload(t, "x")})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-panic-store-driver")
 	require.Contains(t, err.Error(), "store panic")
@@ -574,7 +651,7 @@ func TestStoreVisitor_CancelOnError(t *testing.T) {
 	errD.storeGate = blockD.startedCh
 
 	i := 0
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		defer func() { i++ }()
 		if i%2 == 0 {
 			return errD, nil
@@ -590,7 +667,7 @@ func TestStoreVisitor_CancelOnError(t *testing.T) {
 	visitor := NewExternalStorageVisitor(params)
 
 	p1, p2 := makePayload(t, "a"), makePayload(t, "b")
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{p1, p2})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{p1, p2})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "store error")
 
@@ -613,7 +690,7 @@ func TestStoreVisitor_Callback(t *testing.T) {
 		visitor := NewExternalStorageVisitor(params)
 
 		cb := &testCallback{}
-		ctx := WithStorageOperationCallback(context.Background(), cb)
+		ctx := WithStorageOperationCallback(t.Context(), cb)
 		_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{makePayload(t, "x"), makePayload(t, "y")})
 		require.NoError(t, err)
 		require.Equal(t, 2, cb.count)
@@ -637,7 +714,7 @@ func TestStoreVisitor_Callback_ExternalCountOnly(t *testing.T) {
 	big2 := makeOversizedPayload(t, threshold)
 
 	cb := &testCallback{}
-	ctx := WithStorageOperationCallback(context.Background(), cb)
+	ctx := WithStorageOperationCallback(t.Context(), cb)
 	_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{small, big1, big2})
 	require.NoError(t, err)
 	require.Equal(t, 2, cb.count)
@@ -656,7 +733,7 @@ func TestRetrievalVisitor_InlinePassthrough(t *testing.T) {
 	visitor := NewExternalRetrievalVisitor(params)
 
 	p := makePayload(t, "inline")
-	result, err := visitPayloads(context.Background(), visitor, []*commonpb.Payload{p})
+	result, err := visitPayloads(t.Context(), visitor, []*commonpb.Payload{p})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(p, result[0]))
 	require.Equal(t, 0, driver.retrieveCount)
@@ -674,12 +751,12 @@ func TestRetrievalVisitor_Mixed(t *testing.T) {
 	inline := makePayload(t, "inline")
 	big := makeOversizedPayload(t, 100)
 
-	stored, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{big})
+	stored, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{big})
 	require.NoError(t, err)
 	ref := stored[0]
 
 	retrieveVisitor := NewExternalRetrievalVisitor(storeParams)
-	result, err := visitPayloads(context.Background(), retrieveVisitor, []*commonpb.Payload{inline, ref})
+	result, err := visitPayloads(t.Context(), retrieveVisitor, []*commonpb.Payload{inline, ref})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(inline, result[0]))
 	require.True(t, proto.Equal(big, result[1]))
@@ -696,11 +773,11 @@ func TestRetrievalVisitor_BatchedByDriver(t *testing.T) {
 	retrieveVisitor := NewExternalRetrievalVisitor(params)
 
 	p1, p2 := makePayload(t, "first"), makePayload(t, "second")
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{p1, p2})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{p1, p2})
 	require.NoError(t, err)
 
 	driver.retrieveCount = 0
-	result, err := visitPayloads(context.Background(), retrieveVisitor, refs)
+	result, err := visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.NoError(t, err)
 	require.Equal(t, 1, driver.retrieveCount, "both claims should be batched into one Retrieve call")
 	require.True(t, proto.Equal(p1, result[0]))
@@ -711,7 +788,7 @@ func TestRetrievalVisitor_MultiDriver(t *testing.T) {
 	d1 := newTestDriver("d1")
 	d2 := newTestDriver("d2")
 	i := 0
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		defer func() { i++ }()
 		if i == 0 {
 			return d1, nil
@@ -728,10 +805,10 @@ func TestRetrievalVisitor_MultiDriver(t *testing.T) {
 	retrieveVisitor := NewExternalRetrievalVisitor(params)
 
 	p1, p2 := makePayload(t, "a"), makePayload(t, "b")
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{p1, p2})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{p1, p2})
 	require.NoError(t, err)
 
-	result, err := visitPayloads(context.Background(), retrieveVisitor, refs)
+	result, err := visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(p1, result[0]))
 	require.True(t, proto.Equal(p2, result[1]))
@@ -752,7 +829,7 @@ func TestRetrievalVisitor_UnknownDriver(t *testing.T) {
 	}, 10)
 	require.NoError(t, err)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{ref})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{ref})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unregistered-driver")
 }
@@ -768,10 +845,10 @@ func TestRetrievalVisitor_RetrieveError(t *testing.T) {
 	storeVisitor := NewExternalStorageVisitor(params)
 	retrieveVisitor := NewExternalRetrievalVisitor(params)
 
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.NoError(t, err)
 
-	_, err = visitPayloads(context.Background(), retrieveVisitor, refs)
+	_, err = visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-bad-error-driver")
 	require.Contains(t, err.Error(), "retrieve error")
@@ -791,7 +868,7 @@ func TestRetrievalVisitor_RetrievePanic(t *testing.T) {
 	}, 10)
 	require.NoError(t, err)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{ref})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{ref})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-panic-retrieve-driver")
 	require.Contains(t, err.Error(), "retrieve panic")
@@ -811,7 +888,7 @@ func TestRetrievalVisitor_CancelOnError(t *testing.T) {
 	})
 	require.NoError(t, err)
 	storeVisitor := NewExternalStorageVisitor(storeParams)
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
 	require.NoError(t, err)
 	errRef := refs[0]
 
@@ -823,14 +900,14 @@ func TestRetrievalVisitor_CancelOnError(t *testing.T) {
 
 	retrieveParams, err := ExternalStorageToParams(ExternalStorage{
 		Drivers: []StorageDriver{errD, blockD},
-		DriverSelector: &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+		DriverSelector: &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 			return errD, nil
 		}},
 	})
 	require.NoError(t, err)
 	visitor := NewExternalRetrievalVisitor(retrieveParams)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{errRef, blockRef})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{errRef, blockRef})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "retrieve error")
 
@@ -839,6 +916,55 @@ func TestRetrievalVisitor_CancelOnError(t *testing.T) {
 	default:
 		t.Fatal("blocking driver context was not cancelled after sibling driver error")
 	}
+}
+
+func TestRetrievalVisitor_CallerCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		driver := &blockingDriver{name: "block-driver", startedCh: make(chan struct{}), cancelledCh: make(chan struct{})}
+		params, err := ExternalStorageToParams(ExternalStorage{
+			Drivers: []StorageDriver{driver},
+		})
+		require.NoError(t, err)
+		visitor := NewExternalRetrievalVisitor(params)
+
+		ref, err := storageReferenceToPayload(&sdkpb.ExternalStorageReference{
+			DriverName: "block-driver",
+			ClaimData:  map[string]string{"key": "k"},
+		}, 10)
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			<-driver.startedCh
+			cancel()
+		}()
+		_, err = visitPayloads(ctx, visitor, []*commonpb.Payload{ref})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+type retrievalContextKey struct{}
+
+func TestRetrievalVisitor_CallerDeadlineWithoutValues(t *testing.T) {
+	driver := &contextRecordingDriver{testStorageDriver: newTestDriver("d")}
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+	})
+	require.NoError(t, err)
+	refs, err := visitPayloads(t.Context(), NewExternalStorageVisitor(params), []*commonpb.Payload{makePayload(t, "x")})
+	require.NoError(t, err)
+
+	deadline := time.Now().Add(time.Hour)
+	ctx, cancel := context.WithDeadline(context.WithValue(t.Context(), retrievalContextKey{}, "ambient"), deadline)
+	defer cancel()
+	_, err = visitPayloads(ctx, NewExternalRetrievalVisitor(params), refs)
+	require.NoError(t, err)
+
+	driverDeadline, ok := driver.retrieveCtx.Deadline()
+	require.True(t, ok)
+	require.Equal(t, deadline, driverDeadline)
+	require.Nil(t, driver.retrieveCtx.Value(retrievalContextKey{}))
 }
 
 func TestRetrievalVisitor_WrongPayloadCount(t *testing.T) {
@@ -855,7 +981,7 @@ func TestRetrievalVisitor_WrongPayloadCount(t *testing.T) {
 	}, 10)
 	require.NoError(t, err)
 
-	_, err = visitPayloads(context.Background(), visitor, []*commonpb.Payload{ref})
+	_, err = visitPayloads(t.Context(), visitor, []*commonpb.Payload{ref})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "my-bad-count-driver")
 }
@@ -872,11 +998,11 @@ func TestRetrievalVisitor_Callback(t *testing.T) {
 		storeVisitor := NewExternalStorageVisitor(params)
 		retrieveVisitor := NewExternalRetrievalVisitor(params)
 
-		refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
+		refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{makePayload(t, "x")})
 		require.NoError(t, err)
 
 		cb := &testCallback{}
-		ctx := WithStorageOperationCallback(context.Background(), cb)
+		ctx := WithStorageOperationCallback(t.Context(), cb)
 		_, err = visitPayloads(ctx, retrieveVisitor, refs)
 		require.NoError(t, err)
 		require.Equal(t, time.Millisecond, cb.duration)
@@ -896,14 +1022,14 @@ func TestRetrievalVisitor_Callback_ExternalCountOnly(t *testing.T) {
 
 	big1 := makeOversizedPayload(t, threshold)
 	big2 := makeOversizedPayload(t, threshold)
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{big1, big2})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{big1, big2})
 	require.NoError(t, err)
 
 	inline := makePayload(t, "inline")
 	batch := []*commonpb.Payload{inline, refs[0], refs[1]}
 
 	cb := &testCallback{}
-	ctx := WithStorageOperationCallback(context.Background(), cb)
+	ctx := WithStorageOperationCallback(t.Context(), cb)
 	_, err = visitPayloads(ctx, retrieveVisitor, batch)
 	require.NoError(t, err)
 	require.Equal(t, 2, cb.count)
@@ -926,7 +1052,7 @@ func TestRetrievalVisitor_LegacyFormat(t *testing.T) {
 
 	// Store a payload to get a real claim key in the driver.
 	original := makePayload(t, "legacy-compat-value")
-	refs, err := visitPayloads(context.Background(), NewExternalStorageVisitor(params), []*commonpb.Payload{original})
+	refs, err := visitPayloads(t.Context(), NewExternalStorageVisitor(params), []*commonpb.Payload{original})
 	require.NoError(t, err)
 
 	// Extract the claim data from the new-format reference and rebuild it as a
@@ -943,7 +1069,7 @@ func TestRetrievalVisitor_LegacyFormat(t *testing.T) {
 		Data:     legacyData,
 	}
 
-	result, err := visitPayloads(context.Background(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{legacyPayload})
+	result, err := visitPayloads(t.Context(), NewExternalRetrievalVisitor(params), []*commonpb.Payload{legacyPayload})
 	require.NoError(t, err)
 	require.True(t, proto.Equal(original, result[0]))
 }
@@ -1034,11 +1160,11 @@ func TestStoreRetrieveRoundTrip_Single(t *testing.T) {
 	retrieveVisitor := NewExternalRetrievalVisitor(params)
 
 	original := makePayload(t, "round-trip value")
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{original})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{original})
 	require.NoError(t, err)
 	require.Equal(t, metadataEncodingProtoJSON, string(refs[0].Metadata[metadataEncoding]))
 
-	restored, err := visitPayloads(context.Background(), retrieveVisitor, refs)
+	restored, err := visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(original, restored[0]))
 }
@@ -1057,10 +1183,10 @@ func TestStoreRetrieveRoundTrip_MixedInline(t *testing.T) {
 	small := makePayload(t, "s")
 	big := makeOversizedPayload(t, threshold+1)
 
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{small, big})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{small, big})
 	require.NoError(t, err)
 
-	restored, err := visitPayloads(context.Background(), retrieveVisitor, refs)
+	restored, err := visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(small, restored[0]), "inline payload unchanged")
 	require.True(t, proto.Equal(big, restored[1]), "stored payload restored")
@@ -1072,7 +1198,7 @@ func TestStoreRetrieveRoundTrip_PointerAndValueReceiverDrivers(t *testing.T) {
 
 	// Route the first payload to ptrDriver and the second to valDriver.
 	i := 0
-	selector := &funcDriverSelector{fn: func(_ StorageDriverStoreContext, _ *commonpb.Payload) (StorageDriver, error) {
+	selector := &funcDriverSelector{fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
 		defer func() { i++ }()
 		if i == 0 {
 			return ptrDriver, nil
@@ -1092,7 +1218,7 @@ func TestStoreRetrieveRoundTrip_PointerAndValueReceiverDrivers(t *testing.T) {
 	p1 := makePayload(t, "via-ptr-driver")
 	p2 := makePayload(t, "via-val-driver")
 
-	refs, err := visitPayloads(context.Background(), storeVisitor, []*commonpb.Payload{p1, p2})
+	refs, err := visitPayloads(t.Context(), storeVisitor, []*commonpb.Payload{p1, p2})
 	require.NoError(t, err)
 
 	// Confirm each payload was routed to the expected driver.
@@ -1105,7 +1231,7 @@ func TestStoreRetrieveRoundTrip_PointerAndValueReceiverDrivers(t *testing.T) {
 	require.Equal(t, "val-driver", ref1.DriverName)
 
 	// Both payloads should round-trip back to their original values.
-	result, err := visitPayloads(context.Background(), retrieveVisitor, refs)
+	result, err := visitPayloads(t.Context(), retrieveVisitor, refs)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(p1, result[0]))
 	require.True(t, proto.Equal(p2, result[1]))
@@ -1164,11 +1290,21 @@ func (d *blockingDriver) Retrieve(ctx StorageDriverRetrieveContext, _ []StorageD
 	return nil, ctx.Context.Err()
 }
 
-type funcDriverSelector struct {
-	fn func(StorageDriverStoreContext, *commonpb.Payload) (StorageDriver, error)
+type contextRecordingDriver struct {
+	*testStorageDriver
+	retrieveCtx context.Context
 }
 
-func (s *funcDriverSelector) SelectDriver(ctx StorageDriverStoreContext, p *commonpb.Payload) (StorageDriver, error) {
+func (d *contextRecordingDriver) Retrieve(ctx StorageDriverRetrieveContext, claims []StorageDriverClaim) ([]*commonpb.Payload, error) {
+	d.retrieveCtx = ctx.Context
+	return d.testStorageDriver.Retrieve(ctx, claims)
+}
+
+type funcDriverSelector struct {
+	fn func(StorageDriverSelectContext, *commonpb.Payload) (StorageDriver, error)
+}
+
+func (s *funcDriverSelector) SelectDriver(ctx StorageDriverSelectContext, p *commonpb.Payload) (StorageDriver, error) {
 	return s.fn(ctx, p)
 }
 
@@ -1241,10 +1377,354 @@ type testCallback struct {
 	duration time.Duration
 }
 
-func (c *testCallback) PayloadBatchCompleted(count int, size int64, duration time.Duration, _ []string) {
+func (c *testCallback) PayloadBatchCompleted(count int, size int64, start, end time.Time, _ []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.count = count
 	c.size = size
-	c.duration = duration
+	c.duration = end.Sub(start)
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency limits
+// ---------------------------------------------------------------------------
+
+// permittingDriver takes a permit around every request and blocks on gate, so
+// peak concurrency is observable.
+type permittingDriver struct {
+	gate     chan struct{}
+	mu       sync.Mutex
+	inFlight int
+	peak     int
+}
+
+// namedPermittingDriver is a permittingDriver with a distinct name, so two can
+// be registered on one ExternalStorage while sharing one in-flight counter.
+type namedPermittingDriver struct {
+	*permittingDriver
+	name string
+}
+
+func (d *namedPermittingDriver) Name() string { return d.name }
+
+// newPermittingDriverPair returns two drivers that share one in-flight counter.
+func newPermittingDriverPair() (*permittingDriver, StorageDriver, StorageDriver) {
+	shared := newPermittingDriver()
+	return shared,
+		&namedPermittingDriver{permittingDriver: shared, name: "driver-a"},
+		&namedPermittingDriver{permittingDriver: shared, name: "driver-b"}
+}
+
+func newPermittingDriver() *permittingDriver {
+	return &permittingDriver{gate: make(chan struct{})}
+}
+
+func (d *permittingDriver) Name() string { return "permitting" }
+func (d *permittingDriver) Type() string { return "permitting" }
+
+func (d *permittingDriver) hold(ctx context.Context) error {
+	d.mu.Lock()
+	d.inFlight++
+	if d.inFlight > d.peak {
+		d.peak = d.inFlight
+	}
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inFlight--
+		d.mu.Unlock()
+	}()
+	select {
+	case <-d.gate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *permittingDriver) peakValue() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.peak
+}
+
+func (d *permittingDriver) Store(
+	ctx StorageDriverStoreContext, payloads []*commonpb.Payload,
+) ([]StorageDriverClaim, error) {
+	claims := make([]StorageDriverClaim, len(payloads))
+	g, gctx := errgroup.WithContext(ctx.Context)
+	for i := range payloads {
+		g.Go(func() error {
+			return ctx.GetLimiter().Permit(gctx, payloads[i], func() error {
+				if err := d.hold(gctx); err != nil {
+					return err
+				}
+				claims[i] = StorageDriverClaim{ClaimData: map[string]string{"id": "x"}}
+				return nil
+			})
+		})
+	}
+	return claims, g.Wait()
+}
+
+func (d *permittingDriver) Retrieve(
+	ctx StorageDriverRetrieveContext, claims []StorageDriverClaim,
+) ([]*commonpb.Payload, error) {
+	out := make([]*commonpb.Payload, len(claims))
+	g, gctx := errgroup.WithContext(ctx.Context)
+	for i := range claims {
+		g.Go(func() error {
+			return ctx.GetLimiter().Permit(gctx, claims[i], func() error {
+				if err := d.hold(gctx); err != nil {
+					return err
+				}
+				out[i] = &commonpb.Payload{Data: []byte("x")}
+				return nil
+			})
+		})
+	}
+	return out, g.Wait()
+}
+
+func TestConcurrency_Defaults(t *testing.T) {
+	params, err := ExternalStorageToParams(ExternalStorage{Drivers: []StorageDriver{newTestDriver("only")}})
+	require.NoError(t, err)
+	require.Equal(t, defaultMaxOperationsPerMessage, params.maxOperationsPerMessage)
+	require.NotNil(t, params.driverOperationSemaphore)
+}
+
+func TestConcurrency_RejectsNegative(t *testing.T) {
+	for _, c := range []ExternalStorageConcurrency{
+		{MaxDriverOperations: -1},
+		{MaxOperationsPerMessage: -1},
+	} {
+		_, err := ExternalStorageToParams(ExternalStorage{
+			Drivers:     []StorageDriver{newTestDriver("only")},
+			Concurrency: c,
+		})
+		require.Error(t, err, "%+v", c)
+	}
+}
+
+// MaxOperationsPerMessage bounds the requests one message may have in flight.
+func TestConcurrency_MaxOperationsPerMessage(t *testing.T) {
+	driver := newPermittingDriver()
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+		Concurrency: ExternalStorageConcurrency{
+			MaxDriverOperations: 100, MaxOperationsPerMessage: 3,
+		},
+	})
+	require.NoError(t, err)
+
+	visitor := NewExternalStorageVisitor(params)
+	payloads := make([]*commonpb.Payload, 6)
+	for i := range payloads {
+		payloads[i] = makeOversizedPayload(t, 64)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := visitPayloads(t.Context(), visitor, payloads)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool { return driver.peakValue() == 3 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 3, driver.peakValue(), "must not exceed the per-message limit")
+
+	close(driver.gate)
+	require.NoError(t, <-done)
+	require.Equal(t, 3, driver.peakValue())
+}
+
+// MaxOperationsPerMessage is shared by every driver handling one message.
+func TestConcurrency_MaxOperationsPerMessageSharedAcrossDrivers(t *testing.T) {
+	shared, driverA, driverB := newPermittingDriverPair()
+	selectByIndex := 0
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driverA, driverB},
+		PayloadSizeThreshold: 1,
+		DriverSelector: &funcDriverSelector{
+			fn: func(_ StorageDriverSelectContext, _ *commonpb.Payload) (StorageDriver, error) {
+				selectByIndex++
+				if selectByIndex%2 == 1 {
+					return driverA, nil
+				}
+				return driverB, nil
+			},
+		},
+		Concurrency: ExternalStorageConcurrency{
+			MaxDriverOperations: 100, MaxOperationsPerMessage: 1,
+		},
+	})
+	require.NoError(t, err)
+
+	visitor := NewExternalStorageVisitor(params)
+	payloads := []*commonpb.Payload{makeOversizedPayload(t, 64), makeOversizedPayload(t, 64)}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := visitPayloads(t.Context(), visitor, payloads)
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool { return shared.peakValue() == 1 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 1, shared.peakValue(), "two drivers in one message must share one per-message limit")
+
+	close(shared.gate)
+	require.NoError(t, <-done)
+	require.Equal(t, 1, shared.peakValue())
+}
+
+// MaxOperationsPerMessage is shared by every payload site in one message.
+func TestConcurrency_MaxOperationsPerMessageSharedAcrossSites(t *testing.T) {
+	driver := newPermittingDriver()
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+		Concurrency: ExternalStorageConcurrency{
+			MaxDriverOperations: 100, MaxOperationsPerMessage: 3,
+		},
+	})
+	require.NoError(t, err)
+
+	visitor := NewExternalStorageVisitor(params)
+	ctx := params.WithMessageLimit(t.Context())
+
+	const sites = 3
+	sitePayloads := make([][]*commonpb.Payload, sites)
+	for i := range sitePayloads {
+		sitePayloads[i] = []*commonpb.Payload{
+			makeOversizedPayload(t, 64),
+			makeOversizedPayload(t, 64),
+		}
+	}
+
+	done := make(chan error, sites)
+	for i := 0; i < sites; i++ {
+		go func() {
+			_, err := visitPayloads(ctx, visitor, sitePayloads[i])
+			done <- err
+		}()
+	}
+
+	require.Eventually(t, func() bool { return driver.peakValue() == 3 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 3, driver.peakValue(), "sites in one message must share one per-message limit")
+
+	close(driver.gate)
+	for i := 0; i < sites; i++ {
+		require.NoError(t, <-done)
+	}
+	require.Equal(t, 3, driver.peakValue())
+}
+
+// WithOwnDriverOperationLimit gives a client or worker a limit independent of the one it copied.
+func TestConcurrency_WithOwnDriverOperationLimitIsIndependent(t *testing.T) {
+	driver := newPermittingDriver()
+	clientParams, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+		Concurrency: ExternalStorageConcurrency{
+			MaxDriverOperations: 2, MaxOperationsPerMessage: 10,
+		},
+	})
+	require.NoError(t, err)
+	workerParams := clientParams.WithOwnDriverOperationLimit()
+
+	message := func() []*commonpb.Payload {
+		p := make([]*commonpb.Payload, 3)
+		for i := range p {
+			p[i] = makeOversizedPayload(t, 64)
+		}
+		return p
+	}
+
+	done := make(chan error, 2)
+	for _, params := range []StorageParameters{clientParams, workerParams} {
+		visitor := NewExternalStorageVisitor(params)
+		payloads := message()
+		go func() {
+			_, err := visitPayloads(t.Context(), visitor, payloads)
+			done <- err
+		}()
+	}
+
+	require.Eventually(t, func() bool { return driver.peakValue() == 4 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 4, driver.peakValue(), "each limit allows 2, so the two together allow 4")
+
+	close(driver.gate)
+	require.NoError(t, <-done)
+	require.NoError(t, <-done)
+}
+
+// MaxDriverOperations is shared by every message using the same configuration.
+func TestConcurrency_MaxDriverOperationsSharedAcrossMessages(t *testing.T) {
+	driver := newPermittingDriver()
+	params, err := ExternalStorageToParams(ExternalStorage{
+		Drivers:              []StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+		Concurrency: ExternalStorageConcurrency{
+			MaxDriverOperations: 3, MaxOperationsPerMessage: 10,
+		},
+	})
+	require.NoError(t, err)
+
+	visitor := NewExternalStorageVisitor(params)
+	message := func() []*commonpb.Payload {
+		p := make([]*commonpb.Payload, 4)
+		for i := range p {
+			p[i] = makeOversizedPayload(t, 64)
+		}
+		return p
+	}
+
+	done := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := visitPayloads(t.Context(), visitor, message())
+			done <- err
+		}()
+	}
+
+	require.Eventually(t, func() bool { return driver.peakValue() == 3 }, 2*time.Second, time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.Equal(t, 3, driver.peakValue(), "two messages must share one driver operation limit")
+
+	close(driver.gate)
+	require.NoError(t, <-done)
+	require.NoError(t, <-done)
+	require.Equal(t, 3, driver.peakValue())
+}
+
+func TestGetLimiter_UnsetYieldsNonBlockingLimiter(t *testing.T) {
+	storeCtx := StorageDriverStoreContext{Context: t.Context()}
+	require.Nil(t, storeCtx.Limiter)
+
+	stored := false
+	require.NoError(t, storeCtx.GetLimiter().Permit(t.Context(), nil, func() error {
+		stored = true
+		return nil
+	}))
+	require.True(t, stored)
+
+	retrieveCtx := StorageDriverRetrieveContext{Context: t.Context()}
+	require.Nil(t, retrieveCtx.Limiter)
+
+	retrieved := false
+	require.NoError(t, retrieveCtx.GetLimiter().Permit(t.Context(), StorageDriverClaim{}, func() error {
+		retrieved = true
+		return nil
+	}))
+	require.True(t, retrieved)
+}
+
+func TestGetLimiter_SetIsReturnedUnchanged(t *testing.T) {
+	limiter := NoopStorageDriverLimiter[*commonpb.Payload]()
+	ctx := StorageDriverStoreContext{Context: t.Context(), Limiter: limiter}
+	require.Equal(t, limiter, ctx.GetLimiter())
 }

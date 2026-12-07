@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
@@ -67,7 +68,7 @@ func (s *scheduleClientTestSuite) TestCreateScheduleClient() {
 	}
 	createResp := &workflowservice.CreateScheduleResponse{}
 	s.service.EXPECT().CreateSchedule(gomock.Any(), gomock.Any(), gomock.Any()).
-		Do(func(_ interface{}, req *workflowservice.CreateScheduleRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.CreateScheduleRequest, _ ...any) {
 			s.Nil(req.Schedule.Policies.CatchupWindow)
 		}).
 		Return(createResp, nil).
@@ -99,11 +100,43 @@ func (s *scheduleClientTestSuite) TestCreateScheduleNoID() {
 	s.NotNil(err)
 }
 
+func (s *scheduleClientTestSuite) TestCreateActionReuse() {
+	for _, id := range []string{"", workflowID} {
+		s.Run("workflow ID="+id, func() {
+			action := &ScheduleWorkflowAction{ID: id, Workflow: "test-workflow", TaskQueue: taskqueue}
+			options := ScheduleOptions{ID: scheduleID, Action: action}
+			var sentIDs []string
+
+			s.service.EXPECT().CreateSchedule(gomock.Any(), gomock.Any(), gomock.Any()).
+				Do(func(_ any, req *workflowservice.CreateScheduleRequest, _ ...any) {
+					sentID := req.Schedule.Action.GetStartWorkflow().WorkflowId
+					if id == "" {
+						_, err := uuid.Parse(sentID)
+						s.NoError(err)
+					} else {
+						s.Equal(id, sentID)
+					}
+					sentIDs = append(sentIDs, sentID)
+				}).Return(&workflowservice.CreateScheduleResponse{}, nil).Times(2)
+
+			// Each creation gets its own default without changing the shared action.
+			for range 2 {
+				_, err := s.client.ScheduleClient().Create(s.T().Context(), options)
+				s.NoError(err)
+				s.Equal(id, action.ID)
+			}
+			if id == "" {
+				s.NotEqual(sentIDs[0], sentIDs[1])
+			}
+		})
+	}
+}
+
 func (s *scheduleClientTestSuite) TestCreateScheduleWithMemoAndSearchAttr() {
-	memo := map[string]interface{}{
+	memo := map[string]any{
 		"testMemo": "memo value",
 	}
-	searchAttributes := map[string]interface{}{
+	searchAttributes := map[string]any{
 		"testAttr": "attr value",
 	}
 
@@ -129,7 +162,7 @@ func (s *scheduleClientTestSuite) TestCreateScheduleWithMemoAndSearchAttr() {
 	createResp := &workflowservice.CreateScheduleResponse{}
 
 	s.service.EXPECT().CreateSchedule(gomock.Any(), gomock.Any(), gomock.Any()).Return(createResp, nil).
-		Do(func(_ interface{}, req *workflowservice.CreateScheduleRequest, _ ...interface{}) {
+		Do(func(_ any, req *workflowservice.CreateScheduleRequest, _ ...any) {
 			var resultMemo, resultAttr string
 			// verify the schedules memo and search attributes
 			err := converter.GetDefaultDataConverter().FromPayload(req.Memo.Fields["testMemo"], &resultMemo)
@@ -234,7 +267,7 @@ func (s *scheduleClientTestSuite) TestCreateScheduleWorkflowMemoDataConverter() 
 		dc := iconverter.NewTestDataConverter()
 		s.client = NewServiceClient(s.service, nil, ClientOptions{DataConverter: dc})
 
-		memo := map[string]interface{}{
+		memo := map[string]any{
 			"testMemo": "memo value",
 		}
 		wf := func(ctx Context) string { panic("this is just a stub") }
@@ -255,7 +288,7 @@ func (s *scheduleClientTestSuite) TestCreateScheduleWorkflowMemoDataConverter() 
 		}
 		createResp := &workflowservice.CreateScheduleResponse{}
 		s.service.EXPECT().CreateSchedule(gomock.Any(), gomock.Any(), gomock.Any()).Return(createResp, nil).
-			Do(func(_ interface{}, req *workflowservice.CreateScheduleRequest, _ ...interface{}) {
+			Do(func(_ any, req *workflowservice.CreateScheduleRequest, _ ...any) {
 				startWorkflow := req.Schedule.Action.GetStartWorkflow()
 				encoding := string(startWorkflow.Memo.Fields["testMemo"].Metadata[converter.MetadataEncoding])
 				if sdkFlagsAllowed[SDKFlagMemoUserDCEncode] {
@@ -287,7 +320,7 @@ func (s *scheduleClientTestSuite) TestCreateScheduleWorkflowMemoUserAndDefaultCo
 		}
 		s.client = NewServiceClient(s.service, nil, ClientOptions{DataConverter: dc})
 
-		memo := map[string]interface{}{
+		memo := map[string]any{
 			"testMemo": make(chan int),
 		}
 		wf := func(ctx Context) string { panic("this is just a stub") }

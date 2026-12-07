@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +29,10 @@ import (
 )
 
 const (
-	consistentQuerySignalCh = "consistent-query-signal-chan"
+	consistentQuerySignalCh      = "consistent-query-signal-chan"
+	workflowLocalVarQueryName    = "workflow-local-var-query"
+	workflowLocalVarUpdateName   = "workflow-local-var-update"
+	workflowLocalVarFinishSignal = "workflow-local-var-finish"
 )
 
 type Workflows struct{}
@@ -519,6 +523,57 @@ func (w *Workflows) ContinueAsNew(ctx workflow.Context, count int, taskQueue str
 	return -1, workflow.NewContinueAsNewError(ctx, w.ContinueAsNew, count-1, taskQueue)
 }
 
+func (w *Workflows) WorkflowLocalVar(ctx workflow.Context, value string) (string, error) {
+	local := workflow.NewLocalVar[string](ctx)
+	if existing := local.Get(ctx); existing != "" {
+		return "", fmt.Errorf("workflow LocalVar was already set to %q at run start", existing)
+	}
+	local.Set(ctx, value)
+	if err := workflow.SetQueryHandler(ctx, workflowLocalVarQueryName, func() (string, error) {
+		return local.Get(ctx), nil
+	}); err != nil {
+		return "", err
+	}
+	if err := workflow.SetUpdateHandler(ctx, workflowLocalVarUpdateName, func(ctx workflow.Context, value string) (string, error) {
+		local.Set(ctx, value)
+		return local.Get(ctx), nil
+	}); err != nil {
+		return "", err
+	}
+	workflow.GetSignalChannel(ctx, workflowLocalVarFinishSignal).Receive(ctx, nil)
+	return local.Get(ctx), nil
+}
+
+func (w *Workflows) WorkflowLocalVarChild(ctx workflow.Context) (string, error) {
+	return workflow.NewLocalVar[string](ctx).Get(ctx), nil
+}
+
+func (w *Workflows) WorkflowLocalVarParent(ctx workflow.Context) (string, error) {
+	local := workflow.NewLocalVar[string](ctx)
+	local.Set(ctx, "parent")
+	var childValue string
+	if err := workflow.ExecuteChildWorkflow(ctx, w.WorkflowLocalVarChild).Get(ctx, &childValue); err != nil {
+		return "", err
+	}
+	if childValue != "" {
+		return "", fmt.Errorf("child workflow LocalVar = %q, want empty", childValue)
+	}
+	return local.Get(ctx), nil
+}
+
+func (w *Workflows) WorkflowLocalVarContinueAsNew(ctx workflow.Context, continued bool) (string, error) {
+	local := workflow.NewLocalVar[string](ctx)
+	value := local.Get(ctx)
+	if continued {
+		return value, nil
+	}
+	if value != "" {
+		return "", fmt.Errorf("initial workflow LocalVar = %q, want empty", value)
+	}
+	local.Set(ctx, "previous run")
+	return "", workflow.NewContinueAsNewError(ctx, w.WorkflowLocalVarContinueAsNew, true)
+}
+
 func (w *Workflows) ContinueAsNewWithOptions(ctx workflow.Context, count int, taskQueue string) (string, error) {
 	info := workflow.GetInfo(ctx)
 	tq := info.TaskQueueName
@@ -823,7 +878,7 @@ func (w *Workflows) ChildWorkflowWithCustomRetryPolicy(ctx workflow.Context, exp
 	return w.childWorkflowWithRetryPolicy(ctx, w.childWithCustomRetryPolicy, expectedMaximumAttempts, iterations)
 }
 
-func (w *Workflows) childWorkflowWithRetryPolicy(ctx workflow.Context, wfFunc interface{}, expectedMaximumAttempts int, iterations int) error {
+func (w *Workflows) childWorkflowWithRetryPolicy(ctx workflow.Context, wfFunc any, expectedMaximumAttempts int, iterations int) error {
 	const (
 		// Note that this value is different from the one specified by the parent workflow.
 		// See IntegrationTestSuite::testChildWFWithRetryPolicy.
@@ -891,8 +946,8 @@ func (w *Workflows) ChildWorkflowSuccess(ctx workflow.Context) (result string, e
 	opts := workflow.ChildWorkflowOptions{
 		WorkflowTaskTimeout:      5 * time.Second,
 		WorkflowExecutionTimeout: 10 * time.Second,
-		Memo:                     map[string]interface{}{"memoKey": "memoVal"},
-		SearchAttributes:         map[string]interface{}{"CustomKeywordField": "searchAttrVal"},
+		Memo:                     map[string]any{"memoKey": "memoVal"},
+		SearchAttributes:         map[string]any{"CustomKeywordField": "searchAttrVal"},
 	}
 	ctx = workflow.WithChildOptions(ctx, opts)
 	err = workflow.ExecuteChildWorkflow(ctx, w.childForMemoAndSearchAttr).Get(ctx, &result)
@@ -990,11 +1045,6 @@ func (w *Workflows) ChildWorkflowAndParentCancel(ctx workflow.Context) error {
 	if err != nil {
 		return err
 	}
-
-	cwo := workflow.ChildWorkflowOptions{
-		WorkflowRunTimeout: time.Second * 2,
-	}
-	ctx = workflow.WithChildOptions(ctx, cwo)
 
 	childWorkflowFuture := workflow.ExecuteChildWorkflow(ctx, w.childWorkflowWaitOnContextCancel)
 
@@ -1331,7 +1381,7 @@ func (w *Workflows) RaceOnCacheEviction(ctx workflow.Context, testCase string) e
 		// Since the main workflow function returns before this timer finishes the code will never run past it
 		_ = workflow.Sleep(ctx, time.Hour)
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		workflow.Go(ctx, re)
 	}
 	// Returning will eventually cause all the other go routines to clean up and call goexit in parallel
@@ -1353,7 +1403,7 @@ func (w *Workflows) CancelMultipleCommandsOverMultipleTasks(ctx workflow.Context
 	// Start a timer that will be canceled when the workflow is
 	_ = workflow.NewTimer(ctx, time.Minute*10)
 	// Throw in a side effect for fun
-	_ = workflow.SideEffect(ctx, func(ctx workflow.Context) interface{} {
+	_ = workflow.SideEffect(ctx, func(ctx workflow.Context) any {
 		return "hi!"
 	})
 	// Include a timer we cancel across the wf task
@@ -1433,7 +1483,7 @@ func (w *Workflows) MutatingUpdateValidatorWorkflow(ctx workflow.Context) (strin
 }
 
 func (w *Workflows) MutatingSideEffectWorkflow(ctx workflow.Context) (string, error) {
-	encodedValue := workflow.SideEffect(ctx, func(ctx workflow.Context) interface{} {
+	encodedValue := workflow.SideEffect(ctx, func(ctx workflow.Context) any {
 		_ = workflow.Sleep(ctx, 45*time.Second)
 		return "fail"
 	})
@@ -1443,10 +1493,10 @@ func (w *Workflows) MutatingSideEffectWorkflow(ctx workflow.Context) (string, er
 }
 
 func (w *Workflows) MutatingMutableSideEffectWorkflow(ctx workflow.Context) (string, error) {
-	encodedValue := workflow.MutableSideEffect(ctx, "test-id", func(ctx workflow.Context) interface{} {
+	encodedValue := workflow.MutableSideEffect(ctx, "test-id", func(ctx workflow.Context) any {
 		_ = workflow.Sleep(ctx, 45*time.Second)
 		return "fail"
-	}, func(a, b interface{}) bool {
+	}, func(a, b any) bool {
 		return false
 	})
 	var sideEffectValue string
@@ -1491,6 +1541,19 @@ func (w *Workflows) ShutdownDuringActiveTimerActivityWorkflow(ctx workflow.Conte
 		if err := workflow.ExecuteActivity(ctx, "EmptyActivity").Get(ctx, nil); err != nil {
 			return err
 		}
+	}
+}
+
+func (w *Workflows) StickyCacheSharedWorkerLifecycle(ctx workflow.Context) error {
+	count := 0
+	if err := workflow.SetQueryHandler(ctx, "sticky-cache-count", func() (int, error) { return count, nil }); err != nil {
+		return err
+	}
+	signals := workflow.GetSignalChannel(ctx, "sticky-cache-increment")
+	for {
+		var increment int
+		signals.Receive(ctx, &increment)
+		count += increment
 	}
 }
 
@@ -1705,7 +1768,7 @@ func (w *Workflows) WorkflowWithParallelLocalActivities(ctx workflow.Context) (s
 	var activities *Activities
 	var futures []workflow.Future
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		futures = append(futures, workflow.ExecuteLocalActivity(ctx, activities.Echo, 0, i))
 	}
 
@@ -1753,7 +1816,7 @@ func (w *Workflows) WorkflowWithParallelLongLocalActivityAndHeartbeat(ctx workfl
 	activities := Activities{}
 	var futures []workflow.Future
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		futures = append(futures, workflow.ExecuteLocalActivity(ctx, activities.Echo, 5, i))
 	}
 
@@ -1906,13 +1969,13 @@ func (w *Workflows) WorkflowWithLocalActivityRetriesAndPartialRetryPolicy(ctx wo
 func (w *Workflows) WorkflowWithParallelSideEffects(ctx workflow.Context) (string, error) {
 	var futures []workflow.Future
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		valueToSet := i
 		future, setter := workflow.NewFuture(ctx)
 		futures = append(futures, future)
 
 		workflow.Go(ctx, func(ctx workflow.Context) {
-			encodedValue := workflow.SideEffect(ctx, func(ctx workflow.Context) interface{} {
+			encodedValue := workflow.SideEffect(ctx, func(ctx workflow.Context) any {
 				return valueToSet
 			})
 			var sideEffectValue int
@@ -1938,7 +2001,7 @@ func (w *Workflows) WorkflowWithParallelSideEffects(ctx workflow.Context) (strin
 func (w *Workflows) WorkflowWithParallelMutableSideEffects(ctx workflow.Context) (string, error) {
 	var futures []workflow.Future
 
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		valueToSet := i
 		future, setter := workflow.NewFuture(ctx)
 		futures = append(futures, future)
@@ -1947,10 +2010,10 @@ func (w *Workflows) WorkflowWithParallelMutableSideEffects(ctx workflow.Context)
 			encodedValue := workflow.MutableSideEffect(
 				ctx,
 				strconv.Itoa(valueToSet),
-				func(ctx workflow.Context) interface{} {
+				func(ctx workflow.Context) any {
 					return valueToSet
 				},
-				func(a interface{}, b interface{}) bool {
+				func(a any, b any) bool {
 					return a == b
 				},
 			)
@@ -2318,7 +2381,7 @@ func (w *Workflows) CancelTimerConcurrentWithOtherCommandWorkflow(ctx workflow.C
 	return result, nil
 }
 
-func (w *Workflows) WaitSignalReturnParam(ctx workflow.Context, v interface{}) (interface{}, error) {
+func (w *Workflows) WaitSignalReturnParam(ctx workflow.Context, v any) (any, error) {
 	// Wait for signal before returning
 	s := workflow.NewSelector(ctx)
 	signalCh := workflow.GetSignalChannel(ctx, "done-signal")
@@ -2338,23 +2401,6 @@ func (w *Workflows) ActivityWaitForWorkerStop(ctx workflow.Context, timeout time
 	var s string
 	err := workflow.ExecuteActivity(ctx, "WaitForWorkerStop", timeout).Get(ctx, &s)
 	return s, err
-}
-
-func (w *Workflows) ActivityHeartbeatUntilSignal(ctx workflow.Context) error {
-	ch := workflow.GetSignalChannel(ctx, "cancel")
-	actCtx, actCancel := workflow.WithCancel(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-		StartToCloseTimeout: 5 * time.Hour,
-		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
-		WaitForCancellation: true,
-		HeartbeatTimeout:    1 * time.Second,
-	}))
-	var a *Activities
-	actFut := workflow.ExecuteActivity(actCtx, a.HeartbeatUntilCanceled, 100*time.Millisecond)
-
-	// Wait for signal then cancel
-	ch.Receive(ctx, nil)
-	actCancel()
-	return actFut.Get(ctx, nil)
 }
 
 func (w *Workflows) CancelChildAndExecuteActivityRace(ctx workflow.Context) error {
@@ -2431,9 +2477,9 @@ func (w *Workflows) InterceptorCalls(ctx workflow.Context, someVal string) (stri
 	_ = workflow.SignalExternalWorkflow(ctx, "badid", "", "badsignal", nil).Get(ctx, nil)
 	_ = workflow.UpsertSearchAttributes(ctx, nil)
 	_ = workflow.UpsertMemo(ctx, nil)
-	workflow.SideEffect(ctx, func(workflow.Context) interface{} { return "sideeffect" })
+	workflow.SideEffect(ctx, func(workflow.Context) any { return "sideeffect" })
 	workflow.MutableSideEffect(ctx, "badid",
-		func(workflow.Context) interface{} { return "mutablesideeffect" }, reflect.DeepEqual)
+		func(workflow.Context) any { return "mutablesideeffect" }, reflect.DeepEqual)
 	workflow.GetVersion(ctx, "badchangeid", 2, 3)
 	workflow.IsReplaying(ctx)
 	workflow.HasLastCompletionResult(ctx)
@@ -2466,6 +2512,63 @@ func (w *Workflows) WaitSignalToStartVersionedTwo(ctx workflow.Context) (string,
 	var value string
 	workflow.GetSignalChannel(ctx, "start-signal").Receive(ctx, &value)
 	return value + "_v2", nil
+}
+
+type childWorkflowVersioningOverride int
+
+const (
+	childWorkflowVersioningOverridePinned childWorkflowVersioningOverride = iota
+	childWorkflowVersioningOverrideAutoUpgrade
+	childWorkflowVersioningOverrideOneTime
+)
+
+func (w *Workflows) ChildWorkflowWithVersioningOverride(
+	ctx workflow.Context,
+	targetVersion worker.WorkerDeploymentVersion,
+	overrideType childWorkflowVersioningOverride,
+) (string, error) {
+	var versioningOverride client.VersioningOverride
+	switch overrideType {
+	case childWorkflowVersioningOverridePinned:
+		versioningOverride = &client.PinnedVersioningOverride{
+			Version: targetVersion,
+		}
+	case childWorkflowVersioningOverrideAutoUpgrade:
+		versioningOverride = &client.AutoUpgradeVersioningOverride{}
+	case childWorkflowVersioningOverrideOneTime:
+		versioningOverride = &client.OneTimeVersioningOverride{
+			TargetVersion: targetVersion,
+		}
+	default:
+		return "", fmt.Errorf("unknown child workflow versioning override type: %d", overrideType)
+	}
+
+	childWorkflowID := workflow.GetInfo(ctx).WorkflowExecution.ID + "-child"
+	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		WorkflowID:         childWorkflowID,
+		VersioningOverride: versioningOverride,
+	})
+	child := workflow.ExecuteChildWorkflow(childCtx, "WaitSignalToStartVersioned")
+
+	var childExecution workflow.Execution
+	if err := child.GetChildWorkflowExecution().Get(ctx, &childExecution); err != nil {
+		return "", err
+	}
+
+	workflow.GetSignalChannel(ctx, "start-child").Receive(ctx, nil)
+	if err := workflow.SignalExternalWorkflow(
+		ctx,
+		childExecution.ID,
+		childExecution.RunID,
+		"start-signal",
+		"prefix",
+	).Get(ctx, nil); err != nil {
+		return "", err
+	}
+
+	var result string
+	err := child.Get(ctx, &result)
+	return result, err
 }
 
 func (w *Workflows) BuildIDWorkflow(ctx workflow.Context) error {
@@ -2894,9 +2997,9 @@ func (w *Workflows) WorkflowWithRejectableUpdate(ctx workflow.Context) error {
 func (w *Workflows) WorkflowWithUpdate(ctx workflow.Context) error {
 	workflow.SetUpdateHandlerWithOptions(ctx, "update",
 		func(ctx workflow.Context, count int) error {
-			for i := 0; i < count; i++ {
+			for range count {
 				var i int
-				err := workflow.SideEffect(ctx, func(ctx workflow.Context) interface{} {
+				err := workflow.SideEffect(ctx, func(ctx workflow.Context) any {
 					return mathrand.IntN(4)
 				}).Get(&i)
 				if err != nil {
@@ -3144,7 +3247,7 @@ func (w *Workflows) UpsertSearchAttributesConditional(ctx workflow.Context, maxT
 	if searchAttr == "set" {
 		err = workflow.Sleep(ctx, 100*time.Millisecond)
 	} else if searchAttr == "unset" {
-		err = workflow.UpsertSearchAttributes(ctx, map[string]interface{}{"CustomKeywordField": "set"})
+		err = workflow.UpsertSearchAttributes(ctx, map[string]any{"CustomKeywordField": "set"})
 	} else {
 		return errors.New("unkown search attribute value")
 	}
@@ -3188,7 +3291,7 @@ func (w *Workflows) UpsertMemoConditional(ctx workflow.Context, maxTicks int) er
 	if memoValue == "set" {
 		err = workflow.Sleep(ctx, 100*time.Millisecond)
 	} else if memoValue == "unset" {
-		err = workflow.UpsertMemo(ctx, map[string]interface{}{"TestMemo": "set"})
+		err = workflow.UpsertMemo(ctx, map[string]any{"TestMemo": "set"})
 	} else {
 		return errors.New("memo unknown value")
 	}
@@ -3249,8 +3352,8 @@ func (w *Workflows) MutableSideEffect(ctx workflow.Context, startVal int) (currV
 		err = workflow.MutableSideEffect(
 			ctx,
 			"side-effect-1",
-			func(ctx workflow.Context) interface{} { return retVal },
-			func(a, b interface{}) bool { return a.(int) == b.(int) },
+			func(ctx workflow.Context) any { return retVal },
+			func(a, b any) bool { return a.(int) == b.(int) },
 		).Get(&newVal)
 		if retVal != newVal {
 			log.Panicf("MutableSideEffect did not return expected value %d == %d", retVal, newVal)
@@ -3289,7 +3392,7 @@ func (w *Workflows) MutableSideEffect(ctx workflow.Context, startVal int) (currV
 
 func (w *Workflows) VersionLoopWorkflow(ctx workflow.Context, changeIDs []string, iterations int) error {
 	for _, changeID := range changeIDs {
-		for i := 0; i < iterations; i++ {
+		for i := range iterations {
 			workflow.GetVersion(ctx, fmt.Sprintf("%s:%d", changeID, i), workflow.DefaultVersion, 1)
 		}
 		err := workflow.Sleep(ctx, time.Second)
@@ -3341,7 +3444,7 @@ func (w *Workflows) HeartbeatSpecificCount(ctx workflow.Context, interval time.D
 	return workflow.ExecuteActivity(ctx, activities.HeartbeatSpecificCount, interval, count).Get(ctx, nil)
 }
 
-func (w *Workflows) UpsertMemo(ctx workflow.Context, memo map[string]interface{}) (*commonpb.Memo, error) {
+func (w *Workflows) UpsertMemo(ctx workflow.Context, memo map[string]any) (*commonpb.Memo, error) {
 	err := workflow.UpsertMemo(ctx, memo)
 	if err != nil {
 		return nil, err
@@ -3512,7 +3615,7 @@ func (w *Workflows) RunsLocalAndNonlocalActsWithRetries(ctx workflow.Context, nu
 		StartToCloseTimeout: time.Minute,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 3, InitialInterval: time.Millisecond, BackoffCoefficient: 1},
 	})
-	for i := 0; i < numOfEachActKind; i++ {
+	for i := range numOfEachActKind {
 		a := workflow.ExecuteLocalActivity(localActivityCtx, activities.failNTimes, actFailTimes, i)
 		futures = append(futures, a)
 	}
@@ -3520,7 +3623,7 @@ func (w *Workflows) RunsLocalAndNonlocalActsWithRetries(ctx workflow.Context, nu
 		StartToCloseTimeout: time.Minute,
 		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 3, InitialInterval: time.Millisecond, BackoffCoefficient: 1},
 	})
-	for i := 0; i < numOfEachActKind; i++ {
+	for i := range numOfEachActKind {
 		a := workflow.ExecuteActivity(activityCtx, activities.failNTimes, actFailTimes, i)
 		futures = append(futures, a)
 	}
@@ -3575,7 +3678,7 @@ func (w *Workflows) SelectorBlockSignal(ctx workflow.Context) (string, error) {
 
 func (w *Workflows) CommandsFuzz(ctx workflow.Context) error {
 	var seed uint64
-	if err := workflow.SideEffect(ctx, func(ctx workflow.Context) interface{} {
+	if err := workflow.SideEffect(ctx, func(ctx workflow.Context) any {
 		return time.Now().UnixNano()
 	}).Get(&seed); err != nil {
 		return err
@@ -3584,7 +3687,7 @@ func (w *Workflows) CommandsFuzz(ctx workflow.Context) error {
 
 	iterations := 10
 
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		cmd := rnd.IntN(7)
 
 		switch cmd {
@@ -3621,7 +3724,7 @@ func (w *Workflows) CommandsFuzz(ctx workflow.Context) error {
 			}
 		case 4:
 			// UpsertMemo
-			if err := workflow.UpsertMemo(ctx, map[string]interface{}{"TestMemo": "set"}); err != nil {
+			if err := workflow.UpsertMemo(ctx, map[string]any{"TestMemo": "set"}); err != nil {
 				return err
 			}
 		case 5:
@@ -3717,9 +3820,33 @@ func (w *Workflows) SessionCancelNDE(ctx workflow.Context) error {
 // caller workflows. The package-level vars below close over it.
 var temporalOpEndpoint string
 
-const temporalOpServiceName = "temporal-op-test"
+const (
+	temporalOpServiceName                    = "temporal-op-test"
+	temporalOpCancelActivitySignal           = "cancel-activity-operation"
+	temporalOpCustomCancelActivityReason     = "terminated by custom Nexus cancellation"
+	temporalOpCancelActivityResultCanceled   = "canceled"
+	temporalOpCancelActivityResultTerminated = "terminated"
+)
 
 func (w *Workflows) TemporalOpEcho(_ workflow.Context, input string) (string, error) {
+	return input, nil
+}
+
+func (w *Workflows) TemporalOpUpdateTarget(ctx workflow.Context) error {
+	updated := false
+	if err := workflow.SetUpdateHandler(ctx, "echo", func(_ workflow.Context, input string) (string, error) {
+		updated = true
+		return input, nil
+	}); err != nil {
+		return err
+	}
+	return workflow.Await(ctx, func() bool { return updated && workflow.AllHandlersFinished(ctx) })
+}
+
+func (w *Workflows) TemporalOpContinueAsNewOnce(ctx workflow.Context, input string) (string, error) {
+	if workflow.GetInfo(ctx).ContinuedExecutionRunID == "" {
+		return "", workflow.NewContinueAsNewError(ctx, w.TemporalOpContinueAsNewOnce, input)
+	}
 	return input, nil
 }
 
@@ -3744,6 +3871,22 @@ var temporalOpAsyncTypedOp = temporalnexus.MustNewTemporalOperation(temporalnexu
 	Name: "async-typed-op",
 	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
 		return temporalnexus.StartWorkflow(ctx, nc, client.StartWorkflowOptions{ID: input}, (*Workflows)(nil).TemporalOpEcho, input)
+	},
+})
+
+var temporalOpAsyncUpdateOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "async-update-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		return temporalnexus.StartUpdateWorkflow[string](ctx, nc, client.UpdateWorkflowOptions{
+			WorkflowID: input, UpdateID: input, UpdateName: "echo", Args: []any{input}, WaitForStage: client.WorkflowUpdateStageAccepted,
+		})
+	},
+})
+
+var temporalOpAsyncContinueAsNewOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "async-continue-as-new-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		return temporalnexus.StartWorkflow(ctx, nc, client.StartWorkflowOptions{ID: input}, (*Workflows)(nil).TemporalOpContinueAsNewOnce, input)
 	},
 })
 
@@ -3795,6 +3938,16 @@ var temporalOpAsyncActivityOp = temporalnexus.MustNewTemporalOperation(temporaln
 	},
 })
 
+var temporalOpAsyncCompletionActivityOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "async-completion-activity-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		return temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+			ID:                  "act-" + input,
+			StartToCloseTimeout: 30 * time.Second,
+		}, (*Activities)(nil).NexusAsyncComplete, input)
+	},
+})
+
 var temporalOpAsyncUntypedActivityOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
 	Name: "async-untyped-activity-op",
 	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
@@ -3802,6 +3955,135 @@ var temporalOpAsyncUntypedActivityOp = temporalnexus.MustNewTemporalOperation(te
 			ID:                  "act-untyped-" + input,
 			StartToCloseTimeout: 30 * time.Second,
 		}, (*Activities)(nil).EchoString, input)
+	},
+})
+
+var temporalOpDoubleStartActivityOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "double-start-activity-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		first, err := temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+			ID:                  "double-start-first-" + input,
+			StartToCloseTimeout: 30 * time.Second,
+		}, (*Activities)(nil).EchoString, input)
+		if err != nil {
+			return first, err
+		}
+		_, secondErr := temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+			ID:                  "double-start-second-" + input,
+			StartToCloseTimeout: 30 * time.Second,
+		}, (*Activities)(nil).EchoString, input)
+		var handlerErr *nexus.HandlerError
+		if !errors.As(secondErr, &handlerErr) ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
+			!strings.Contains(handlerErr.Message, "only one async operation can be started per operation invocation") {
+			return first, fmt.Errorf("expected second activity start to return the async-start INTERNAL, got %v", secondErr)
+		}
+		return first, nil
+	},
+})
+
+type temporalOpAsyncHandlerRetryState struct {
+	sync.Mutex
+	requestIDs []string
+}
+
+var temporalOpDoubleSignalOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "double-signal-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		result, err := temporalnexus.StartWorkflow(ctx, nc, client.StartWorkflowOptions{ID: input}, (*Workflows)(nil).TemporalOpWaitForSignal, input)
+		if err != nil {
+			return result, err
+		}
+		// The first signal uses up the invocation's only signal, so a second one is rejected even
+		// though it targets a different workflow.
+		if err := nc.GetWorkflowClient().SignalWorkflow(ctx, input, "", "my-signal", "signaled-"+input); err != nil {
+			return result, err
+		}
+		secondErr := nc.GetWorkflowClient().SignalWorkflow(ctx, input+"-other", "", "my-signal", "second-"+input)
+		var handlerErr *nexus.HandlerError
+		if !errors.As(secondErr, &handlerErr) ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
+			!strings.Contains(handlerErr.Message, "only one signal can be sent per Nexus operation invocation") {
+			return result, fmt.Errorf("expected second signal to return the one-signal INTERNAL, got %v", secondErr)
+		}
+		return result, nil
+	},
+})
+
+var temporalOpAsyncHandlerRetryStates sync.Map
+
+var temporalOpAsyncHandlerRetryActivityOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "async-handler-retry-activity-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, opts temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		handle, err := temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+			ID:                       "async-handler-retry-act-" + input,
+			StartToCloseTimeout:      30 * time.Second,
+			ActivityIDConflictPolicy: enumspb.ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING,
+			RetryPolicy:              &temporal.RetryPolicy{MaximumAttempts: 1},
+		}, delayedEchoNexusActivity, input)
+		if err != nil {
+			return handle, err
+		}
+
+		value, _ := temporalOpAsyncHandlerRetryStates.LoadOrStore(input, &temporalOpAsyncHandlerRetryState{})
+		state := value.(*temporalOpAsyncHandlerRetryState)
+		state.Lock()
+		state.requestIDs = append(state.requestIDs, opts.RequestID)
+		attempt := len(state.requestIDs)
+		state.Unlock()
+		if attempt == 1 {
+			return temporalnexus.TemporalOperationResult[string]{}, &nexus.HandlerError{
+				Type:          nexus.HandlerErrorTypeInternal,
+				Message:       "force async handler redelivery after starting activity",
+				RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+			}
+		}
+		return handle, nil
+	},
+})
+
+// TemporalOpCountSignals returns how many "my-signal" deliveries reached the workflow before "done".
+func (w *Workflows) TemporalOpCountSignals(ctx workflow.Context, _ string) (int, error) {
+	workflow.GetSignalChannel(ctx, "done").Receive(ctx, nil)
+	count := 0
+	for workflow.GetSignalChannel(ctx, "my-signal").ReceiveAsync(nil) {
+		count++
+	}
+	return count, nil
+}
+
+var temporalOpSignalHandlerRetryStates sync.Map
+
+// temporalOpSignalHandlerRetryOp fails its first attempt after signaling, forcing the Nexus task to
+// be redelivered. Both attempts signal with the operation's request ID, so the server must dedupe
+// the second one and the target workflow must observe exactly one signal.
+var temporalOpSignalHandlerRetryOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "signal-handler-retry-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, opts temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		_, err := nc.GetWorkflowClient().SignalWithStartWorkflow(ctx, input, "my-signal", input,
+			client.StartWorkflowOptions{
+				ID:        input,
+				TaskQueue: temporalnexus.GetOperationInfo(ctx).TaskQueue,
+			},
+			(*Workflows)(nil).TemporalOpCountSignals, input)
+		if err != nil {
+			return temporalnexus.TemporalOperationResult[string]{}, err
+		}
+
+		value, _ := temporalOpSignalHandlerRetryStates.LoadOrStore(input, &temporalOpAsyncHandlerRetryState{})
+		state := value.(*temporalOpAsyncHandlerRetryState)
+		state.Lock()
+		state.requestIDs = append(state.requestIDs, opts.RequestID)
+		attempt := len(state.requestIDs)
+		state.Unlock()
+		if attempt == 1 {
+			return temporalnexus.TemporalOperationResult[string]{}, &nexus.HandlerError{
+				Type:          nexus.HandlerErrorTypeInternal,
+				Message:       "force handler redelivery after signalling",
+				RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+			}
+		}
+		return temporalnexus.NewSyncResult("signaled-" + input), nil
 	},
 })
 
@@ -3813,6 +4095,30 @@ var temporalOpCancelActivityOp = temporalnexus.MustNewTemporalOperation(temporal
 			StartToCloseTimeout: 60 * time.Second,
 			HeartbeatTimeout:    5 * time.Second,
 		}, waitForCancelNexusActivity, time.Minute)
+	},
+})
+
+var temporalOpCustomCancelActivityCalls sync.Map
+var temporalOpCustomCancelActivityRunIDs sync.Map
+
+var temporalOpCustomCancelActivityOp = temporalnexus.MustNewTemporalOperation(temporalnexus.TemporalOperationOptions[string, string]{
+	Name: "custom-cancel-activity-op",
+	Start: func(ctx context.Context, nc temporalnexus.NexusClient, input string, _ temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[string], error) {
+		return temporalnexus.StartActivity(ctx, nc, client.StartActivityOptions{
+			ID:                  "custom-cancel-act-" + input,
+			StartToCloseTimeout: 60 * time.Second,
+			HeartbeatTimeout:    5 * time.Second,
+		}, waitForCancelNexusActivity, time.Minute)
+	},
+	CancelActivityExecution: func(ctx context.Context, c client.Client, opts temporalnexus.CancelTemporalActivityExecutionOptions, _ nexus.CancelOperationOptions) error {
+		value, _ := temporalOpCustomCancelActivityCalls.LoadOrStore(opts.ActivityID, &atomic.Int32{})
+		value.(*atomic.Int32).Add(1)
+		temporalOpCustomCancelActivityRunIDs.Store(opts.ActivityID, opts.RunID)
+		handle := c.GetActivityHandle(client.GetActivityHandleOptions{
+			ActivityID: opts.ActivityID,
+			RunID:      opts.RunID,
+		})
+		return handle.Terminate(ctx, client.TerminateActivityOptions{Reason: temporalOpCustomCancelActivityReason})
 	},
 })
 
@@ -4097,13 +4403,21 @@ var temporalOpService = func() *nexus.Service {
 	if err := s.Register(
 		temporalOpSyncOp,
 		temporalOpAsyncTypedOp,
+		temporalOpAsyncContinueAsNewOp,
+		temporalOpAsyncUpdateOp,
 		temporalOpAsyncUntypedOp,
 		temporalOpCancelOp,
 		temporalOpCustomCancelOp,
 		temporalOpClientInStartOp,
 		temporalOpAsyncActivityOp,
+		temporalOpAsyncCompletionActivityOp,
 		temporalOpAsyncUntypedActivityOp,
+		temporalOpDoubleStartActivityOp,
+		temporalOpDoubleSignalOp,
+		temporalOpSignalHandlerRetryOp,
+		temporalOpAsyncHandlerRetryActivityOp,
 		temporalOpCancelActivityOp,
+		temporalOpCustomCancelActivityOp,
 		temporalOpFailingActivityOp,
 		temporalOpTimeoutActivityOp,
 		temporalOpScheduleToCloseTimeoutActivityOp,
@@ -4130,6 +4444,18 @@ func (w *Workflows) TemporalOpAsyncTypedCaller(ctx workflow.Context, input strin
 	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
 	var result string
 	return result, c.ExecuteOperation(ctx, temporalOpAsyncTypedOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
+func (w *Workflows) TemporalOpAsyncUpdateCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpAsyncUpdateOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
+func (w *Workflows) TemporalOpAsyncContinueAsNewCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpAsyncContinueAsNewOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
 }
 
 func (w *Workflows) TemporalOpAsyncUntypedCaller(ctx workflow.Context, input string) (string, error) {
@@ -4173,14 +4499,89 @@ func (w *Workflows) TemporalOpAsyncActivityCaller(ctx workflow.Context, input st
 	return result, c.ExecuteOperation(ctx, temporalOpAsyncActivityOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
 }
 
+func (w *Workflows) TemporalOpAsyncCompletionActivityCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpAsyncCompletionActivityOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
 func (w *Workflows) TemporalOpAsyncUntypedActivityCaller(ctx workflow.Context, input string) (string, error) {
 	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
 	var result string
 	return result, c.ExecuteOperation(ctx, temporalOpAsyncUntypedActivityOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
 }
 
+func (w *Workflows) TemporalOpDoubleStartActivityCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpDoubleStartActivityOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
+func (w *Workflows) TemporalOpDoubleSignalCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpDoubleSignalOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
+func (w *Workflows) TemporalOpSignalHandlerRetryCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpSignalHandlerRetryOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
+func (w *Workflows) TemporalOpAsyncHandlerRetryActivityCaller(ctx workflow.Context, input string) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	var result string
+	return result, c.ExecuteOperation(ctx, temporalOpAsyncHandlerRetryActivityOp, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+}
+
 func (w *Workflows) TemporalOpCancelActivityCaller(ctx workflow.Context, input string) (string, error) {
-	return w.runTemporalOpCancelCaller(ctx, temporalOpCancelActivityOp, input)
+	return w.runTemporalOpCancelActivityCaller(ctx, temporalOpCancelActivityOp, input, temporalOpCancelActivityResultCanceled)
+}
+
+func (w *Workflows) TemporalOpCustomCancelActivityCaller(ctx workflow.Context, input string) (string, error) {
+	return w.runTemporalOpCancelActivityCaller(ctx, temporalOpCustomCancelActivityOp, input, temporalOpCancelActivityResultTerminated)
+}
+
+func (w *Workflows) runTemporalOpCancelActivityCaller(
+	ctx workflow.Context,
+	op nexus.Operation[string, string],
+	input string,
+	expectedResult string,
+) (string, error) {
+	c := workflow.NewNexusClient(temporalOpEndpoint, temporalOpServiceName)
+	opCtx, opCancel := workflow.WithCancel(ctx)
+	fut := c.ExecuteOperation(opCtx, op, input, workflow.NexusOperationOptions{})
+	var exec workflow.NexusOperationExecution
+	if err := fut.GetNexusOperationExecution().Get(ctx, &exec); err != nil {
+		return "", fmt.Errorf("expected start to succeed: %w", err)
+	}
+
+	workflow.GetSignalChannel(ctx, temporalOpCancelActivitySignal).Receive(ctx, nil)
+	opCancel()
+	err := fut.Get(ctx, nil)
+	if err == nil {
+		return "", fmt.Errorf("expected %s error", expectedResult)
+	}
+	var opErr *temporal.NexusOperationError
+	if !errors.As(err, &opErr) {
+		return "", fmt.Errorf("expected NexusOperationError, got %T: %w", err, err)
+	}
+	switch expectedResult {
+	case temporalOpCancelActivityResultCanceled:
+		var canceledErr *temporal.CanceledError
+		if !errors.As(opErr.Unwrap(), &canceledErr) {
+			return "", fmt.Errorf("expected CanceledError, got %T: %w", opErr.Unwrap(), opErr.Unwrap())
+		}
+	case temporalOpCancelActivityResultTerminated:
+		var terminatedErr *temporal.TerminatedError
+		if !errors.As(opErr.Unwrap(), &terminatedErr) {
+			return "", fmt.Errorf("expected TerminatedError, got %T: %w", opErr.Unwrap(), opErr.Unwrap())
+		}
+	default:
+		return "", fmt.Errorf("unexpected expected result %q", expectedResult)
+	}
+	return expectedResult, nil
 }
 
 // runTemporalOpFailingCaller invokes an activity-backed Nexus operation expected to fail
@@ -4302,19 +4703,51 @@ func (w *Workflows) TemporalOpTerminateCallerCaller(ctx workflow.Context, _ stri
 	return result, err
 }
 
+// WorkflowTaskCompletionPagination schedules many activities in a single workflow task so the
+// completion (~5 MiB across the commands) exceeds the gRPC request size limit and must be
+// paginated. Each input is well under the per-blob size limit, so it is the aggregate completion
+// size that drives pagination.
+func (w *Workflows) WorkflowTaskCompletionPagination(ctx workflow.Context) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 30 * time.Second,
+	})
+	input := strings.Repeat("a", 400*1024)
+	var futures []workflow.Future
+	for i := 0; i < 13; i++ {
+		futures = append(futures, workflow.ExecuteActivity(ctx, "ConsumeString", input))
+	}
+	for _, future := range futures {
+		if err := future.Get(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *Workflows) register(worker worker.Worker) {
 	worker.RegisterWorkflow(w.TemporalOpEcho)
+	worker.RegisterWorkflow(w.TemporalOpContinueAsNewOnce)
+	worker.RegisterWorkflow(w.TemporalOpUpdateTarget)
 	worker.RegisterWorkflow(w.TemporalOpWaitForCancel)
 	worker.RegisterWorkflow(w.TemporalOpWaitForSignal)
 	worker.RegisterWorkflow(w.TemporalOpSyncCaller)
 	worker.RegisterWorkflow(w.TemporalOpAsyncTypedCaller)
+	worker.RegisterWorkflow(w.TemporalOpAsyncContinueAsNewCaller)
+	worker.RegisterWorkflow(w.TemporalOpAsyncUpdateCaller)
 	worker.RegisterWorkflow(w.TemporalOpAsyncUntypedCaller)
 	worker.RegisterWorkflow(w.TemporalOpCancelCaller)
 	worker.RegisterWorkflow(w.TemporalOpCustomCancelCaller)
 	worker.RegisterWorkflow(w.TemporalOpClientInStartCaller)
 	worker.RegisterWorkflow(w.TemporalOpAsyncActivityCaller)
+	worker.RegisterWorkflow(w.TemporalOpAsyncCompletionActivityCaller)
 	worker.RegisterWorkflow(w.TemporalOpAsyncUntypedActivityCaller)
+	worker.RegisterWorkflow(w.TemporalOpDoubleStartActivityCaller)
+	worker.RegisterWorkflow(w.TemporalOpDoubleSignalCaller)
+	worker.RegisterWorkflow(w.TemporalOpSignalHandlerRetryCaller)
+	worker.RegisterWorkflow(w.TemporalOpCountSignals)
+	worker.RegisterWorkflow(w.TemporalOpAsyncHandlerRetryActivityCaller)
 	worker.RegisterWorkflow(w.TemporalOpCancelActivityCaller)
+	worker.RegisterWorkflow(w.TemporalOpCustomCancelActivityCaller)
 	worker.RegisterWorkflow(w.TemporalOpFailingActivityCaller)
 	worker.RegisterWorkflow(w.TemporalOpTimeoutActivityCaller)
 	worker.RegisterWorkflow(w.TemporalOpScheduleToCloseTimeoutCaller)
@@ -4344,8 +4777,11 @@ func (w *Workflows) register(worker worker.Worker) {
 	worker.RegisterWorkflow(w.ActivityRetryOnTimeout)
 	worker.RegisterWorkflow(w.ActivityRetryOptionsChange)
 	worker.RegisterWorkflow(w.ActivityWaitForWorkerStop)
-	worker.RegisterWorkflow(w.ActivityHeartbeatUntilSignal)
 	worker.RegisterWorkflow(w.ShutdownDuringActiveTimerActivityWorkflow)
+	worker.RegisterWorkflowWithOptions(
+		w.StickyCacheSharedWorkerLifecycle,
+		workflow.RegisterOptions{Name: "StickyCacheSharedWorkerLifecycle"},
+	)
 	worker.RegisterWorkflow(w.Basic)
 	worker.RegisterWorkflow(w.Deadlocked)
 	worker.RegisterWorkflow(w.DeadlockedWithLocalActivity)
@@ -4384,6 +4820,10 @@ func (w *Workflows) register(worker worker.Worker) {
 	worker.RegisterWorkflow(w.ConsistentQueryWorkflow)
 	worker.RegisterWorkflow(w.ContextPropagator)
 	worker.RegisterWorkflow(w.ContinueAsNew)
+	worker.RegisterWorkflow(w.WorkflowLocalVar)
+	worker.RegisterWorkflow(w.WorkflowLocalVarChild)
+	worker.RegisterWorkflow(w.WorkflowLocalVarParent)
+	worker.RegisterWorkflow(w.WorkflowLocalVarContinueAsNew)
 	worker.RegisterWorkflow(w.UpsertSearchAttributesConditional)
 	worker.RegisterWorkflow(w.UpsertMemoConditional)
 	worker.RegisterWorkflow(w.ContinueAsNewAfterUnsetSearchAttribute)
@@ -4466,6 +4906,7 @@ func (w *Workflows) register(worker worker.Worker) {
 	worker.RegisterWorkflow(w.AwaitWithOptions)
 	worker.RegisterWorkflow(w.WorkflowWithRejectableUpdate)
 	worker.RegisterWorkflow(w.WorkflowWithUpdate)
+	worker.RegisterWorkflow(w.WorkflowTaskCompletionPagination)
 
 	worker.RegisterWorkflow(w.child)
 	worker.RegisterWorkflow(w.childWithRetryPolicy)

@@ -3,22 +3,28 @@ package internal
 import (
 	"bytes"
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/api/workflowservicemock/v1"
 	"go.temporal.io/sdk/internal/common/metrics"
 	ilog "go.temporal.io/sdk/internal/log"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -26,7 +32,7 @@ import (
 // sharedNamespaceWorker cancels an in-flight heartbeat RPC. Without the fix
 // (using context.Background() for the RPC), stop() would hang forever because
 // the blocked RPC prevents run() from seeing stopC. With the fix
-// (heartbeatCtx), stop() cancels the context first, unblocking the RPC.
+// (workerCtx), stop() cancels the context first, unblocking the RPC.
 func TestStopCancelsInFlightHeartbeatRPC(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -47,13 +53,13 @@ func TestStopCancelsInFlightHeartbeatRPC(t *testing.T) {
 
 		wfClient := NewServiceClient(mockService, nil, ClientOptions{})
 
-		heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+		workerCtx, workerCtxCancel := context.WithCancel(t.Context())
 		hw := &sharedNamespaceWorker{
 			client:          wfClient,
 			namespace:       "test-ns",
 			interval:        50 * time.Millisecond,
-			workerCtx:       heartbeatCtx,
-			heartbeatCancel: heartbeatCancel,
+			workerCtx:       workerCtx,
+			workerCtxCancel: workerCtxCancel,
 			callbacks: map[string]func() *workerpb.WorkerHeartbeat{
 				"worker1": func() *workerpb.WorkerHeartbeat { return &workerpb.WorkerHeartbeat{} },
 			},
@@ -69,9 +75,158 @@ func TestStopCancelsInFlightHeartbeatRPC(t *testing.T) {
 			t.Fatal("heartbeat RPC did not start")
 		}
 
-		// stop() should return because heartbeatCancel() unblocks the in-flight RPC.
+		// stop() should return because workerCtxCancel() unblocks the in-flight RPC.
 		hw.stop()
 	})
+}
+
+func TestWorkerControlTaskQueueLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		heartbeats        bool
+		commands          bool
+		heartbeatRejected bool
+	}{
+		{name: "unsupported"},
+		{name: "commands without heartbeats", commands: true},
+		{name: "heartbeats only", heartbeats: true},
+		{name: "heartbeats and commands", heartbeats: true, commands: true},
+		{name: "heartbeat rejected", heartbeats: true, commands: true, heartbeatRejected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				service := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+				service.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&workflowservice.DescribeNamespaceResponse{
+						NamespaceInfo: &namespacepb.NamespaceInfo{Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+							WorkerHeartbeats: tc.heartbeats,
+							WorkerCommands:   tc.commands,
+						}},
+					}, nil)
+				if tc.heartbeats {
+					service.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+						Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+					var heartbeatErr error
+					if tc.heartbeatRejected {
+						heartbeatErr = status.Error(codes.Unimplemented, "worker heartbeats not supported")
+					}
+					service.EXPECT().RecordWorkerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+						Return(&workflowservice.RecordWorkerHeartbeatResponse{}, heartbeatErr).AnyTimes()
+				}
+				if tc.heartbeats && tc.commands {
+					service.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+						DoAndReturn(func(ctx context.Context, _ *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}).AnyTimes()
+				}
+
+				client := NewServiceClient(service, nil, ClientOptions{Namespace: "test-ns"})
+				worker := NewAggregatedWorker(client, "worker-queue", WorkerOptions{})
+				hw := worker.executionParams.namespaceWorker
+				require.Empty(t, hw.controlTaskQueue())
+				require.NoError(t, client.heartbeatManager.registerWorker(worker))
+				synctest.Wait()
+				if tc.heartbeats && tc.commands && !tc.heartbeatRejected {
+					require.Equal(t, workerControlTaskQueue("test-ns", client.workerGroupingKey), hw.controlTaskQueue())
+				} else {
+					require.Empty(t, hw.controlTaskQueue())
+				}
+				client.heartbeatManager.unregisterWorker(worker)
+				require.Empty(t, hw.controlTaskQueue())
+			})
+		})
+	}
+}
+
+func TestWorkerCommandPollShutdown(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name               string
+		graceful           bool
+		serverFinishesPoll bool
+	}{
+		{name: "server finishes poll", graceful: true, serverFinishesPoll: true},
+		{name: "server leaves poll open", graceful: true},
+		{name: "legacy namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				service := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+				service.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&workflowservice.DescribeNamespaceResponse{
+						NamespaceInfo: &namespacepb.NamespaceInfo{Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+							WorkerHeartbeats: true, WorkerCommands: true, WorkerPollCompleteOnShutdown: tc.graceful,
+						}},
+					}, nil)
+				service.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+				service.EXPECT().RecordWorkerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&workflowservice.RecordWorkerHeartbeatResponse{}, nil).AnyTimes()
+
+				finishPoll := make(chan struct{})
+				pollResult := make(chan error, 1)
+				var pollCtx context.Context
+				var pollReq *workflowservice.PollNexusTaskQueueRequest
+				service.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+						pollCtx, pollReq = ctx, req
+						select {
+						case <-finishPoll:
+							pollResult <- ctx.Err()
+							return &workflowservice.PollNexusTaskQueueResponse{}, ctx.Err()
+						case <-ctx.Done():
+							pollResult <- ctx.Err()
+							return nil, ctx.Err()
+						}
+					})
+
+				var shutdownReq *workflowservice.ShutdownWorkerRequest
+				if tc.graceful {
+					service.EXPECT().ShutdownWorker(gomock.Any(), gomock.Any(), gomock.Any()).
+						DoAndReturn(func(_ context.Context, req *workflowservice.ShutdownWorkerRequest, _ ...grpc.CallOption) (*workflowservice.ShutdownWorkerResponse, error) {
+							shutdownReq = req
+							return &workflowservice.ShutdownWorkerResponse{}, nil
+						})
+				}
+
+				client := NewServiceClient(service, nil, ClientOptions{Namespace: "test-ns", RPCTimeout: time.Second})
+				worker := NewAggregatedWorker(client, "worker-queue", WorkerOptions{})
+				otherWorker := NewAggregatedWorker(client, "other-worker-queue", WorkerOptions{})
+				require.NoError(t, client.heartbeatManager.registerWorker(worker))
+				require.NoError(t, client.heartbeatManager.registerWorker(otherWorker))
+				synctest.Wait()
+				require.NotNil(t, pollReq)
+
+				client.heartbeatManager.unregisterWorker(otherWorker)
+				require.NoError(t, pollCtx.Err())
+
+				stopped := make(chan struct{})
+				go func() {
+					client.heartbeatManager.unregisterWorker(worker)
+					close(stopped)
+				}()
+				if tc.graceful {
+					synctest.Wait()
+					require.NotNil(t, shutdownReq)
+					require.Equal(t, pollReq.GetNamespace(), shutdownReq.GetNamespace())
+					require.Equal(t, pollReq.GetTaskQueue().GetName(), shutdownReq.GetTaskQueue())
+					require.Equal(t, pollReq.GetWorkerInstanceKey(), shutdownReq.GetWorkerInstanceKey())
+					require.Equal(t, []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_NEXUS}, shutdownReq.GetTaskQueueTypes())
+					require.NoError(t, pollCtx.Err())
+				}
+				if tc.serverFinishesPoll {
+					close(finishPoll)
+					require.NoError(t, <-pollResult)
+				} else {
+					require.ErrorIs(t, <-pollResult, context.Canceled)
+				}
+				<-stopped
+			})
+		})
+	}
 }
 
 func TestWorkerCommandPollUsesWorkerCommandsQueue(t *testing.T) {
@@ -104,10 +259,16 @@ func TestWorkerCommandPollUsesWorkerCommandsQueue(t *testing.T) {
 			if req.TaskQueue.GetKind() != enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
 				t.Fatalf("task queue kind = %v, want worker commands", req.TaskQueue.GetKind())
 			}
+			if req.DeploymentOptions.GetBuildId() != "1.0" {
+				t.Fatalf("build ID = %q, want %q", req.DeploymentOptions.GetBuildId(), "1.0")
+			}
+			if req.DeploymentOptions.GetWorkerVersioningMode() != enumspb.WORKER_VERSIONING_MODE_UNVERSIONED {
+				t.Fatalf("worker versioning mode = %v, want unversioned", req.DeploymentOptions.GetWorkerVersioningMode())
+			}
 			return &workflowservice.PollNexusTaskQueueResponse{}, nil
 		})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	hw := &sharedNamespaceWorker{
 		client: &WorkflowClient{
@@ -121,9 +282,345 @@ func TestWorkerCommandPollUsesWorkerCommandsQueue(t *testing.T) {
 		metricsHandler:         metrics.NopHandler,
 	}
 
-	if _, err := hw.pollWorkerCommandTask(); err != nil {
+	if _, err := hw.pollWorkerCommandTask(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestWorkerCommandFirstPollUsesDescribeNamespacePollerGroups(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	const (
+		namespace = "test-ns"
+		groupID   = "described-poller-group"
+	)
+
+	mockService.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.DescribeNamespaceResponse{
+			NamespaceInfo: &namespacepb.NamespaceInfo{Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+				WorkerHeartbeats: true,
+			}},
+			PollerGroupsInfo: testPollerGroupsInfo(1, []*taskqueuepb.PollerGroupInfo{{Id: groupID, Weight: 1}}),
+		}, nil)
+	mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+			require.Equal(t, groupID, req.GetPollerGroupId())
+			return &workflowservice.PollNexusTaskQueueResponse{}, nil
+		})
+
+	client := NewServiceClient(mockService, nil, ClientOptions{Namespace: namespace})
+	hw := client.heartbeatManager.sharedNamespaceWorkerFor(namespace)
+	defer hw.workerCtxCancel()
+	hw.started.Store(true)
+	worker := NewAggregatedWorker(client, "worker-queue", WorkerOptions{})
+	require.NoError(t, client.heartbeatManager.registerWorker(worker))
+
+	lease := hw.pollerGroups.reserve()
+	defer lease.release()
+	_, err := hw.pollWorkerCommand(hw.workerCtx, lease)
+	require.NoError(t, err)
+}
+
+func TestWorkerCommandPollUsesPollerGroups(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	const groupID = "poller-group"
+
+	gomock.InOrder(
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				if req.GetPollerGroupId() != "" {
+					t.Fatalf("first poller group = %q, want empty", req.GetPollerGroupId())
+				}
+				return &workflowservice.PollNexusTaskQueueResponse{
+					PollerGroupsInfo: testPollerGroupsInfo(1, []*taskqueuepb.PollerGroupInfo{{Id: groupID, Weight: 1}}),
+				}, nil
+			}),
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				if req.GetPollerGroupId() != groupID {
+					t.Fatalf("second poller group = %q, want %q", req.GetPollerGroupId(), groupID)
+				}
+				return &workflowservice.PollNexusTaskQueueResponse{}, nil
+			}),
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	hw := &sharedNamespaceWorker{
+		client: &WorkflowClient{
+			workflowService: mockService,
+		},
+		workerCtx:              ctx,
+		workerControlTaskQueue: "worker-commands",
+		metricsHandler:         metrics.NopHandler,
+		pollerGroups:           newTestPollerGroupManager(),
+	}
+
+	poll := func() {
+		lease := hw.pollerGroups.reserve()
+		defer lease.release()
+		_, err := hw.pollWorkerCommand(ctx, lease)
+		require.NoError(t, err)
+	}
+	poll()
+	poll()
+}
+
+func TestWorkerCommandsMaintainPollerGroupCoverage(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	groups := []*taskqueuepb.PollerGroupInfo{
+		{Id: "group-a", Weight: 1},
+		{Id: "group-b", Weight: 1},
+	}
+	started := make(chan string, len(groups))
+	var pollCount atomic.Int32
+
+	mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+			if pollCount.Add(1) == 1 {
+				if req.GetPollerGroupId() != groups[0].GetId() {
+					t.Errorf("initial poller group = %q, want %q", req.GetPollerGroupId(), groups[0].GetId())
+				}
+				return &workflowservice.PollNexusTaskQueueResponse{
+					PollerGroupsInfo: testPollerGroupsInfo(2, groups),
+				}, nil
+			}
+			select {
+			case started <- req.GetPollerGroupId():
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}).AnyTimes()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	pollerGroups := newTestPollerGroupManager()
+	pollerGroups.updateGroups(testPollerGroupsInfo(1, groups[:1]))
+	hw := &sharedNamespaceWorker{
+		client: &WorkflowClient{
+			workflowService: mockService,
+		},
+		workerCtx:              ctx,
+		workerControlTaskQueue: "worker-commands",
+		metricsHandler:         metrics.NopHandler,
+		logger:                 ilog.NewNopLogger(),
+		pollerGroups:           pollerGroups,
+	}
+	done := make(chan struct{})
+	go func() {
+		hw.runWorkerCommands(ctx)
+		close(done)
+	}()
+
+	seen := make(map[string]struct{}, len(groups))
+	for len(seen) < len(groups) {
+		select {
+		case groupID := <-started:
+			seen[groupID] = struct{}{}
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-done
+			t.Fatalf("timed out waiting for group coverage; saw %v", seen)
+		}
+	}
+	for _, group := range groups {
+		if _, ok := seen[group.GetId()]; !ok {
+			cancel()
+			<-done
+			t.Fatalf("missing pending poll for group %q; saw %v", group.GetId(), seen)
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out stopping worker command pollers")
+	}
+
+	pollerGroups.mu.Lock()
+	defer pollerGroups.mu.Unlock()
+	for _, group := range pollerGroups.groups {
+		require.Zero(t, group.pendingPollCount)
+	}
+}
+
+func TestWorkerCommandPollErrorBackoff(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		pollTimes := make(chan time.Time, 2)
+		var pollCount atomic.Int32
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, *workflowservice.PollNexusTaskQueueRequest, ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				pollTimes <- time.Now()
+				if pollCount.Add(1) == 2 {
+					cancel()
+				}
+				return nil, status.Error(codes.Unavailable, "unavailable")
+			}).AnyTimes()
+
+		hw := &sharedNamespaceWorker{
+			client: &WorkflowClient{
+				workflowService: mockService,
+			},
+			workerCtx:              ctx,
+			workerControlTaskQueue: "worker-commands",
+			metricsHandler:         metrics.NopHandler,
+			logger:                 ilog.NewNopLogger(),
+			pollerGroups:           newTestPollerGroupManager(),
+		}
+		done := make(chan struct{})
+		go func() {
+			hw.runWorkerCommands(ctx)
+			close(done)
+		}()
+
+		synctest.Wait()
+		<-done
+		firstPoll := <-pollTimes
+		secondPoll := <-pollTimes
+		require.GreaterOrEqual(t, secondPoll.Sub(firstPoll), time.Second)
+	})
+}
+
+func TestCanceledCommandNoPoll(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		pollRelease := make(chan struct{})
+		defer close(pollRelease)
+		var pollCount atomic.Int32
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, *workflowservice.PollNexusTaskQueueRequest, ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				pollCount.Add(1)
+				<-pollRelease
+				return nil, context.Canceled
+			}).AnyTimes()
+
+		hw := &sharedNamespaceWorker{
+			client: &WorkflowClient{
+				workflowService: mockService,
+			},
+			workerCtx:              ctx,
+			workerControlTaskQueue: "worker-commands",
+			metricsHandler:         metrics.NopHandler,
+			logger:                 ilog.NewNopLogger(),
+			pollerGroups:           newTestPollerGroupManager(),
+		}
+		done := make(chan struct{})
+		go func() {
+			hw.runWorkerCommands(ctx)
+			close(done)
+		}()
+
+		synctest.Wait()
+
+		// Cancellation before startup must prevent the first poll.
+		require.Zero(t, pollCount.Load())
+		<-done
+	})
+}
+
+func TestCommandCompletionBound(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		commandPayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{})
+		require.NoError(t, err)
+		commandTask := &workflowservice.PollNexusTaskQueueResponse{
+			TaskToken: []byte("task-token"),
+			Request: &nexuspb.Request{
+				Variant: &nexuspb.Request_StartOperation{
+					StartOperation: &nexuspb.StartOperationRequest{
+						Payload: &commonpb.Payload{Data: commandPayload},
+					},
+				},
+			},
+		}
+
+		completionStarted := make(chan struct{})
+		completionRelease := make(chan struct{})
+		var releaseCompletion sync.Once
+		defer releaseCompletion.Do(func() { close(completionRelease) })
+		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(context.Context, *workflowservice.RespondNexusTaskCompletedRequest, ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
+				close(completionStarted)
+				<-completionRelease
+				return &workflowservice.RespondNexusTaskCompletedResponse{}, nil
+			})
+
+		secondPollStarted := make(chan struct{})
+		var pollCount atomic.Int32
+		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				if pollCount.Add(1) == 1 {
+					return commandTask, nil
+				}
+
+				close(secondPollStarted)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).AnyTimes()
+
+		hw := &sharedNamespaceWorker{
+			client: &WorkflowClient{
+				workflowService: mockService,
+			},
+			workerCtx:              ctx,
+			workerControlTaskQueue: "worker-commands",
+			metricsHandler:         metrics.NopHandler,
+			logger:                 ilog.NewNopLogger(),
+			pollerGroups:           newTestPollerGroupManager(),
+		}
+		done := make(chan struct{})
+		go func() {
+			hw.runWorkerCommands(ctx)
+			close(done)
+		}()
+
+		<-completionStarted
+		synctest.Wait()
+		// Completion must retain admission so another command cannot be polled.
+		select {
+		case <-secondPollStarted:
+			t.Fatal("second poll started before command completion")
+		default:
+		}
+
+		releaseCompletion.Do(func() { close(completionRelease) })
+		synctest.Wait()
+		// Polling resumes after the command is acknowledged.
+		select {
+		case <-secondPollStarted:
+		default:
+			t.Fatal("second poll did not start after command completion")
+		}
+
+		cancel()
+		synctest.Wait()
+		<-done
+	})
 }
 
 func TestWorkerCommandCancelActivity(t *testing.T) {
@@ -168,7 +665,7 @@ func TestWorkerCommandCancelActivity(t *testing.T) {
 		})
 
 	activityCancellationCallbacks := newActivityCancellationCallbacks()
-	activityCtx, activityCancel := context.WithCancelCause(context.Background())
+	activityCtx, activityCancel := context.WithCancelCause(t.Context())
 	defer activityCancel(nil)
 	unregisterActivity := activityCancellationCallbacks.register(activityTaskToken, activityCancel)
 	defer unregisterActivity()
@@ -215,13 +712,13 @@ func TestWorkerCommandsDisabledDoesNotPoll(t *testing.T) {
 			Identity:  "worker-identity",
 		})
 
-		heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+		workerCtx, workerCtxCancel := context.WithCancel(t.Context())
 		hw := &sharedNamespaceWorker{
 			client:                  wfClient,
 			namespace:               "test-ns",
 			interval:                10 * time.Millisecond,
-			workerCtx:               heartbeatCtx,
-			heartbeatCancel:         heartbeatCancel,
+			workerCtx:               workerCtx,
+			workerCtxCancel:         workerCtxCancel,
 			callbacks:               map[string]func() *workerpb.WorkerHeartbeat{"worker1": func() *workerpb.WorkerHeartbeat { return &workerpb.WorkerHeartbeat{} }},
 			workerCommandsSupported: false,
 			workerControlTaskQueue:  "temporal-sys/worker-commands/test-ns/grouping-key",
@@ -262,7 +759,7 @@ func TestWorkerHeartbeatSendsImmediatelyWithIdentity(t *testing.T) {
 		wfClient.namespaceData = &namespaceData{
 			capabilities: &namespacepb.NamespaceInfo_Capabilities{WorkerHeartbeats: true},
 		}
-		worker := NewAggregatedWorker(wfClient, "test-task-queue", WorkerOptions{})
+		worker := newHeartbeatTestWorker(t, wfClient)
 		if err := worker.registerHeartbeatWorker(); err != nil {
 			t.Fatal(err)
 		}
@@ -294,7 +791,7 @@ func TestWorkerHeartbeatElapsedSinceLastHeartbeatUnsetOnInitialHeartbeat(t *test
 		WorkerHeartbeatInterval: time.Second,
 	})
 
-	worker := NewAggregatedWorker(wfClient, "test-task-queue", WorkerOptions{})
+	worker := newHeartbeatTestWorker(t, wfClient)
 	if worker.heartbeatCallback == nil {
 		t.Fatal("heartbeat callback is nil")
 	}
@@ -308,4 +805,140 @@ func TestWorkerHeartbeatElapsedSinceLastHeartbeatUnsetOnInitialHeartbeat(t *test
 	if secondHeartbeat.GetElapsedSinceLastHeartbeat() == nil {
 		t.Fatal("second elapsed since last heartbeat is nil, want set")
 	}
+}
+
+func TestWorkerHeartbeatEnvironmentSentUntilAccepted(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+
+		mockService.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+
+		var requestsMu sync.Mutex
+		var requests []*workflowservice.RecordWorkerHeartbeatRequest
+		requestCount := func() int {
+			requestsMu.Lock()
+			defer requestsMu.Unlock()
+			return len(requests)
+		}
+		mockService.EXPECT().RecordWorkerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *workflowservice.RecordWorkerHeartbeatRequest, _ ...grpc.CallOption) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+				requestsMu.Lock()
+				defer requestsMu.Unlock()
+				requests = append(requests, req)
+				// Fail the first delivery so the environment must be retried.
+				if len(requests) == 1 {
+					return nil, status.Error(codes.Unavailable, "heartbeat retry")
+				}
+				return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+			}).AnyTimes()
+
+		wfClient := NewServiceClient(mockService, nil, ClientOptions{
+			Namespace:               "test-ns",
+			Identity:                "test-client-identity",
+			WorkerHeartbeatInterval: time.Second,
+		})
+		wfClient.namespaceData = &namespaceData{
+			capabilities: &namespacepb.NamespaceInfo_Capabilities{WorkerHeartbeats: true},
+		}
+		worker := newHeartbeatTestWorker(t, wfClient)
+		if err := worker.registerHeartbeatWorker(); err != nil {
+			t.Fatal(err)
+		}
+		defer worker.unregisterHeartbeatWorker()
+
+		for requestCount() < 3 {
+			synctest.Wait()
+			time.Sleep(time.Second)
+		}
+
+		requestsMu.Lock()
+		defer requestsMu.Unlock()
+		for i, want := range []bool{true, true, false} {
+			hb := requests[i].GetWorkerHeartbeat()[0]
+			if got := hb.GetEnvironment() != nil; got != want {
+				t.Fatalf("heartbeat %d environment present = %v, want %v", i, got, want)
+			}
+		}
+		env := requests[0].GetWorkerHeartbeat()[0].GetEnvironment()
+		if len(env.GetRuntimes()) != 1 || env.GetRuntimes()[0].GetType() != workerpb.EnvironmentInfo_Runtime_RUNTIME_TYPE_GO {
+			t.Fatalf("environment runtimes = %v, want a single GO runtime", env.GetRuntimes())
+		}
+	})
+}
+
+func TestWorkerHeartbeatEnvironmentDisabled(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+
+		mockService.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+
+		var request *workflowservice.RecordWorkerHeartbeatRequest
+		mockService.EXPECT().RecordWorkerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, req *workflowservice.RecordWorkerHeartbeatRequest, _ ...grpc.CallOption) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+				request = req
+				return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+			}).AnyTimes()
+
+		wfClient := NewServiceClient(mockService, nil, ClientOptions{
+			Namespace:                    "test-ns",
+			WorkerHeartbeatInterval:      time.Minute,
+			DisableWorkerEnvironmentInfo: true,
+		})
+		wfClient.namespaceData = &namespaceData{
+			capabilities: &namespacepb.NamespaceInfo_Capabilities{WorkerHeartbeats: true},
+		}
+		worker := newHeartbeatTestWorker(t, wfClient)
+		if err := worker.registerHeartbeatWorker(); err != nil {
+			t.Fatal(err)
+		}
+		defer worker.unregisterHeartbeatWorker()
+
+		synctest.Wait()
+		if request == nil {
+			t.Fatal("initial worker heartbeat was not sent")
+		}
+		if env := request.GetWorkerHeartbeat()[0].GetEnvironment(); env != nil {
+			t.Fatalf("environment = %v, want nil when disabled", env)
+		}
+	})
+}
+
+func TestWorkerHeartbeatEnvironmentIncludedInShutdownHeartbeat(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	mockService.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+
+	wfClient := NewServiceClient(mockService, nil, ClientOptions{
+		Namespace:               "test-ns",
+		WorkerHeartbeatInterval: time.Minute,
+	})
+	worker := newHeartbeatTestWorker(t, wfClient)
+
+	// Without any accepted periodic heartbeat, the heartbeat built for ShutdownWorker must
+	// still carry the environment.
+	if worker.heartbeatCallback().GetEnvironment() == nil {
+		t.Fatal("heartbeat before any success has no environment, want environment")
+	}
+	worker.heartbeatSuccess()
+	if env := worker.heartbeatCallback().GetEnvironment(); env != nil {
+		t.Fatalf("heartbeat after success has environment %v, want nil", env)
+	}
+}
+
+func newHeartbeatTestWorker(t *testing.T, client *WorkflowClient) *AggregatedWorker {
+	t.Helper()
+
+	worker := NewAggregatedWorker(client, "test-task-queue", WorkerOptions{})
+	// Heartbeat tests bypass the worker lifecycle.
+	t.Cleanup(worker.cacheLease.release)
+
+	return worker
 }
