@@ -196,9 +196,6 @@ func newRunawayNexusService(t *testing.T) *nexus.Service {
 // Races that a runaway workflow goroutine still causes. Cases that hit them are skipped until
 // they are fixed.
 const (
-	// The workflow task handler's clearState sets eventHandler.isReplay while the runaway reads it,
-	// e.g. through the replay-aware logger or TryUse.
-	knownRaceIsReplay = "known race: clearState writes isReplay while the runaway goroutine reads it"
 	// With the FailWorkflow panic policy, the workflow task completion reads the commands the
 	// runaway goroutine is still adding.
 	knownRaceFailWorkflowCommands = "known race: FailWorkflow completion reads commands the runaway goroutine is adding"
@@ -219,39 +216,39 @@ var runawaySDKCalls = []struct {
 	{name: "NewChannel", call: func(ctx Context) { NewChannel(ctx) }},
 	{name: "NewSelector", call: func(ctx Context) { NewSelector(ctx) }},
 	{name: "SendAsync", call: func(ctx Context) { NewBufferedChannel(ctx, 1).SendAsync(1) }},
-	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteActivity(ctx, runawayActivity)
-	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, failRace: knownRaceFailWorkflowCommands},
 	{name: "CancelActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ctx, cancel := WithCancel(ctx)
 		ExecuteActivity(ctx, runawayActivity)
 		cancel()
-	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteLocalActivity", call: func(ctx Context) {
 		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteLocalActivity(ctx, runawayLocalActivity)
 	}},
-	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }, failRace: knownRaceFailWorkflowCommands},
 	{name: "ExecuteNexusOperation", call: func(ctx Context) {
 		NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "operation", "input", NexusOperationOptions{})
-	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
-	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, failRace: knownRaceFailWorkflowCommands},
+	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "MutableSideEffect", call: func(ctx Context) {
 		MutableSideEffect(ctx, "id", func(ctx Context) any { return 1 }, func(a, b any) bool { return a == b })
-	}, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
-	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
-	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }, blockRace: knownRaceIsReplay, failRace: knownRaceFailWorkflowCommands},
+	}, failRace: knownRaceFailWorkflowCommands},
+	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }, failRace: knownRaceFailWorkflowCommands},
+	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }, failRace: knownRaceFailWorkflowCommands},
 	{name: "UpsertTypedSearchAttributes", call: func(ctx Context) {
 		_ = UpsertTypedSearchAttributes(ctx, NewSearchAttributeKeyKeyword("key").ValueSet("value"))
 	}, failRace: knownRaceFailWorkflowCommands},
 	{name: "NewContinueAsNewError", call: func(ctx Context) { _ = NewContinueAsNewError(ctx, "RunawayWorkflow") }},
-	{name: "Logger", call: func(ctx Context) { GetLogger(ctx).Info("runaway") }, blockRace: knownRaceIsReplay, failRace: knownRaceIsReplay},
-	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }, blockRace: knownRaceIsReplay, failRace: knownRaceIsReplay},
+	{name: "Logger", call: func(ctx Context) { GetLogger(ctx).Info("runaway") }},
+	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }},
 }
 
 // runawayWorkflow never yields: it makes call in a loop until the call panics because the

@@ -1,6 +1,8 @@
 package log
 
 import (
+	"sync/atomic"
+
 	"go.temporal.io/sdk/log"
 )
 
@@ -11,12 +13,12 @@ var _ log.WithSkipCallers = (*ReplayLogger)(nil)
 // ReplayLogger is Logger implementation that is aware of replay.
 type ReplayLogger struct {
 	logger                log.Logger
-	isReplay              *bool // pointer to bool that indicate if it is in replay mode
-	enableLoggingInReplay *bool // pointer to bool that indicate if logging is enabled in replay mode
+	isReplay              *atomic.Bool // indicates if the workflow is in replay mode
+	enableLoggingInReplay *bool        // pointer to bool that indicate if logging is enabled in replay mode
 }
 
 // NewReplayLogger crates new instance of ReplayLogger.
-func NewReplayLogger(logger log.Logger, isReplay *bool, enableLoggingInReplay *bool) log.Logger {
+func NewReplayLogger(logger log.Logger, isReplay *atomic.Bool, enableLoggingInReplay *bool) log.Logger {
 	return &ReplayLogger{
 		logger:                logger,
 		isReplay:              isReplay,
@@ -25,7 +27,7 @@ func NewReplayLogger(logger log.Logger, isReplay *bool, enableLoggingInReplay *b
 }
 
 func (l *ReplayLogger) check() bool {
-	return !*l.isReplay || *l.enableLoggingInReplay
+	return !l.isReplay.Load() || *l.enableLoggingInReplay
 }
 
 // Debug writes message to the log if it is not a replay.
