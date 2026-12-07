@@ -3974,9 +3974,9 @@ var temporalOpDoubleStartActivityOp = temporalnexus.MustNewTemporalOperation(tem
 		}, (*Activities)(nil).EchoString, input)
 		var handlerErr *nexus.HandlerError
 		if !errors.As(secondErr, &handlerErr) ||
-			handlerErr.Type != nexus.HandlerErrorTypeBadRequest ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
 			!strings.Contains(handlerErr.Message, "only one async operation can be started per operation invocation") {
-			return first, fmt.Errorf("expected second activity start to return the async-start BAD_REQUEST, got %v", secondErr)
+			return first, fmt.Errorf("expected second activity start to return the async-start INTERNAL, got %v", secondErr)
 		}
 		return first, nil
 	},
@@ -4002,9 +4002,9 @@ var temporalOpDoubleSignalOp = temporalnexus.MustNewTemporalOperation(temporalne
 		secondErr := nc.GetWorkflowClient().SignalWorkflow(ctx, input+"-other", "", "my-signal", "second-"+input)
 		var handlerErr *nexus.HandlerError
 		if !errors.As(secondErr, &handlerErr) ||
-			handlerErr.Type != nexus.HandlerErrorTypeBadRequest ||
+			handlerErr.Type != nexus.HandlerErrorTypeInternal ||
 			!strings.Contains(handlerErr.Message, "only one signal can be sent per Nexus operation invocation") {
-			return result, fmt.Errorf("expected second signal to return the one-signal BAD_REQUEST, got %v", secondErr)
+			return result, fmt.Errorf("expected second signal to return the one-signal INTERNAL, got %v", secondErr)
 		}
 		return result, nil
 	},

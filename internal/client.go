@@ -309,6 +309,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity.
 		// The errors it can return:
 		//  - serviceerror.NotFound
@@ -691,19 +692,19 @@ type (
 	//
 	// Exposed as: [go.temporal.io/sdk/client.RecordActivityHeartbeatByIDOptions]
 	RecordActivityHeartbeatByIDOptions struct {
-		// Namespace is the Temporal Namespace containing the Workflow Execution.
+		// Namespace is the Temporal Namespace containing the Activity.
 		// If empty, the Client's Namespace is used.
 		// This is the request Namespace used to locate the Activity, matching the
 		// namespace parameter on RecordActivityHeartbeatByID.
 		Namespace string
 
 		// WorkflowID is the ID of the Workflow Execution that scheduled the Activity.
-		//
-		// This field is required.
+		// Leave empty to heartbeat a Standalone Activity.
 		WorkflowID string
 
-		// RunID is the Run ID of the Workflow Execution that scheduled the Activity.
-		// Leave empty to target the latest run for WorkflowID.
+		// RunID is the Run ID of the Workflow Execution that scheduled the Activity,
+		// or the Run ID of the Activity itself for a Standalone Activity.
+		// Leave empty to target the latest run.
 		RunID string
 
 		// ActivityID is the ID of the Activity to heartbeat.
@@ -1345,6 +1346,14 @@ type (
 		// task processing when tasks are backed up in a queue.
 		Priority Priority
 
+		// TimeSkippingConfig - Optional per-workflow time skipping v2 configuration.
+		// If set, forwarded to the server on StartWorkflowExecution and enables the
+		// workflow's virtual clock behavior (fast-forward, propagation, session
+		// skip bounds).
+		//
+		// NOTE: Experimental
+		TimeSkippingConfig *TimeSkippingConfig
+
 		// responseInfo - Optional pointer to store information of StartWorkflowExecution response.
 		// Only settable by the SDK - e.g. [temporalnexus.workflowRunOperation].
 		responseInfo *startWorkflowResponseInfo
@@ -1382,6 +1391,8 @@ type (
 
 	withStartWorkflowOperationImpl struct {
 		input *ClientExecuteWorkflowInput
+		// idGenerated indicates that StartWorkflowOptions.ID was empty and the SDK generated one.
+		idGenerated bool
 		// flag to ensure the operation is only executed once
 		executed atomic.Bool
 		// doneCh is closed by withStartWorkflowOperationImpl.set() once workflowRun/err is available.
@@ -2023,6 +2034,23 @@ func SetRequestIDOnNexusOperation(opts nexusTemporalOperationOptions, requestID 
 		return
 	}
 	opts.setRequestID(requestID)
+}
+
+// StartWorkflowOptionsFromWithStartOperation is an internal only method returning a pointer to the
+// start options held by a WithStartWorkflowOperation, so Nexus operations can set links and a
+// request ID on the start request of an update-with-start.
+func StartWorkflowOptionsFromWithStartOperation(op WithStartWorkflowOperation) (*StartWorkflowOptions, error) {
+	impl, ok := op.(*withStartWorkflowOperationImpl)
+	if !ok {
+		return nil, fmt.Errorf("%w: startOperation must be created by NewWithStartWorkflowOperation", errInvalidWithStartWorkflowOperation)
+	}
+	if impl.err != nil {
+		return nil, fmt.Errorf("%w: %w", errInvalidWithStartWorkflowOperation, impl.err)
+	}
+	if impl.idGenerated {
+		return nil, fmt.Errorf("%w: StartWorkflowOptions.ID must be set", errInvalidWithStartWorkflowOperation)
+	}
+	return impl.input.Options, nil
 }
 
 // SetOnConflictOptionsOnStartWorkflowOptions is an internal only method for setting conflict
