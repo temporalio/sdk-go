@@ -52,7 +52,7 @@ func TestNexusTaskHandlerSystemPayloadSerializationContext(t *testing.T) {
 	require.NoError(t, service.Register(operation))
 	reg := nexus.NewServiceRegistry()
 	require.NoError(t, reg.Register(service))
-	reg.Use(nexusMiddleware(nil))
+	reg.Use(nexusMiddleware(nil, nil))
 	handler, err := reg.NewHandler()
 	require.NoError(t, err)
 	taskHandler := newNexusTaskHandler(
@@ -317,7 +317,7 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 			require.NoError(t, service.Register(operation))
 			reg := nexus.NewServiceRegistry()
 			require.NoError(t, reg.Register(service))
-			reg.Use(nexusMiddleware(nil))
+			reg.Use(nexusMiddleware(nil, nil))
 			nexusHandler, err := reg.NewHandler()
 			require.NoError(t, err)
 
