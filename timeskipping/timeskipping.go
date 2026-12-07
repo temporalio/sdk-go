@@ -75,9 +75,8 @@ type (
 	// FastForwardInterruptedError reports a fast-forward whose target ended out
 	// from under it: a workflow that ended — completed, failed, timed out or
 	// terminated — before the fast-forward reached its target time, or a
-	// schedule that stopped acting — past its EndAt, or
-	// out of RemainingActions — before the fast-forward's full duration had
-	// been skipped. Match it with errors.As.
+	// schedule whose EndAt fell before that target time, so part of the
+	// skipped span had no schedule left to act. Match it with errors.As.
 	//
 	// NOTE: Experimental
 	FastForwardInterruptedError = internal.FastForwardInterruptedError
@@ -114,7 +113,7 @@ func FastForwardWorkflow(
 //
 // Returns true on completion, and false if the fast-forward stopped first —
 // time skipping switched off, or the session's skip budget spent. A schedule
-// that stops acting before the full duration has been skipped returns a
+// whose EndAt falls before the fast-forward's target time returns a
 // [FastForwardInterruptedError], and a fast-forward that a later one replaced
 // returns an error, since it can never complete.
 //

@@ -499,9 +499,9 @@ func SetScheduleTimeSkippingConfig(
 //
 // Returns (true, nil) once the fast-forward completes, and (false, nil) if it
 // stopped first — time skipping switched off, or the session's skip budget
-// spent. A schedule that stops acting before the full duration has been
-// skipped returns a [FastForwardInterruptedError], and a fast-forward that a
-// later one replaced returns an error, since it can never complete.
+// spent. A schedule whose EndAt falls before the fast-forward's target time
+// returns a [FastForwardInterruptedError], and a fast-forward that a later one
+// replaced returns an error, since it can never complete.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardSchedule]
 //
@@ -581,39 +581,26 @@ func GetScheduleCurrentTime(
 	return currentTimeFrom(tsi), nil
 }
 
-// scheduleStoppedActing reports why a schedule has nothing left to do, or the
-// empty string if it is still acting.
-func scheduleStoppedActing(desc *ScheduleDescription) string {
-	state := desc.Schedule.State
-	if state != nil && state.Paused {
+// scheduleExpiredBeforeTarget reports why a schedule stopped acting inside the
+// span a fast-forward skipped, or the empty string if it did not.
+func scheduleExpiredBeforeTarget(desc *ScheduleDescription, targetTime time.Time) string {
+	spec := desc.Schedule.Spec
+	if spec == nil || spec.EndAt.IsZero() || targetTime.IsZero() {
 		return ""
 	}
-	if state != nil && state.LimitedActions && state.RemainingActions == 0 {
-		return "the schedule ran out of actions (RemainingActions reached 0) " +
-			"before the fast-forward's full duration had been skipped"
+	if !spec.EndAt.Before(targetTime) {
+		return ""
 	}
-	var currentTime time.Time
-	if tsi := desc.Info.TimeSkippingInfo; tsi != nil {
-		currentTime = tsi.CurrentTime
-	}
-	if spec := desc.Schedule.Spec; spec != nil && !spec.EndAt.IsZero() &&
-		!currentTime.IsZero() && !currentTime.Before(spec.EndAt) {
-		return fmt.Sprintf(
-			"the schedule passed its EndAt (%v) before the fast-forward's full "+
-				"duration had been skipped", spec.EndAt)
-	}
-	if len(desc.Info.NextActionTimes) == 0 {
-		return "the schedule has no further actions scheduled, so it stopped " +
-			"before the fast-forward's full duration had been skipped"
-	}
-	return ""
+	return fmt.Sprintf(
+		"the schedule passed its EndAt (%v) before the fast-forward reached its "+
+			"target time (%v)", spec.EndAt, targetTime)
 }
 
 // PollScheduleFastForward waits for the identified fast-forward on a schedule to
 // complete, returning (true, nil) when it does.
 //
-// A schedule that stops acting before the full duration has been skipped
-// returns a [FastForwardInterruptedError].
+// A schedule whose EndAt falls before the fast-forward's target time returns a
+// [FastForwardInterruptedError].
 //
 // "Poll" here is client-side, unlike for workflows.
 //
@@ -666,9 +653,9 @@ func PollScheduleFastForward(
 			case ffi.ID == ffID:
 				if ffi.HasCompleted {
 					// The clock reached the target, but the schedule may have
-					// stopped acting partway: the remaining time was skipped
-					// with nothing left to fire into.
-					if reason := scheduleStoppedActing(desc); reason != "" {
+					// expired partway: the rest was skipped with nothing left
+					// to fire into.
+					if reason := scheduleExpiredBeforeTarget(desc, ffi.TargetTime); reason != "" {
 						return FastForwardPollResult{}, &FastForwardInterruptedError{
 							FastForwardID: ffID,
 							TargetID:      handle.GetID(),

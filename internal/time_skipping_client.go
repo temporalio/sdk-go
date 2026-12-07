@@ -34,9 +34,9 @@ type (
 	}
 
 	// FastForwardInterruptedError reports a workflow that ended before the
-	// fast-forward reached its target time, or a schedule that stopped acting —
-	// past its EndAt, or out of RemainingActions — before the fast-forward's
-	// full duration had been skipped.
+	// fast-forward reached its target time, or a schedule whose EndAt fell
+	// before that target time, so part of the skipped span had no schedule
+	// left to act.
 	//
 	// Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardInterruptedError]
 	//
