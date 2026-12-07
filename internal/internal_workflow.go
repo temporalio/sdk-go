@@ -1206,7 +1206,7 @@ func (s *coroutineState) call(timeout time.Duration) {
 			"workflow goroutine %q didn't yield for over %s", s.name, timeout)
 		s.closed.Store(true)
 		s.dispatcher.mutex.Lock()
-		s.panicError = newWorkflowPanicError(msg, st)
+		s.panicError = newDeadlockDetectedError(msg, st)
 		s.dispatcher.mutex.Unlock()
 	}
 }

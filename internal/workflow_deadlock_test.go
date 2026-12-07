@@ -193,59 +193,46 @@ func newRunawayNexusService(t *testing.T) *nexus.Service {
 	return service
 }
 
-// Races that a runaway workflow goroutine still causes. Cases that hit them are skipped until
-// they are fixed.
-const (
-	// With the FailWorkflow panic policy, the workflow task completion reads the commands the
-	// runaway goroutine is still adding.
-	knownRaceFailWorkflowCommands = "known race: FailWorkflow completion reads commands the runaway goroutine is adding"
-)
-
 // runawaySDKCalls lists non-blocking SDK calls for a workflow goroutine to keep making after the
-// deadlock detector has given up on it. envRace, blockRace and failRace name a known race for
-// the test workflow environment, and for the workflow task handler with the BlockWorkflow and
-// FailWorkflow panic policies.
+// deadlock detector has given up on it.
 var runawaySDKCalls = []struct {
-	name      string
-	call      func(ctx Context)
-	envRace   string
-	blockRace string
-	failRace  string
+	name string
+	call func(ctx Context)
 }{
 	{name: "Go", call: func(ctx Context) { Go(ctx, func(ctx Context) {}) }},
 	{name: "NewChannel", call: func(ctx Context) { NewChannel(ctx) }},
 	{name: "NewSelector", call: func(ctx Context) { NewSelector(ctx) }},
 	{name: "SendAsync", call: func(ctx Context) { NewBufferedChannel(ctx, 1).SendAsync(1) }},
-	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }, failRace: knownRaceFailWorkflowCommands},
+	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }},
 	{name: "ExecuteActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteActivity(ctx, runawayActivity)
-	}, failRace: knownRaceFailWorkflowCommands},
+	}},
 	{name: "CancelActivity", call: func(ctx Context) {
 		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
 		ctx, cancel := WithCancel(ctx)
 		ExecuteActivity(ctx, runawayActivity)
 		cancel()
-	}, failRace: knownRaceFailWorkflowCommands},
+	}},
 	{name: "ExecuteLocalActivity", call: func(ctx Context) {
 		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Minute})
 		ExecuteLocalActivity(ctx, runawayLocalActivity)
 	}},
-	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }, failRace: knownRaceFailWorkflowCommands},
-	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }, failRace: knownRaceFailWorkflowCommands},
-	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }, failRace: knownRaceFailWorkflowCommands},
+	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }},
+	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }},
+	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }},
 	{name: "ExecuteNexusOperation", call: func(ctx Context) {
 		NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "operation", "input", NexusOperationOptions{})
-	}, failRace: knownRaceFailWorkflowCommands},
-	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }, failRace: knownRaceFailWorkflowCommands},
+	}},
+	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }},
 	{name: "MutableSideEffect", call: func(ctx Context) {
 		MutableSideEffect(ctx, "id", func(ctx Context) any { return 1 }, func(a, b any) bool { return a == b })
-	}, failRace: knownRaceFailWorkflowCommands},
-	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }, failRace: knownRaceFailWorkflowCommands},
-	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }, failRace: knownRaceFailWorkflowCommands},
+	}},
+	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }},
+	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }},
 	{name: "UpsertTypedSearchAttributes", call: func(ctx Context) {
 		_ = UpsertTypedSearchAttributes(ctx, NewSearchAttributeKeyKeyword("key").ValueSet("value"))
-	}, failRace: knownRaceFailWorkflowCommands},
+	}},
 	{name: "NewContinueAsNewError", call: func(ctx Context) { _ = NewContinueAsNewError(ctx, "RunawayWorkflow") }},
 	{name: "Logger", call: func(ctx Context) { GetLogger(ctx).Info("runaway") }},
 	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }},
@@ -318,9 +305,6 @@ func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 	for _, tc := range runawaySDKCalls {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("TestWorkflowEnvironment", func(t *testing.T) {
-				if tc.envRace != "" {
-					t.Skip(tc.envRace)
-				}
 				done := make(chan struct{})
 				workflowFn := runawayWorkflow(tc.call, done)
 				var suite WorkflowTestSuite
@@ -339,22 +323,18 @@ func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 			})
 
 			t.Run("BlockWorkflow", func(t *testing.T) {
-				if tc.blockRace != "" {
-					t.Skip(tc.blockRace)
-				}
 				_, err := runRunawayWorkflowTask(t, tc.call, BlockWorkflow)
 				require.ErrorContains(t, err, "TMPRL1101")
 			})
 
 			t.Run("FailWorkflow", func(t *testing.T) {
-				if tc.failRace != "" {
-					t.Skip(tc.failRace)
-				}
 				completion, err := runRunawayWorkflowTask(t, tc.call, FailWorkflow)
 				require.NoError(t, err)
+				// Commands from the deadlocked task are dropped, as the runaway goroutine may still be
+				// changing them.
 				commands := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest).GetCommands()
-				require.NotEmpty(t, commands)
-				failCommand := commands[len(commands)-1]
+				require.Len(t, commands, 1)
+				failCommand := commands[0]
 				require.Equal(t, enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, failCommand.GetCommandType())
 				require.Contains(t, failCommand.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
 			})

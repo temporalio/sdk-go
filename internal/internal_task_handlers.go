@@ -1490,6 +1490,14 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 	}
 	eventHandler := w.getEventHandler()
 
+	if isDeadlockDetected(w.err) {
+		// The workflow goroutine the deadlock detector gave up on may still be running and changing the
+		// workflow's commands, messages and local activities, so fail the workflow without them.
+		completeRequest := w.wth.completeWorkflow(eventHandler, w.currentWorkflowTask, w, nil, nil, false)
+		w.clearCurrentTask()
+		return &completeRequest
+	}
+
 	// w.laTunnel could be nil for worker.ReplayHistory() because there is no worker started, in that case we don't
 	// care about the pending local activities, and just return because the result is ignored anyway by the caller.
 	if w.hasPendingLocalActivityWork() && w.laTunnel != nil {
@@ -1911,12 +1919,21 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	messages []*protocolpb.Message,
 	forceNewWorkflowTask bool,
 ) workflowTaskCompletion {
+	// After a deadlock, don't run query handlers or read event handler state the workflow goroutine
+	// the deadlock detector gave up on may still be changing.
+	deadlocked := isDeadlockDetected(workflowContext.err)
+
 	// for query task
 	if task.Query != nil {
 		queryCompletedRequest := &workflowservice.RespondQueryTaskCompletedRequest{
 			TaskToken:     task.TaskToken,
 			Namespace:     wth.namespace,
 			PollerGroupId: task.GetPollerGroupId(),
+		}
+		if deadlocked {
+			queryCompletedRequest.CompletedType = enumspb.QUERY_RESULT_TYPE_FAILED
+			queryCompletedRequest.ErrorMessage = workflowContext.err.Error()
+			return workflowTaskCompletion{rawRequest: queryCompletedRequest}
 		}
 		var panicErr *PanicError
 		if errors.As(workflowContext.err, &panicErr) {
@@ -2023,6 +2040,13 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	if len(task.Queries) != 0 {
 		queryResults = make(map[string]*querypb.WorkflowQueryResult)
 		for queryID, query := range task.Queries {
+			if deadlocked {
+				queryResults[queryID] = &querypb.WorkflowQueryResult{
+					ResultType:   enumspb.QUERY_RESULT_TYPE_FAILED,
+					ErrorMessage: workflowContext.err.Error(),
+				}
+				continue
+			}
 			result, err := eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
 			if err != nil {
 				queryResults[queryID] = &querypb.WorkflowQueryResult{
@@ -2038,12 +2062,18 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		}
 	}
 
-	nonfirstLAAttempts := eventHandler.GatherLAAttemptsThisWFT()
-
-	sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
-	langUsedFlags := make([]uint32, 0, len(sdkFlags))
-	for _, flag := range sdkFlags {
-		langUsedFlags = append(langUsedFlags, uint32(flag))
+	var nonfirstLAAttempts uint32
+	var langUsedFlags []uint32
+	var sdkName, sdkVersion string
+	if !deadlocked {
+		nonfirstLAAttempts = eventHandler.GatherLAAttemptsThisWFT()
+		sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
+		langUsedFlags = make([]uint32, 0, len(sdkFlags))
+		for _, flag := range sdkFlags {
+			langUsedFlags = append(langUsedFlags, uint32(flag))
+		}
+		sdkName = eventHandler.getNewSdkNameAndReset()
+		sdkVersion = eventHandler.getNewSdkVersionAndReset()
 	}
 
 	seriesName := ""
@@ -2065,8 +2095,8 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		MeteringMetadata: &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: nonfirstLAAttempts},
 		SdkMetadata: &sdk.WorkflowTaskCompletedMetadata{
 			LangUsedFlags: langUsedFlags,
-			SdkName:       eventHandler.getNewSdkNameAndReset(),
-			SdkVersion:    eventHandler.getNewSdkVersionAndReset(),
+			SdkName:       sdkName,
+			SdkVersion:    sdkVersion,
 		},
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
 		WorkerVersionStamp: &commonpb.WorkerVersionStamp{

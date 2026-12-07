@@ -189,6 +189,9 @@ type (
 	workflowPanicError struct {
 		value      any
 		stackTrace string
+		// deadlock is set when the deadlock detector gave up on a workflow goroutine, which may
+		// still be running.
+		deadlock bool
 	}
 
 	// ContinueAsNewError contains information about how to continue the workflow as new.
@@ -859,6 +862,16 @@ func newPanicError(value any, stackTrace string) error {
 
 func newWorkflowPanicError(value any, stackTrace string) error {
 	return &workflowPanicError{value: value, stackTrace: stackTrace}
+}
+
+func newDeadlockDetectedError(msg, stackTrace string) error {
+	return &workflowPanicError{value: msg, stackTrace: stackTrace, deadlock: true}
+}
+
+// isDeadlockDetected reports whether err is or wraps a deadlock detected in a workflow goroutine.
+func isDeadlockDetected(err error) bool {
+	var panicErr *workflowPanicError
+	return errors.As(err, &panicErr) && panicErr.deadlock
 }
 
 // codecWorkflowTaskFailureFrom returns the codec-tagged error in err, unwrapping a

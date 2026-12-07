@@ -537,7 +537,8 @@ const (
 	// Exposed as: [go.temporal.io/sdk/worker.BlockWorkflow]
 	BlockWorkflow WorkflowPanicPolicy = iota
 	// FailWorkflow immediately fails workflow execution if workflow code throws panic or detects non-determinism.
-	// This feature is convenient during development.
+	// This feature is convenient during development. If the deadlock detector fails the workflow, commands from
+	// that workflow task are not sent, because the workflow goroutine that didn't yield may still be changing them.
 	// WARNING: enabling this in production can cause all open workflows to fail on a single bug or bad deployment.
 	//
 	// Exposed as: [go.temporal.io/sdk/worker.FailWorkflow]
