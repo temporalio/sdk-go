@@ -2304,7 +2304,8 @@ func (a *activityExecutorWrapper) ExecuteWithActualArgs(ctx context.Context, inp
 	if mockRet := m.getActivityMockReturnWithActualArgs(ctx, inputArgs); mockRet != nil {
 		// check if mock returns function which must match to the actual function.
 		if mockFn := m.getMockFn(mockRet); mockFn != nil {
-			executor := &activityExecutor{name: m.name, fn: mockFn}
+			// The local activity task handler has already run the interceptors.
+			executor := &activityExecutor{name: m.name, fn: mockFn, skipInterceptors: true}
 			return executor.ExecuteWithActualArgs(ctx, inputArgs)
 		}
 		return m.getMockValue(mockRet)
@@ -2498,6 +2499,37 @@ func (m *mockWrapper) getDataConverter() converter.DataConverter {
 }
 
 func (m *mockWrapper) getMockValue(mockRet mock.Arguments) (*commonpb.Payloads, error) {
+	mockResult, retErr := m.getMockResult(mockRet)
+	if mockResult == nil {
+		return nil, retErr
+	}
+	result, encodeErr := encodeArg(m.getDataConverter(), mockResult)
+	if encodeErr != nil {
+		panic(fmt.Sprintf("encode result from mock of %v failed: %v", m.name, encodeErr))
+	}
+	return result, retErr
+}
+
+// getMockValueFn returns a function with the signature of m.fn that returns the mocked values.
+func (m *mockWrapper) getMockValueFn(mockRet mock.Arguments) any {
+	mockResult, retErr := m.getMockResult(mockRet)
+	fnType := reflect.TypeOf(m.fn)
+	out := make([]reflect.Value, fnType.NumOut())
+	for i := range out {
+		out[i] = reflect.New(fnType.Out(i)).Elem()
+	}
+	if mockResult != nil {
+		out[0].Set(reflect.ValueOf(mockResult))
+	}
+	if retErr != nil {
+		out[len(out)-1].Set(reflect.ValueOf(retErr))
+	}
+	return reflect.MakeFunc(fnType, func([]reflect.Value) []reflect.Value { return out }).Interface()
+}
+
+// getMockResult validates mockRet against the return types of m.fn and returns the mocked result, which is nil
+// if the function only returns an error or the mock returns nil, and the mocked error.
+func (m *mockWrapper) getMockResult(mockRet mock.Arguments) (any, error) {
 	fnName := m.name
 	mockRetLen := len(mockRet)
 	fnType := reflect.TypeOf(m.fn)
@@ -2538,11 +2570,7 @@ func (m *mockWrapper) getMockValue(mockRet mock.Arguments) (*commonpb.Payloads, 
 				panic(fmt.Sprintf("mock of %v has incorrect return type, expected %v, but actual is %T (%v)",
 					fnName, expectedType, mockResult, mockResult))
 			}
-			result, encodeErr := encodeArg(m.getDataConverter(), mockResult)
-			if encodeErr != nil {
-				panic(fmt.Sprintf("encode result from mock of %v failed: %v", fnName, encodeErr))
-			}
-			return result, retErr
+			return mockResult, retErr
 		}
 	default:
 		// this will never happen, panic just in case
@@ -2562,17 +2590,21 @@ func (m *mockWrapper) executeMock(ctx any, input *commonpb.Payloads, mockRet moc
 
 	fnName := m.name
 	// check if mock returns function which must match to the actual function.
-	if mockFn := m.getMockFn(mockRet); mockFn != nil {
-		// we found a mock function that matches to actual function, so call that mockFn
-		if m.isWorkflow {
+	mockFn := m.getMockFn(mockRet)
+	if m.isWorkflow {
+		if mockFn != nil {
 			executor := &workflowExecutor{workflowType: fnName, fn: mockFn}
 			return executor.Execute(ctx.(Context), input)
 		}
-		executor := &activityExecutor{name: fnName, fn: mockFn}
-		return executor.Execute(ctx.(context.Context), input)
+		return m.getMockValue(mockRet)
 	}
 
-	return m.getMockValue(mockRet)
+	// Mocked values also go through the activity executor so the interceptors run as they do for a real activity.
+	if mockFn == nil {
+		mockFn = m.getMockValueFn(mockRet)
+	}
+	executor := &activityExecutor{name: fnName, fn: mockFn}
+	return executor.Execute(ctx.(context.Context), input)
 }
 
 func (env *testWorkflowEnvironmentImpl) newTestActivityTaskHandler(taskQueue string, dataConverter converter.DataConverter) ActivityTaskHandler {

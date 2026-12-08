@@ -5109,3 +5109,87 @@ func (s *WorkflowTestSuiteUnitTest) Test_CodecWorkflowTaskFailureErrorPreservesC
 		})
 	}
 }
+
+type countingActivityInterceptor struct {
+	WorkerInterceptorBase
+	calls []ExecuteActivityInput
+}
+
+func (c *countingActivityInterceptor) InterceptActivity(ctx context.Context, next ActivityInboundInterceptor) ActivityInboundInterceptor {
+	return &countingActivityInboundInterceptor{ActivityInboundInterceptorBase{Next: next}, c}
+}
+
+type countingActivityInboundInterceptor struct {
+	ActivityInboundInterceptorBase
+	root *countingActivityInterceptor
+}
+
+func (c *countingActivityInboundInterceptor) ExecuteActivity(ctx context.Context, in *ExecuteActivityInput) (any, error) {
+	c.root.calls = append(c.root.calls, *in)
+	return c.Next.ExecuteActivity(ctx, in)
+}
+
+func (s *WorkflowTestSuiteUnitTest) Test_MockedActivityRunsInterceptorsOnce() {
+	mockErr := errors.New("mock error")
+	tests := []struct {
+		name        string
+		local       bool
+		returns     []any
+		expected    string
+		expectedErr error
+	}{
+		{name: "ActivityValues", returns: []any{"mock_value", nil}, expected: "mock_value"},
+		{name: "ActivityError", returns: []any{"", mockErr}, expectedErr: mockErr},
+		{name: "ActivityFn", returns: []any{func(_ context.Context, msg string) (string, error) {
+			return "mock_" + msg, nil
+		}}, expected: "mock_world"},
+		{name: "LocalActivityValues", local: true, returns: []any{"mock_value", nil}, expected: "mock_value"},
+		{name: "LocalActivityError", local: true, returns: []any{"", mockErr}, expectedErr: mockErr},
+		{name: "LocalActivityFn", local: true, returns: []any{func(_ context.Context, msg string) (string, error) {
+			return "mock_" + msg, nil
+		}}, expected: "mock_world"},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			workflowFn := func(ctx Context) (string, error) {
+				noRetry := &RetryPolicy{MaximumAttempts: 1}
+				var f Future
+				if tt.local {
+					opts := s.localActivityOptions
+					opts.RetryPolicy = noRetry
+					f = ExecuteLocalActivity(WithLocalActivityOptions(ctx, opts), testActivityHello, "world")
+				} else {
+					opts := s.activityOptions
+					opts.RetryPolicy = noRetry
+					f = ExecuteActivity(WithActivityOptions(ctx, opts), testActivityHello, "world")
+				}
+				var result string
+				err := f.Get(ctx, &result)
+				return result, err
+			}
+
+			interceptor := &countingActivityInterceptor{}
+			env := s.NewTestWorkflowEnvironment()
+			env.SetWorkerOptions(WorkerOptions{Interceptors: []WorkerInterceptor{interceptor}})
+			env.RegisterWorkflow(workflowFn)
+			env.RegisterActivity(testActivityHello)
+			env.OnActivity(testActivityHello, mock.Anything, "world").Return(tt.returns...).Once()
+			env.ExecuteWorkflow(workflowFn)
+
+			s.True(env.IsWorkflowCompleted())
+			if tt.expectedErr != nil {
+				s.ErrorContains(env.GetWorkflowError(), tt.expectedErr.Error())
+			} else {
+				s.NoError(env.GetWorkflowError())
+				var result string
+				s.NoError(env.GetWorkflowResult(&result))
+				s.Equal(tt.expected, result)
+			}
+			s.Len(interceptor.calls, 1)
+			if len(interceptor.calls) > 0 {
+				s.Equal([]any{"world"}, interceptor.calls[0].Args)
+			}
+			env.AssertExpectations(s.T())
+		})
+	}
+}
