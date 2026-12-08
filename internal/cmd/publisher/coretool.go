@@ -65,6 +65,12 @@ func (t *coreTool) checkChangelog(root string, module pure.Module, baseCommit st
 	return err
 }
 
+// checkNoFragments produces an error when there are fragments in the changelog/ directory.
+func (t *coreTool) checkNoFragments(root string, module pure.Module) error {
+	_, err := t.run(root, "check", "--fragments", module.Fragments(""), "--require-no-fragments")
+	return err
+}
+
 // prepareChangelog validates the module's changelog fragment layout (e.g.
 // checking for unexpected subdirectories, non-markdown files, etc) and
 // moves them into the module's CHANGELOG.md with the given date and version.
@@ -84,16 +90,16 @@ func (t *coreTool) prepareChangelog(root string, module pure.VersionedModule, da
 }
 
 // validateReleaseChangelog checks that the module's CHANGELOG.md is well-formed and
-// ends with a release entry for the given version and date.
-func (t *coreTool) validateReleaseChangelog(root string, module pure.VersionedModule, date time.Time) error {
+// ends with a release entry for the given version.
+func (t *coreTool) validateReleaseChangelog(root string, module pure.VersionedModule) error {
 	_, err := t.run(root, "release-notes",
-		"--version", module.Version.String(), "--date", date.Format(time.DateOnly),
+		"--version", module.Version.String(),
 		"--changelog", module.Module.Changelog(""))
 	return err
 }
 
 // readReleaseNotes generates release notes from the module by reading its
-// CHANGELOG.md under the heading for the given version and date.
+// CHANGELOG.md under the heading for the given version.
 func (t *coreTool) readReleaseNotes(root string, module pure.VersionedModule) (string, error) {
 	return t.run(root, "release-notes",
 		"--version", module.Version.String(), "--changelog", module.Module.Changelog(""))

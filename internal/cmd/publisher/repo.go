@@ -151,3 +151,11 @@ func (r *repo) removeWorktree(root string) error {
 	}
 	return nil
 }
+
+func (r *repo) deleteLocalBranch(branch string) error {
+	_, err := r.eff.runCommand(r.repoRoot, "git", "branch", "-D", "--", branch)
+	if err != nil {
+		return fmt.Errorf("delete local branch %s: %w", branch, err)
+	}
+	return nil
+}

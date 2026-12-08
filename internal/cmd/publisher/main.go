@@ -537,8 +537,13 @@ func (c *stageApp) run() (retErr error) {
 	if err != nil {
 		return err
 	}
+	pushAttempted := false
 	defer func() {
-		retErr = errors.Join(retErr, worktree.cleanup())
+		err := worktree.cleanup()
+		if err == nil && !pushAttempted {
+			err = c.deleteLocalBranch(branchName)
+		}
+		retErr = errors.Join(retErr, err)
 	}()
 
 	printLine(c.eff, "[2/3] Update release files")
@@ -559,6 +564,7 @@ func (c *stageApp) run() (retErr error) {
 	if err != nil {
 		return err
 	}
+	pushAttempted = true
 	err = worktree.pushBranch()
 	if err != nil {
 		return err
@@ -828,7 +834,10 @@ func (c *app) vetModule(w *worktree, module pure.VersionedModule, coreTool *core
 	}
 
 	printDetail(c.eff, "%s: validate changelog", modulePath)
-	if err := coreTool.validateReleaseChangelog(w.worktreeRoot, module, c.eff.today()); err != nil {
+	if err := coreTool.validateReleaseChangelog(w.worktreeRoot, module); err != nil {
+		problems = append(problems, fmt.Errorf("%s: %w", modulePath, err))
+	}
+	if err := coreTool.checkNoFragments(w.worktreeRoot, m); err != nil {
 		problems = append(problems, fmt.Errorf("%s: %w", modulePath, err))
 	}
 

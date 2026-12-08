@@ -687,6 +687,9 @@ func TestStageReleaseFilesCannotBeComputed(t *testing.T) {
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
+
+		# Running in /repo:
+		$ git branch -D -- chore/release-2026-08-04-abc234de
 	`)
 	testEqual(t, eff.output.String(), `
 		Preparing release PR
@@ -780,6 +783,9 @@ func TestStageCommitFailed(t *testing.T) {
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
+
+		# Running in /repo:
+		$ git branch -D -- chore/release-2026-08-04-abc234de
 	`)
 	testEqual(t, eff.output.String(), `
 		Preparing release PR
@@ -879,6 +885,9 @@ func TestStageChangelogFragmentValidationFailed(t *testing.T) {
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
+
+		# Running in /repo:
+		$ git branch -D -- chore/release-2026-08-04-abc234de
 	`)
 	testEqual(t, eff.output.String(), `
 		Preparing release PR
@@ -924,6 +933,9 @@ func TestStageChangelogPreparationFailed(t *testing.T) {
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
+
+		# Running in /repo:
+		$ git branch -D -- chore/release-2026-08-04-abc234de
 	`)
 	testEqual(t, eff.output.String(), `
 		Preparing release PR
@@ -988,6 +1000,9 @@ func TestStageStagingFailed(t *testing.T) {
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
+
+		# Running in /repo:
+		$ git branch -D -- chore/release-2026-08-04-abc234de
 	`)
 	testEqual(t, eff.output.String(), `
 		Preparing release PR
@@ -1024,7 +1039,7 @@ func TestVetCommit(t *testing.T) {
 		)
 	`)
 	input["/repo/CHANGELOG.md"] = "Local edits must not be inspected.\n"
-	input["changelog/fixed/late-llama.md"] = "A fix for the next release.\n"
+	input["contrib/envconfig/changelog/fixed/late-llama.md"] = "A fix for an unreleased module.\n"
 	output := maps.Clone(input)
 	a, eff := newMockVet(vetApp{commit: "1234567", modules: []pure.VersionedModule{
 		{Module: pure.SDKModule(), Version: pure.Version{1, 48, 0}},
@@ -1064,7 +1079,10 @@ func TestVetCommit(t *testing.T) {
 		v1.47.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --date 2026-08-04 --changelog CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --changelog CHANGELOG.md
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments changelog --require-no-fragments
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
@@ -1103,9 +1121,9 @@ func TestVetReportsAllBlockedModules(t *testing.T) {
 		{Module: tally, Version: pure.Version{0, 1, 0}},
 	}}, input, func(cmd string) (string, error) {
 		switch cmd {
-		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo " + mockTempDir + " --version 0.2.0 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md":
+		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo " + mockTempDir + " --version 0.2.0 --changelog contrib/envconfig/CHANGELOG.md":
 			return "", errors.New("missing release section for 0.2.0")
-		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo " + mockTempDir + " --version 0.1.0 --date 2026-08-04 --changelog contrib/tally/CHANGELOG.md":
+		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo " + mockTempDir + " --version 0.1.0 --changelog contrib/tally/CHANGELOG.md":
 			return "", errors.New("missing changelog")
 		case "git rev-parse --verify --end-of-options abc123^{commit}":
 			return "abc123\n", nil
@@ -1160,15 +1178,21 @@ func TestVetReportsAllBlockedModules(t *testing.T) {
 		$ git tag --list contrib/envconfig/v*
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.2.0 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.2.0 --changelog contrib/envconfig/CHANGELOG.md
 		missing release section for 0.2.0
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/envconfig/changelog --require-no-fragments
 
 		# Running in /tmp/prepare-go-release-123456:
 		$ git tag --list contrib/tally/v*
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --date 2026-08-04 --changelog contrib/tally/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --changelog contrib/tally/CHANGELOG.md
 		missing changelog
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/tally/changelog --require-no-fragments
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
@@ -1197,7 +1221,7 @@ func TestTag(t *testing.T) {
 	input["CHANGELOG.md"] = stripIndentation(`
 		# Changelog
 
-		## [1.48.0] - 2026-08-04
+		## [1.48.0] - 2026-08-02
 
 		### Fixed
 
@@ -1225,7 +1249,6 @@ func TestTag(t *testing.T) {
 			SDKVersion = "1.48.0"
 		)
 	`)
-	input["changelog/fixed/late-llama.md"] = "A fix for the next release.\n"
 	sdkNotes := stripIndentation(`
 		## Notable Changes
 
@@ -1296,14 +1319,30 @@ func TestTag(t *testing.T) {
 		v1.47.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --date 2026-08-04 --changelog CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --changelog CHANGELOG.md
+		## Notable Changes
+
+		### Fixed
+
+		- An SDK fix.
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments changelog --require-no-fragments
 
 		# Running in /tmp/prepare-go-release-123456:
 		$ git tag --list contrib/envconfig/v*
 		contrib/envconfig/v1.0.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --changelog contrib/envconfig/CHANGELOG.md
+		## Notable Changes
+
+		### Added
+
+		- A contrib feature.
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/envconfig/changelog --require-no-fragments
 
 		# Running in /sdk-rust:
 		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --changelog CHANGELOG.md
@@ -1361,7 +1400,6 @@ func TestTagEmpty(t *testing.T) {
 	input := make(map[string]string)
 	input["contrib/envconfig/go.mod"] = "module go.temporal.io/sdk/contrib/envconfig\n"
 	input["contrib/envconfig/CHANGELOG.md"] = "# Changelog\n\n## [1.0.3] - 2026-08-04\n"
-	input["contrib/envconfig/changelog/fixed/late-llama.md"] = "A fix for the next release.\n"
 	output := maps.Clone(input)
 	output["prepare-release-notes.md"] = "## Notable Changes\n\n"
 	a, eff := newMockTag(tagApp{commit: "abc123", modules: []pure.VersionedModule{
@@ -1406,7 +1444,11 @@ func TestTagEmpty(t *testing.T) {
 		contrib/envconfig/v1.0.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --changelog contrib/envconfig/CHANGELOG.md
+		## Notable Changes
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/envconfig/changelog --require-no-fragments
 
 		# Running in /sdk-rust:
 		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --changelog contrib/envconfig/CHANGELOG.md
@@ -1443,6 +1485,7 @@ func TestTagVetBeforePublish(t *testing.T) {
 	input["CHANGELOG.md"] = "# Changelog\n\n## [1.48.0] - 2026-08-04\n\n### Fixed\n\n- A fix.\n"
 	input["contrib/envconfig/go.mod"] = "module go.temporal.io/sdk/contrib/envconfig\n"
 	input["contrib/envconfig/CHANGELOG.md"] = "# Changelog\n\n## [1.0.3] - 2026-08-03\n"
+	input["contrib/envconfig/changelog/fixed/late-llama.md"] = "A fix merged during review.\n"
 	a, eff := newMockTag(tagApp{commit: "abc123", modules: []pure.VersionedModule{
 		{Module: pure.SDKModule(), Version: pure.Version{1, 48, 0}},
 		{Module: contribEnvconfig(t), Version: pure.Version{1, 0, 3}},
@@ -1454,8 +1497,8 @@ func TestTagVetBeforePublish(t *testing.T) {
 			return "v1.47.2\n", nil
 		case "git tag --list contrib/envconfig/v*":
 			return "contrib/envconfig/v1.0.2\n", nil
-		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo " + mockTempDir + " --version 1.0.3 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md":
-			return "", errors.New("wrong release date")
+		case "cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo " + mockTempDir + " --fragments contrib/envconfig/changelog --require-no-fragments":
+			return "", errors.New("unmerged fragment: contrib/envconfig/changelog/fixed/late-llama.md")
 		}
 		return "", nil
 	})
@@ -1483,15 +1526,21 @@ func TestTagVetBeforePublish(t *testing.T) {
 		v1.47.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --date 2026-08-04 --changelog CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.48.0 --changelog CHANGELOG.md
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments changelog --require-no-fragments
 
 		# Running in /tmp/prepare-go-release-123456:
 		$ git tag --list contrib/envconfig/v*
 		contrib/envconfig/v1.0.2
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md
-		wrong release date
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 1.0.3 --changelog contrib/envconfig/CHANGELOG.md
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/envconfig/changelog --require-no-fragments
+		unmerged fragment: contrib/envconfig/changelog/fixed/late-llama.md
 
 		# Running in /repo:
 		$ git worktree remove --force /tmp/prepare-go-release-123456
@@ -1515,7 +1564,7 @@ func TestTagVetBeforePublish(t *testing.T) {
 	testEqual(t, fmt.Sprint(err), `
 		go.temporal.io/sdk: go.mod declares module "incorrect", expected "go.temporal.io/sdk"
 		go.temporal.io/sdk: read /tmp/prepare-go-release-123456/internal/version.go: file does not exist
-		go.temporal.io/sdk/contrib/envconfig: changelog-tool release-notes: wrong release date
+		go.temporal.io/sdk/contrib/envconfig: changelog-tool check: unmerged fragment: contrib/envconfig/changelog/fixed/late-llama.md
 	`)
 	testEqualMaps(t, eff.files, input)
 }
@@ -1575,13 +1624,29 @@ func TestTagStillReportsCreatedDraftsOnFailure(t *testing.T) {
 		$ git tag --list contrib/envconfig/v*
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --date 2026-08-04 --changelog contrib/envconfig/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --changelog contrib/envconfig/CHANGELOG.md
+		## Notable Changes
+
+		### Added
+
+		- A feature.
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/envconfig/changelog --require-no-fragments
 
 		# Running in /tmp/prepare-go-release-123456:
 		$ git tag --list contrib/tally/v*
 
 		# Running in /sdk-rust:
-		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --date 2026-08-04 --changelog contrib/tally/CHANGELOG.md
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --changelog contrib/tally/CHANGELOG.md
+		## Notable Changes
+
+		### Added
+
+		- A feature.
+
+		# Running in /sdk-rust:
+		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- check --repo /tmp/prepare-go-release-123456 --fragments contrib/tally/changelog --require-no-fragments
 
 		# Running in /sdk-rust:
 		$ cargo run --quiet --manifest-path /sdk-rust/crates/changelog-release-notes/Cargo.toml --bin changelog-tool -- release-notes --repo /tmp/prepare-go-release-123456 --version 0.1.0 --changelog contrib/envconfig/CHANGELOG.md
