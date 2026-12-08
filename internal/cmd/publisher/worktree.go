@@ -82,8 +82,7 @@ func (w *worktree) commitRelease(modules []pure.VersionedModule) error {
 	if err != nil {
 		return fmt.Errorf("stage release files: %w", err)
 	}
-	gitArgs := []string{"commit", "-m", pure.ReleaseCommitMessage(modules, w.eff.today())}
-	_, err = w.eff.runCommand(w.worktreeRoot, "git", gitArgs...)
+	_, err = w.eff.runCommand(w.worktreeRoot, "git", "commit", "-m", pure.ReleasePRTitle(modules))
 	if err != nil {
 		return fmt.Errorf("commit release files: %w", err)
 	}

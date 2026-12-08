@@ -149,9 +149,6 @@ func TestParseVersionedModules(t *testing.T) {
 	if got := ReleaseBranchName(date, "abc234de"); got != "chore/release-2026-08-04-abc234de" {
 		t.Fatalf("unexpected branch: %s", got)
 	}
-	if got := ReleaseCommitMessage(modules, date); got != "Prepare release 2026-08-04\n\n"+strings.Join(args, " ") {
-		t.Fatalf("unexpected commit message: %s", got)
-	}
 }
 
 func TestReleasePRTitle(t *testing.T) {
