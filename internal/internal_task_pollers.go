@@ -217,9 +217,11 @@ type (
 	// payload visitor to each page fetched, resolving external storage references
 	// in paginated history events that were not part of the initial poll response.
 	retrievingHistoryIterator struct {
-		inner          HistoryIterator
-		inboundVisitor PayloadVisitor
-		storageParams  extstore.StorageParameters
+		inner             HistoryIterator
+		inboundVisitor    PayloadVisitor
+		storageParams     extstore.StorageParameters
+		dataConverter     converter.DataConverter
+		referenceContexts *workflowReferenceContexts
 	}
 
 	localActivityTaskPoller struct {
@@ -589,11 +591,6 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	ctx := extstore.WithStorageOperationCallback(context.Background(), downloadPayloadMetrics)
 
 	var taskErr error
-	if taskErr = visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
-		wtp.handleInboundVisitorError(task.task, taskErr)
-		return nil
-	}
-
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
 		return err
@@ -615,6 +612,15 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		}
 		wfctx.Unlock(taskErr)
 	}()
+
+	// Payloads are resolved once the run's context is held, so storage references
+	// can be decoded with contexts recorded from earlier workflow tasks. A failure
+	// sets taskErr so the deferred Unlock evicts the run's context, like any other task failure.
+	if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx,
+		wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
+		wtp.handleInboundVisitorError(task.task, taskErr)
+		return nil
+	}
 
 	for {
 		startTime := time.Now()
@@ -641,7 +647,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 					return nil, nil
 				}
 				task := wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
-				if err := visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
+				if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 					wtp.handleInboundVisitorError(task.task, err)
 					return nil, nil
 				}
@@ -680,7 +686,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
-		if err := visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
+		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 			wtp.handleInboundVisitorError(task.task, err)
 			return nil
 		}
@@ -716,6 +722,11 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 
 	uploadPayloadMetrics := &workflowTaskStorageMetrics{}
 	ctx := extstore.WithStorageOperationCallback(context.Background(), uploadPayloadMetrics)
+	// References use the workflow's serialization context unless a command or message sets its own.
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
 	ctx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
 		Namespace:    wtp.namespace,
 		WorkflowID:   task.WorkflowExecution.GetWorkflowId(),
@@ -725,6 +736,13 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 	outboundPayloadVisitor := &commandAwarePayloadVisitor{
 		innerVisitor: wtp.outboundPayloadVisitor,
 		workflowInfo: workflowInfo,
+	}
+	if workflowInfo != nil {
+		outboundPayloadVisitor.references = &workflowTaskOutboundReferenceContexts{
+			workflowInfo:   workflowInfo,
+			dataConverter:  wtp.dataConverter,
+			updateContexts: taskCompletion.updateReferenceContexts,
+		}
 	}
 	if taskErr = visitProtoPayloads(ctx, outboundPayloadVisitor, taskCompletion.rawRequest, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
 		// The outbound visitor failed (e.g. storage driver error or panic). We
@@ -1012,6 +1030,10 @@ func (wtp *workflowTaskProcessor) reportGrpcMessageTooLarge(
 		// should not happen
 		panic("unknown request type from ProcessWorkflowTask()")
 	}
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
 	switch taskCompletion.rawRequest.(type) {
 	case *workflowservice.RespondWorkflowTaskCompletedRequest, *workflowservice.RespondWorkflowTaskFailedRequest:
 		emitFailMetric = true
@@ -1042,6 +1064,21 @@ func (wtp *workflowTaskProcessor) reportGrpcMessageTooLarge(
 		panic("unknown request type from ProcessWorkflowTask()")
 	}
 	return
+}
+
+// resolveWorkflowTaskPayloads requires the caller to hold wfctx's lock.
+func resolveWorkflowTaskPayloads(
+	ctx context.Context,
+	inboundPayloadVisitor PayloadVisitor,
+	dataConverter converter.DataConverter,
+	task *workflowTask,
+	wfctx *workflowExecutionContextImpl,
+	concurrencyLimit int,
+) error {
+	wfctx.referenceContexts.deleteFinished(wfctx.previousStartedEventID)
+	useReferenceContexts(task.historyIterator, wfctx.referenceContexts)
+	visitor := newWorkflowTaskInboundVisitor(inboundPayloadVisitor, dataConverter, wfctx.referenceContexts)
+	return visitProtoPayloads(ctx, visitor, task.task, concurrencyLimit)
 }
 
 func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservice.PollWorkflowTaskQueueResponse, visitErr error) {
@@ -1676,6 +1713,7 @@ func (wtp *workflowTaskPoller) toWorkflowTask(response *workflowservice.PollWork
 			},
 			inboundVisitor: wtp.inboundPayloadVisitor,
 			storageParams:  wtp.storageParams,
+			dataConverter:  wtp.dataConverter,
 		},
 	}
 }
@@ -1696,6 +1734,7 @@ func (wtp *workflowTaskProcessor) toWorkflowTask(response *workflowservice.PollW
 			},
 			inboundVisitor: wtp.inboundPayloadVisitor,
 			storageParams:  wtp.storageParams,
+			dataConverter:  wtp.dataConverter,
 		},
 	}
 }
@@ -1735,10 +1774,20 @@ func (r *retrievingHistoryIterator) GetNextPage() (*historypb.History, error) {
 	if err != nil || history == nil {
 		return history, err
 	}
-	if err := visitProtoPayloads(context.Background(), r.inboundVisitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
+	visitor := r.inboundVisitor
+	if r.referenceContexts != nil {
+		visitor = newWorkflowTaskInboundVisitor(r.inboundVisitor, r.dataConverter, r.referenceContexts)
+	}
+	if err := visitProtoPayloads(context.Background(), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
 		return nil, err
 	}
 	return history, nil
+}
+
+func useReferenceContexts(historyIterator HistoryIterator, contexts *workflowReferenceContexts) {
+	if r, ok := historyIterator.(*retrievingHistoryIterator); ok {
+		r.referenceContexts = contexts
+	}
 }
 
 func (r *retrievingHistoryIterator) HasNextPage() bool { return r.inner.HasNextPage() }
@@ -2286,6 +2335,7 @@ func (nt *nexusTask) scaleDecision() (pollerScaleDecision, bool) {
 type commandAwarePayloadVisitor struct {
 	innerVisitor PayloadVisitor
 	workflowInfo *WorkflowInfo
+	references   *workflowTaskOutboundReferenceContexts
 }
 
 var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
@@ -2294,10 +2344,16 @@ func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payl
 	if v.innerVisitor == nil {
 		return payload, nil
 	}
+	if v.references != nil {
+		ctx = v.references.visitContext(ctx, payload)
+	}
 	return v.innerVisitor.Visit(ctx, payload)
 }
 
 func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
+	if v.references != nil {
+		ctx = v.references.contextHook(ctx, msg)
+	}
 	switch attrs := msg.(type) {
 	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
 		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{

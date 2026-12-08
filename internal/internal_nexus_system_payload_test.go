@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
 )
 
@@ -51,7 +52,7 @@ func TestNexusTaskHandlerSystemPayloadSerializationContext(t *testing.T) {
 	require.NoError(t, service.Register(operation))
 	reg := nexus.NewServiceRegistry()
 	require.NoError(t, reg.Register(service))
-	reg.Use(nexusMiddleware(nil))
+	reg.Use(nexusMiddleware(nil, nil))
 	handler, err := reg.NewHandler()
 	require.NoError(t, err)
 	taskHandler := newNexusTaskHandler(
@@ -159,11 +160,10 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 			name:          "nested storage failure",
 			messageType:   "temporal.api.workflowservice.v1.SignalWithStartWorkflowExecutionRequest",
 			encoding:      converter.MetadataEncodingProto,
-			data:          mustMarshalSignalWithStartInput(t),
 			visitErr:      errors.New("driver unavailable"),
 			errorType:     nexus.HandlerErrorTypeInternal,
 			retryBehavior: nexus.HandlerErrorRetryBehaviorUnspecified,
-			message:       "failed to retrieve Nexus operation input from external storage: driver unavailable",
+			message:       `failed to retrieve Nexus operation input from external storage: storage driver "blocking-retrieve" retrieve failed: driver unavailable`,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -194,12 +194,17 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 				basePoller:        basePoller{metricsHandler: metrics.NopHandler},
 				taskHandler:       handler,
 				backgroundContext: t.Context(),
-				inboundPayloadVisitor: visitorFunc(func(*proxy.VisitPayloadsContext, []*commonpb.Payload) ([]*commonpb.Payload, error) {
-					if test.visitErr == nil {
-						t.Fatal("invalid system envelope must be rejected before external retrieval")
-					}
-					return nil, test.visitErr
-				}),
+			}
+			if test.visitErr != nil {
+				params, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
+					Drivers:              []converter.StorageDriver{&blockingRetrieveDriver{retrieveErr: test.visitErr}},
+					PayloadSizeThreshold: 1,
+				})
+				require.NoError(t, err)
+				ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params), &commonpb.Payload{Data: []byte("stored")})
+				require.NoError(t, err)
+				poller.storageParams = params
+				test.data = mustMarshalSignalWithStartInput(t, ref)
 			}
 			for _, temporalFailureResponses := range []bool{false, true} {
 				task := &workflowservice.PollNexusTaskQueueResponse{
@@ -312,7 +317,7 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 			require.NoError(t, service.Register(operation))
 			reg := nexus.NewServiceRegistry()
 			require.NoError(t, reg.Register(service))
-			reg.Use(nexusMiddleware(nil))
+			reg.Use(nexusMiddleware(nil, nil))
 			nexusHandler, err := reg.NewHandler()
 			require.NoError(t, err)
 
@@ -419,10 +424,10 @@ func nexusTaskFailureCounts(
 	return counts
 }
 
-func mustMarshalSignalWithStartInput(t *testing.T) []byte {
+func mustMarshalSignalWithStartInput(t *testing.T, input *commonpb.Payload) []byte {
 	t.Helper()
 	data, err := proto.Marshal(&workflowservice.SignalWithStartWorkflowExecutionRequest{
-		Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("stored")}}},
+		Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{input}},
 	})
 	require.NoError(t, err)
 	return data
