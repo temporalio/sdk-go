@@ -139,6 +139,14 @@ func (m Module) Name() string {
 	return m.Dir
 }
 
+// DisplayName names the module in release PRs.
+func (m Module) DisplayName() string {
+	if m == SDKModule() {
+		return "Go SDK"
+	}
+	return m.Dir
+}
+
 // ModulePath returns the module path, e.g. "go.temporal.io/sdk/contrib/envconfig".
 func (m Module) ModulePath() string {
 	return path.Join(SDKModulePath, m.Dir)
@@ -231,7 +239,26 @@ func ReleaseBranchName(releaseDate time.Time, suffix string) string {
 	return "chore/release-" + releaseDate.Format(time.DateOnly) + "-" + suffix
 }
 
-// ReleaseCommitMessage describes the release date and modules in a commit or PR.
+// ReleasePRTitle summarizes a nonempty release batch.
+func ReleasePRTitle(modules []VersionedModule) string {
+	// The SDK's empty directory sorts before every contrib directory.
+	modules = slices.Clone(modules)
+	slices.SortFunc(modules, func(a, b VersionedModule) int {
+		return strings.Compare(a.Module.Dir, b.Module.Dir)
+	})
+	lead := modules[0]
+	title := fmt.Sprintf("Release %s v%s", lead.Module.DisplayName(), lead.Version)
+	switch len(modules) {
+	case 1:
+		return title
+	case 2:
+		return title + " and " + modules[1].Module.DisplayName()
+	default:
+		return fmt.Sprintf("%s and %d more modules", title, len(modules)-1)
+	}
+}
+
+// ReleaseCommitMessage describes the release date and modules in a commit.
 func ReleaseCommitMessage(modules []VersionedModule, releaseDate time.Time) string {
 	return "Prepare release " + releaseDate.Format(time.DateOnly) + "\n\n" + FormatVersionedModules(modules)
 }
