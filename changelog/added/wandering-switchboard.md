@@ -1,1 +1,0 @@
-**Experimental**: Added `temporalnexus.NewDynamicTemporalOperation` and `temporalnexus.MustNewDynamicTemporalOperation` for one unnamed Nexus operation fallback per service. The `Start` callback and Nexus inbound interceptors receive input as `converter.RawValue`.
