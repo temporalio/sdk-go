@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/api/workflowservicemock/v1"
 	"google.golang.org/grpc"
@@ -75,6 +77,21 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 				_, err := poller.RespondTaskCompletedWithMetrics(nil, externalStorageFailure(t), task, time.Now(),
 					&workflowTaskStorageMetrics{}, nil)
 				require.NoError(t, err)
+			},
+		},
+		{
+			name: "sticky cache miss history retrieve",
+			run: func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse) {
+				// A partial history with no cached run makes the worker refetch the first page.
+				task.History = &historypb.History{Events: []*historypb.HistoryEvent{
+					{EventId: 5, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
+				}}
+				storageErr := externalStorageFailure(t)
+				history := MockHistoryIterator{
+					ResetImpl:       func() {},
+					GetNextPageImpl: func() (*historypb.History, error) { return nil, storageErr },
+				}
+				require.NoError(t, poller.processWorkflowTask(&workflowTask{task: task, historyIterator: history}))
 			},
 		},
 		{
@@ -201,4 +218,35 @@ func (t *TaskHandlersTestSuite) TestActivityStorageFailuresAreReportedAsStorageF
 			t.Equal("ExternalStorageError", failed.Failure.GetApplicationFailureInfo().GetType())
 		})
 	}
+}
+
+func TestHeartbeatStorageFailureIsReportedAndCounted(t *testing.T) {
+	metricsHandler := metrics.NewCapturingHandler()
+	client := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+	var sent *workflowservice.RespondActivityTaskFailedRequest
+	client.EXPECT().RespondActivityTaskFailed(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *workflowservice.RespondActivityTaskFailedRequest, _ ...grpc.CallOption) (*workflowservice.RespondActivityTaskFailedResponse, error) {
+			sent = req
+			return &workflowservice.RespondActivityTaskFailedResponse{}, nil
+		})
+	invoker := newServiceInvoker([]byte("token"), "identity", client, metrics.NopHandler, metricsHandler,
+		func(error) {}, time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{},
+		extstore.NewExternalStorageVisitor(unavailableStorageParams(t)), nil, GetDefaultFailureConverter(), 0)
+	defer invoker.Close(t.Context(), false)
+
+	ctx, _ := newActivityContext(t.Context(), nil, &activityEnvironment{serviceInvoker: invoker, logger: getLogger()})
+
+	err := invoker.Heartbeat(ctx, &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("details")}}}, false)
+
+	require.ErrorAs(t, err, new(*extstore.ExternalStorageError))
+	require.NotNil(t, sent)
+	require.Equal(t, enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, sent.Cause)
+	var failures int64
+	for _, counter := range metricsHandler.Counters() {
+		if counter.Name == metrics.ActivityExecutionFailedCounter {
+			require.Equal(t, metrics.FailureReasonExternalStorageError, counter.Tags[metrics.FailureReasonTagName])
+			failures += counter.Value()
+		}
+	}
+	require.Equal(t, int64(1), failures)
 }

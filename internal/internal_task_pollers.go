@@ -593,6 +593,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	var taskErr error
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
+		// A sticky cache miss retrieves the first history page here.
+		if errors.As(err, new(*extstore.ExternalStorageError)) {
+			wtp.handleInboundVisitorError(task.task, err)
+			return nil
+		}
 		return err
 	}
 	defer func() {
@@ -1192,6 +1197,24 @@ func workflowTaskFailureReason(err error) string {
 	default:
 		return metrics.FailureReasonWorkflowError
 	}
+}
+
+func activityTaskFailureCause(err error) enumspb.ActivityTaskFailedCause {
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+	}
+	return enumspb.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED
+}
+
+// activityTaskFailureReason is the failure_reason a failed activity task is counted with.
+func activityTaskFailureReason(err error) string {
+	if errors.As(err, new(payloadSizeError)) {
+		return metrics.FailureReasonPayloadsTooLarge
+	}
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return metrics.FailureReasonExternalStorageError
+	}
+	return metrics.FailureReasonActivityError
 }
 
 func (wtp *workflowTaskProcessor) errorToFailWorkflowTaskWithCause(taskToken []byte, workflowId string, err error, cause enumspb.WorkflowTaskFailedCause) *workflowservice.RespondWorkflowTaskFailedRequest {
@@ -2011,14 +2034,8 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 	// in case if activity execution failed, request should be of type RespondActivityTaskFailedRequest
 	if req, ok := request.(*workflowservice.RespondActivityTaskFailedRequest); ok {
 		if !isBenignProtoApplicationFailure(req.Failure) {
-			failureReason := metrics.FailureReasonActivityError
-			if errors.As(result.failureErr, new(payloadSizeError)) {
-				failureReason = metrics.FailureReasonPayloadsTooLarge
-			} else if errors.As(result.failureErr, new(*extstore.ExternalStorageError)) {
-				failureReason = metrics.FailureReasonExternalStorageError
-			}
 			activityMetricsHandler.
-				WithTags(metrics.ActivityTaskFailedTags(failureReason)).
+				WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(result.failureErr))).
 				Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		}
 	}
