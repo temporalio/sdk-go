@@ -1298,6 +1298,9 @@ func TestTag(t *testing.T) {
 	testEqualMaps(t, eff.files, output)
 	testEqual(t, eff.audit.String(), `
 		# Running in /repo:
+		$ gh api repos/{owner}/{repo}/releases?per_page=100 --paginate --jq ".[] | [.tag_name, .html_url] | @tsv"
+
+		# Running in /repo:
 		$ git fetch --tags origin
 
 		# Running in /sdk-rust:
@@ -1423,6 +1426,9 @@ func TestTagEmpty(t *testing.T) {
 	testEqualMaps(t, eff.files, output)
 	testEqual(t, eff.audit.String(), `
 		# Running in /repo:
+		$ gh api repos/{owner}/{repo}/releases?per_page=100 --paginate --jq ".[] | [.tag_name, .html_url] | @tsv"
+
+		# Running in /repo:
 		$ git fetch --tags origin
 
 		# Running in /sdk-rust:
@@ -1504,6 +1510,9 @@ func TestTagVetBeforePublish(t *testing.T) {
 	})
 	err := a.run()
 	testEqual(t, eff.audit.String(), `
+		# Running in /repo:
+		$ gh api repos/{owner}/{repo}/releases?per_page=100 --paginate --jq ".[] | [.tag_name, .html_url] | @tsv"
+
 		# Running in /repo:
 		$ git fetch --tags origin
 
@@ -1604,6 +1613,9 @@ func TestTagStillReportsCreatedDraftsOnFailure(t *testing.T) {
 	testEqualMaps(t, eff.files, output)
 	testEqual(t, eff.audit.String(), `
 		# Running in /repo:
+		$ gh api repos/{owner}/{repo}/releases?per_page=100 --paginate --jq ".[] | [.tag_name, .html_url] | @tsv"
+
+		# Running in /repo:
 		$ git fetch --tags origin
 
 		# Running in /sdk-rust:
@@ -1696,6 +1708,12 @@ func TestTagStillReportsCreatedDraftsOnFailure(t *testing.T) {
 		      WARNING: Editing on GitHub enables "Set as the latest release". Make sure to toggle it back off when you release contrib/envconfig/v0.1.0.
 	`)
 	testEqual(t, fmt.Sprint(err), "create draft release contrib/tally/v0.1.0: command failed")
+
+	eff.commandHandler = func(cmd string) (string, error) {
+		testEqual(t, cmd, `gh api repos/{owner}/{repo}/releases?per_page=100 --paginate --jq ".[] | [.tag_name, .html_url] | @tsv"`)
+		return "v1.0.0\thttps://example.com/old\ncontrib/envconfig/v0.1.0\thttps://example.com/untagged-envconfig\n", nil
+	}
+	testEqual(t, fmt.Sprint(a.run()), "GitHub release already exists for contrib/envconfig/v0.1.0, delete it and try again: https://example.com/untagged-envconfig")
 }
 
 func TestCoreToolSetupFailure(t *testing.T) {

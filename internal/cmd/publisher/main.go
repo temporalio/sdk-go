@@ -705,6 +705,9 @@ func newTagApp(eff effects, args []string) (*tagApp, error) {
 
 func (c *tagApp) run() (retErr error) {
 	printLine(c.eff, "Creating draft releases for %s\n", pure.FormatVersionedModules(c.modules))
+	if err := c.checkReleaseTagsAvailable(c.modules); err != nil {
+		return err
+	}
 
 	printLine(c.eff, "[1/4] Fetch origin, prepare changelog tool, and create worktree")
 	err := c.fetchOrigin()
