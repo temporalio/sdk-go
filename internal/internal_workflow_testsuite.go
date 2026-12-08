@@ -1496,7 +1496,7 @@ func (env *testWorkflowEnvironmentImpl) CompleteActivity(taskToken []byte, resul
 		cancelAllowed := true
 		request := convertActivityResultToRespondRequest("test-identity", taskToken, data, err,
 			activityHandle.dataConverter, activityHandle.failureConverter, defaultTestNamespace, cancelAllowed, nil, nil, nil,
-			activityHandle.task.WorkflowExecution.GetWorkflowId(), activityHandle.task.ActivityId)
+			activityHandle.task.WorkflowExecution.GetWorkflowId(), activityHandle.task.ActivityId, activityHandle.task.GetPropagatedNexusSerializationContext())
 		env.handleActivityResult(activityHandle, request, activityHandle.dataConverter)
 	}, false /* do not auto schedule workflow task, because activity might be still pending */)
 
@@ -3076,11 +3076,10 @@ func (env *testWorkflowEnvironmentImpl) ExecuteNexusOperation(
 			// No retries for operations, fail the operation immediately.
 			//lint:ignore SA4006 fillInFailure cannot fail for a handler error without a cause.
 			failure, err = taskHandler.fillInFailure(
-				task.TaskToken,
+				task,
 				nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "%s", err.Error()),
 				false,
 				taskHandler.failureConverter,
-				task.GetPollerGroupId(),
 			)
 		}
 		if failure != nil {

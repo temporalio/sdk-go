@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/sdk/converter"
@@ -94,6 +95,7 @@ type (
 		// outcomeDataConverter and outcomeFailureConverter encode the update's outcome. HandleMessage
 		// applies the propagated Nexus context when the update was sent by a Nexus handler, which
 		// returns the outcome to its caller. See serializationContextFor.
+		propagatedNexusContext  *nexuspb.PropagatedSerializationContext
 		outcomeDataConverter    converter.DataConverter
 		outcomeFailureConverter converter.FailureConverter
 	}
@@ -143,6 +145,7 @@ func (up *updateProtocol) HandleMessage(msg *protocolpb.Message) error {
 	}
 	up.initialRequest = &request
 	if propagated := request.GetPropagatedNexusSerializationContext(); propagated != nil {
+		up.propagatedNexusContext = propagated
 		nexusContext := nexusSerializationContextFromProto(propagated)
 		up.outcomeDataConverter = converter.WithDataConverterSerializationContext(up.env.GetRootDataConverter(), nexusContext)
 		up.outcomeFailureConverter = converter.WithFailureConverterSerializationContext(up.env.GetRootFailureConverter(), nexusContext)
@@ -216,7 +219,8 @@ func (up *updateProtocol) Complete(success any, outcomeErr error) {
 				UpdateId: up.protoInstanceID,
 				Identity: up.clientIdentity,
 			},
-			Outcome: outcome,
+			Outcome:                             outcome,
+			PropagatedNexusSerializationContext: up.propagatedNexusContext,
 		}),
 	}, withExpectedEventPredicate(up.checkCompletedEvent))
 	up.state = updateStateCompleted

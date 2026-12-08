@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	"go.temporal.io/api/notificationservice/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -22,14 +23,16 @@ import (
 
 // options holds parsed command line flags
 type options struct {
-	check            bool
-	preserveBuildDir bool
+	check             bool
+	preserveBuildDir  bool
+	notificationsOnly bool
 }
 
 func newOptions(args []string) (options, error) {
 	var options options
 
 	flags := flag.NewFlagSet("system-nexus-gen", flag.ContinueOnError)
+	flags.BoolVar(&options.notificationsOnly, "notifications-only", false, "generate or check worker callback bindings only")
 	flags.BoolVar(&options.check, "check", false, "check bindings without modifying the output files")
 	flags.BoolVar(&options.preserveBuildDir, "preserve-build-dir", false, "preserve the build directory, even if the command succeeds")
 	if err := flags.Parse(args); err != nil {
@@ -89,10 +92,6 @@ func newBuildDir(sdk sdkDir) (buildDir, error) {
 
 func (d buildDir) witDir() string {
 	return filepath.Join(string(d), "wit")
-}
-
-func (d buildDir) witFile() string {
-	return filepath.Join(d.witDir(), filepath.FromSlash("workflowservice/v1/workflow-service.wit"))
 }
 
 func (d buildDir) witDepsDir() string {
@@ -187,26 +186,41 @@ func (a app) run() (err error) {
 		return fmt.Errorf("generating proto descriptors: %w", err)
 	}
 
+	wit := "workflowservice/v1/workflow-service.wit"
+	target := "workflow"
+	if a.options.notificationsOnly {
+		wit = "notificationservice/v1/notification-service.wit"
+		target = ""
+	}
 	if err := nexgen(nexgenOptions{
 		language:       "go",
-		inputs:         []string{a.tmp.witFile(), a.tmp.witDepsDir()},
+		inputs:         []string{filepath.Join(a.tmp.witDir(), filepath.FromSlash(wit)), a.tmp.witDepsDir()},
 		descriptors:    []string{a.tmp.descriptorsFile()},
 		supportPackage: "go.temporal.io/sdk/internal",
 		output:         a.tmp.generatedDir(),
 		systemNexus:    true,
 		format:         true,
+		target:         target,
 	}); err != nil {
-		return fmt.Errorf("nexgen: %w", err)
+		return fmt.Errorf("nexgen %s: %w", wit, err)
 	}
 
 	return a.updateGeneratedFiles()
 }
 
 func (a app) updateGeneratedFiles() error {
-	for _, file := range []struct{ generated, destination string }{
+	type binding struct{ generated, destination string }
+	files := []binding{
 		{"workflowservice.go", "internal/workflowservice.go"},
 		{"workflowservice_facade.go", "workflow/workflowservice.go"},
-	} {
+	}
+	if a.options.notificationsOnly {
+		files = []binding{
+			{"notificationservice.go", "internal/notificationservice.go"},
+			{"notificationservice_facade.go", "temporalnexus/notificationservice.go"},
+		}
+	}
+	for _, file := range files {
 		generatedFile := filepath.Join(a.tmp.generatedDir(), file.generated)
 		checkedInFile := filepath.Join(string(a.sdk), filepath.FromSlash(file.destination))
 		generated, err := os.ReadFile(generatedFile)
@@ -250,6 +264,7 @@ func (a app) genProtoDescriptors() error {
 	set := &descriptorpb.FileDescriptorSet{}
 	seen := make(map[string]struct{})
 	addProtoDescriptor(set, seen, workflowservice.File_temporal_api_workflowservice_v1_request_response_proto)
+	addProtoDescriptor(set, seen, notificationservice.File_temporal_api_notificationservice_v1_request_response_proto)
 
 	contents, err := proto.Marshal(set)
 	if err != nil {
@@ -281,6 +296,7 @@ type nexgenOptions struct {
 	output         string
 	systemNexus    bool
 	format         bool
+	target         string
 }
 
 func nexgen(options nexgenOptions) error {
@@ -302,7 +318,9 @@ func nexgen(options nexgenOptions) error {
 	if options.systemNexus {
 		args = append(args, "--system-nexus")
 	}
-	args = append(args, "--targets", "workflow")
+	if options.target != "" {
+		args = append(args, "--targets", options.target)
+	}
 	if options.format {
 		args = append(args, "--format")
 	}

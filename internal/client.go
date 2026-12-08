@@ -729,6 +729,10 @@ type (
 		// TaskQueue is the optional Task Queue to include in the Activity
 		// serialization context when encoding Details.
 		TaskQueue string
+		// NexusSerializationContext is the context from activity.GetInfo(ctx) when
+		// heartbeating a Nexus-started standalone Activity. Leave it nil otherwise.
+		// NOTE: Experimental
+		NexusSerializationContext *converter.NexusSerializationContext
 	}
 
 	// CompleteActivityOptions provides options for CompleteActivityWithOptions.

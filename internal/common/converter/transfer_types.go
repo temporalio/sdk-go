@@ -112,7 +112,8 @@ func (tc *transferTypeConverterImpl[ModelType, TransferType]) fromTransferType(t
 }
 
 type SystemNexusContext struct {
-	DataConverter DataConverter
+	DataConverter                DataConverter
+	resolveTransferDataConverter func(any) (DataConverter, error)
 }
 
 // NewSystemNexusTransferTypeConverter is a version of [NewTransferTypeConverter]
@@ -183,6 +184,13 @@ func decodeTransferType(tc TransferTypeConverter, cfg *SystemNexusContext, trans
 	case normalTransferTypeConverter:
 		return tc.fromTransferType(transferTypePtr, valuePtr)
 	case systemNexusTransferTypeConverter:
+		if cfg != nil && cfg.resolveTransferDataConverter != nil {
+			resolved, err := cfg.resolveTransferDataConverter(transferTypePtr)
+			if err != nil {
+				return err
+			}
+			cfg = &SystemNexusContext{DataConverter: resolved}
+		}
 		return tc.fromTransferType(cfg, transferTypePtr, valuePtr)
 	default:
 		return fmt.Errorf("transfer type converter: unsupported implementation %T", tc)
@@ -433,6 +441,13 @@ func (dc *transferAwareDataConverter) WithContext(ctx context.Context) DataConve
 	}
 	result := *dc
 	result.parent = parent.WithContext(ctx)
+	return &result
+}
+
+// WithSystemNexusTransferDataConverter selects the nested decoder after the envelope is unmarshaled.
+func WithSystemNexusTransferDataConverter(dc DataConverter, resolve func(any) (DataConverter, error)) DataConverter {
+	result := *dc.(*transferAwareDataConverter)
+	result.systemNexus = &SystemNexusContext{resolveTransferDataConverter: resolve}
 	return &result
 }
 

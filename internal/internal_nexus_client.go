@@ -62,6 +62,18 @@ type (
 		//
 		// Optional: defaults to none/empty.
 		Summary string
+
+		// CompletionCallbacks dispatch to worker handlers in this client's namespace.
+		// Use only with Servers and worker queues enabled for callback-target encoding.
+		CompletionCallbacks []ClientNexusCompletionCallback
+	}
+
+	// ClientNexusCompletionCallback configures a receiving worker callback.
+	ClientNexusCompletionCallback struct {
+		TaskQueue     string
+		Service       string
+		Operation     string
+		SourceContext any
 	}
 
 	// ClientNexusClientOptions contains options for creating a NexusClient.
@@ -699,20 +711,44 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 		return nil, err
 	}
 
+	var callbacks []*commonpb.Callback
+	for _, callback := range in.Options.CompletionCallbacks {
+		if callback.TaskQueue == "" || callback.Service == "" || callback.Operation == "" {
+			return nil, errors.New("worker callback task queue, service and operation are required")
+		}
+		target := &commonpb.Callback_NexusHandler{
+			TaskQueueName:           callback.TaskQueue,
+			Service:                 callback.Service,
+			Operation:               callback.Operation,
+			IncludeCompletionSource: true,
+		}
+		if callback.SourceContext != nil {
+			callbackConverter := converter.WithDataConverterSerializationContext(dataConverter, converter.NexusCallbackSerializationContext{
+				Namespace: w.client.namespace, Service: callback.Service, Operation: callback.Operation,
+			})
+			target.SourceContext, err = callbackConverter.ToPayload(callback.SourceContext)
+			if err != nil {
+				return nil, fmt.Errorf("encode worker callback source context: %w", err)
+			}
+		}
+		callbacks = append(callbacks, &commonpb.Callback{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: target}})
+	}
+
 	request := &workflowservice.StartNexusOperationExecutionRequest{
-		Namespace:        w.client.namespace,
-		Identity:         w.client.identity,
-		RequestId:        uuid.NewString(),
-		OperationId:      in.Options.ID,
-		Endpoint:         in.Endpoint,
-		Service:          in.Service,
-		Operation:        in.OperationType,
-		Input:            inputPayload,
-		IdReusePolicy:    in.Options.IDReusePolicy,
-		IdConflictPolicy: in.Options.IDConflictPolicy,
-		SearchAttributes: searchAttrs,
-		UserMetadata:     userMetadata,
-		NexusHeader:      in.NexusHeader,
+		CompletionCallbacks: callbacks,
+		Namespace:           w.client.namespace,
+		Identity:            w.client.identity,
+		RequestId:           uuid.NewString(),
+		OperationId:         in.Options.ID,
+		Endpoint:            in.Endpoint,
+		Service:             in.Service,
+		Operation:           in.OperationType,
+		Input:               inputPayload,
+		IdReusePolicy:       in.Options.IDReusePolicy,
+		IdConflictPolicy:    in.Options.IDConflictPolicy,
+		SearchAttributes:    searchAttrs,
+		UserMetadata:        userMetadata,
+		NexusHeader:         in.NexusHeader,
 	}
 	if in.Options.ScheduleToCloseTimeout > 0 {
 		request.ScheduleToCloseTimeout = durationpb.New(in.Options.ScheduleToCloseTimeout)

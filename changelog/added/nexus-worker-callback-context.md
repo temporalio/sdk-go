@@ -1,0 +1,1 @@
+Experimental worker callback support for Standalone Nexus Operations. The completion source identifies the operation, while the SDK uses distinct serialization contexts for the outcome and caller-supplied callback data.

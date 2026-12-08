@@ -19,6 +19,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
@@ -1952,8 +1953,14 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		// Workflow canceled
 		metricCounterToIncrement = metrics.WorkflowCanceledCounter
 		closeCommand = createNewCommand(enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION)
+		propagated := eventHandler.workflowInfo.propagatedNexusSerializationContext
+		dataConverter := wth.dataConverter
+		if propagated != nil {
+			dataConverter = converter.WithDataConverterSerializationContext(dataConverter, serializationContextFor(nil, propagated))
+		}
 		closeCommand.Attributes = &commandpb.Command_CancelWorkflowExecutionCommandAttributes{CancelWorkflowExecutionCommandAttributes: &commandpb.CancelWorkflowExecutionCommandAttributes{
-			Details: convertErrDetailsToPayloads(canceledErr.details, wth.dataConverter),
+			Details:                             convertErrDetailsToPayloads(canceledErr.details, dataConverter),
+			PropagatedNexusSerializationContext: propagated,
 		}}
 	} else if errors.As(workflowContext.err, &contErr) {
 		// Continue as new error.
@@ -2003,14 +2010,16 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		fc := converter.WithFailureConverterSerializationContext(wth.failureConverter, serializationContext)
 		failure := fc.ErrorToFailure(workflowContext.err)
 		closeCommand.Attributes = &commandpb.Command_FailWorkflowExecutionCommandAttributes{FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{
-			Failure: failure,
+			Failure:                             failure,
+			PropagatedNexusSerializationContext: wfInfo.propagatedNexusSerializationContext,
 		}}
 	} else if workflowContext.isWorkflowCompleted {
 		// Workflow completion
 		metricCounterToIncrement = metrics.WorkflowCompletedCounter
 		closeCommand = createNewCommand(enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION)
 		closeCommand.Attributes = &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
-			Result: workflowContext.result,
+			Result:                              workflowContext.result,
+			PropagatedNexusSerializationContext: eventHandler.workflowInfo.propagatedNexusSerializationContext,
 		}}
 	}
 
@@ -2312,12 +2321,17 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 	ctx, cancel := context.WithTimeout(ctx, recordTimeout)
 	defer cancel()
 
+	var propagated *nexuspb.PropagatedSerializationContext
+	if env := getActivityEnvironmentFromCtx(ctx); env != nil {
+		propagated = optionalNexusContextToProto(env.nexusSerializationContext)
+	}
 	request := &workflowservice.RecordActivityTaskHeartbeatRequest{
-		TaskToken:  i.taskToken,
-		Details:    details,
-		Identity:   i.identity,
-		Namespace:  i.namespace,
-		ResourceId: getActivityResourceIdFromCtx(ctx),
+		PropagatedNexusSerializationContext: propagated,
+		TaskToken:                           i.taskToken,
+		Details:                             details,
+		Identity:                            i.identity,
+		Namespace:                           i.namespace,
+		ResourceId:                          getActivityResourceIdFromCtx(ctx),
 	}
 	var err error
 	if visitErr := visitProtoPayloads(ctx, i.outboundPayloadVisitor, request, 0); visitErr != nil {
@@ -2325,11 +2339,12 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		// waiting for the heartbeat timeout. Errors are ignored — if the RPC fails the
 		// activity will still be timed out by the server.
 		failReq := &workflowservice.RespondActivityTaskFailedRequest{
-			TaskToken:  i.taskToken,
-			Failure:    i.failureConverter.ErrorToFailure(visitErr),
-			Identity:   i.identity,
-			Namespace:  i.namespace,
-			ResourceId: getActivityResourceIdFromCtx(ctx),
+			PropagatedNexusSerializationContext: propagated,
+			TaskToken:                           i.taskToken,
+			Failure:                             i.failureConverter.ErrorToFailure(visitErr),
+			Identity:                            i.identity,
+			Namespace:                           i.namespace,
+			ResourceId:                          getActivityResourceIdFromCtx(ctx),
 		}
 		failCtx, failCancel := context.WithTimeout(context.Background(), recordTimeout)
 		defer failCancel()
@@ -2511,7 +2526,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		return activityTaskResult{response: convertActivityResultToRespondRequest(ath.identity, t.TaskToken, nil,
 			NewActivityNotRegisteredError(activityType, ath.getRegisteredActivityNames()),
 			dataConverter, failureConverter, ath.namespace, false, ath.versionStamp, ath.deployment, ath.workerDeploymentOptions,
-			t.WorkflowExecution.GetWorkflowId(), t.ActivityId)}, nil
+			t.WorkflowExecution.GetWorkflowId(), t.ActivityId, t.GetPropagatedNexusSerializationContext())}, nil
 	}
 
 	// panic handler
@@ -2531,7 +2546,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 			result = activityTaskResult{
 				response: convertActivityResultToRespondRequest(ath.identity, t.TaskToken, nil, panicErr,
 					dataConverter, failureConverter, ath.namespace, false, ath.versionStamp, ath.deployment, ath.workerDeploymentOptions,
-					t.WorkflowExecution.GetWorkflowId(), t.ActivityId),
+					t.WorkflowExecution.GetWorkflowId(), t.ActivityId, t.GetPropagatedNexusSerializationContext()),
 			}
 		}
 	}()
@@ -2588,7 +2603,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	}
 	response := convertActivityResultToRespondRequest(ath.identity, t.TaskToken, output, err,
 		dataConverter, failureConverter, ath.namespace, isActivityCanceled, ath.versionStamp, ath.deployment, ath.workerDeploymentOptions,
-		t.WorkflowExecution.GetWorkflowId(), t.ActivityId)
+		t.WorkflowExecution.GetWorkflowId(), t.ActivityId, t.GetPropagatedNexusSerializationContext())
 
 	if msg, ok := response.(proto.Message); ok {
 		var storageTarget converter.StorageDriverTargetInfo
@@ -2641,12 +2656,17 @@ func (ath *activityTaskHandlerImpl) visitorErrorToActivityFailure(msgPrefix stri
 	}
 
 	ath.logger.Error(msgPrefix+err.Error(), keyvals...)
+	failureConverter := ath.failureConverter
+	if propagated := t.GetPropagatedNexusSerializationContext(); propagated != nil {
+		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, nexusSerializationContextFromProto(propagated))
+	}
 
 	return &workflowservice.RespondActivityTaskFailedRequest{
-		TaskToken: t.TaskToken,
-		Failure:   ath.failureConverter.ErrorToFailure(err),
-		Identity:  ath.identity,
-		Namespace: ath.namespace,
+		TaskToken:                           t.TaskToken,
+		Failure:                             failureConverter.ErrorToFailure(err),
+		PropagatedNexusSerializationContext: t.GetPropagatedNexusSerializationContext(),
+		Identity:                            ath.identity,
+		Namespace:                           ath.namespace,
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
 		WorkerVersion: ath.versionStamp,
 		//lint:ignore SA1019 support legacy worker deployment APIs

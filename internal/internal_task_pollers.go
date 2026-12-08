@@ -24,6 +24,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/proxy"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -2080,6 +2081,7 @@ func convertActivityResultToRespondRequest(
 	workerDeploymentOptions *deploymentpb.WorkerDeploymentOptions,
 	workflowId string,
 	activityId string,
+	propagated *nexuspb.PropagatedSerializationContext,
 ) any {
 	if err == ErrActivityResultPending {
 		// activity result is pending and will be completed asynchronously.
@@ -2089,11 +2091,12 @@ func convertActivityResultToRespondRequest(
 
 	if err == nil {
 		return &workflowservice.RespondActivityTaskCompletedRequest{
-			TaskToken:  taskToken,
-			Result:     result,
-			Identity:   identity,
-			Namespace:  namespace,
-			ResourceId: getActivityResourceId(workflowId, activityId),
+			PropagatedNexusSerializationContext: propagated,
+			TaskToken:                           taskToken,
+			Result:                              result,
+			Identity:                            identity,
+			Namespace:                           namespace,
+			ResourceId:                          getActivityResourceId(workflowId, activityId),
 			//lint:ignore SA1019 retain legacy Build ID versioning metadata for older servers
 			WorkerVersion: versionStamp,
 			//lint:ignore SA1019 retain legacy deployment metadata for servers predating deployment options
@@ -2107,11 +2110,12 @@ func convertActivityResultToRespondRequest(
 		var canceledErr *CanceledError
 		if errors.As(err, &canceledErr) {
 			return &workflowservice.RespondActivityTaskCanceledRequest{
-				TaskToken:  taskToken,
-				Details:    convertErrDetailsToPayloads(canceledErr.details, dataConverter),
-				Identity:   identity,
-				Namespace:  namespace,
-				ResourceId: getActivityResourceId(workflowId, activityId),
+				PropagatedNexusSerializationContext: propagated,
+				TaskToken:                           taskToken,
+				Details:                             convertErrDetailsToPayloads(canceledErr.details, dataConverter),
+				Identity:                            identity,
+				Namespace:                           namespace,
+				ResourceId:                          getActivityResourceId(workflowId, activityId),
 				//lint:ignore SA1019 retain legacy Build ID versioning metadata for older servers
 				WorkerVersion: versionStamp,
 				//lint:ignore SA1019 retain legacy deployment metadata for servers predating deployment options
@@ -2121,10 +2125,11 @@ func convertActivityResultToRespondRequest(
 		}
 		if errors.Is(err, context.Canceled) {
 			return &workflowservice.RespondActivityTaskCanceledRequest{
-				TaskToken:  taskToken,
-				Identity:   identity,
-				Namespace:  namespace,
-				ResourceId: getActivityResourceId(workflowId, activityId),
+				PropagatedNexusSerializationContext: propagated,
+				TaskToken:                           taskToken,
+				Identity:                            identity,
+				Namespace:                           namespace,
+				ResourceId:                          getActivityResourceId(workflowId, activityId),
 				//lint:ignore SA1019 retain legacy Build ID versioning metadata for older servers
 				WorkerVersion: versionStamp,
 				//lint:ignore SA1019 retain legacy deployment metadata for servers predating deployment options
@@ -2141,11 +2146,12 @@ func convertActivityResultToRespondRequest(
 	}
 
 	return &workflowservice.RespondActivityTaskFailedRequest{
-		TaskToken:  taskToken,
-		Failure:    failureConverter.ErrorToFailure(err),
-		Identity:   identity,
-		Namespace:  namespace,
-		ResourceId: getActivityResourceId(workflowId, activityId),
+		PropagatedNexusSerializationContext: propagated,
+		TaskToken:                           taskToken,
+		Failure:                             failureConverter.ErrorToFailure(err),
+		Identity:                            identity,
+		Namespace:                           namespace,
+		ResourceId:                          getActivityResourceId(workflowId, activityId),
 		//lint:ignore SA1019 retain legacy Build ID versioning metadata for older servers
 		WorkerVersion: versionStamp,
 		//lint:ignore SA1019 retain legacy deployment metadata for servers predating deployment options
@@ -2165,6 +2171,7 @@ func convertActivityResultToRespondRequestByID(
 	dataConverter converter.DataConverter,
 	failureConverter converter.FailureConverter,
 	cancelAllowed bool,
+	propagated *nexuspb.PropagatedSerializationContext,
 ) any {
 	if err == ErrActivityResultPending {
 		// activity result is pending and will be completed asynchronously.
@@ -2174,13 +2181,14 @@ func convertActivityResultToRespondRequestByID(
 
 	if err == nil {
 		return &workflowservice.RespondActivityTaskCompletedByIdRequest{
-			Namespace:  namespace,
-			WorkflowId: workflowID,
-			RunId:      runID,
-			ActivityId: activityID,
-			Result:     result,
-			Identity:   identity,
-			ResourceId: getActivityResourceId(workflowID, activityID),
+			PropagatedNexusSerializationContext: propagated,
+			Namespace:                           namespace,
+			WorkflowId:                          workflowID,
+			RunId:                               runID,
+			ActivityId:                          activityID,
+			Result:                              result,
+			Identity:                            identity,
+			ResourceId:                          getActivityResourceId(workflowID, activityID),
 		}
 	}
 
@@ -2189,23 +2197,25 @@ func convertActivityResultToRespondRequestByID(
 		var canceledErr *CanceledError
 		if errors.As(err, &canceledErr) {
 			return &workflowservice.RespondActivityTaskCanceledByIdRequest{
-				Namespace:  namespace,
-				WorkflowId: workflowID,
-				RunId:      runID,
-				ActivityId: activityID,
-				Details:    convertErrDetailsToPayloads(canceledErr.details, dataConverter),
-				Identity:   identity,
-				ResourceId: getActivityResourceId(workflowID, activityID),
+				PropagatedNexusSerializationContext: propagated,
+				Namespace:                           namespace,
+				WorkflowId:                          workflowID,
+				RunId:                               runID,
+				ActivityId:                          activityID,
+				Details:                             convertErrDetailsToPayloads(canceledErr.details, dataConverter),
+				Identity:                            identity,
+				ResourceId:                          getActivityResourceId(workflowID, activityID),
 			}
 		}
 		if errors.Is(err, context.Canceled) {
 			return &workflowservice.RespondActivityTaskCanceledByIdRequest{
-				Namespace:  namespace,
-				WorkflowId: workflowID,
-				RunId:      runID,
-				ActivityId: activityID,
-				Identity:   identity,
-				ResourceId: getActivityResourceId(workflowID, activityID),
+				PropagatedNexusSerializationContext: propagated,
+				Namespace:                           namespace,
+				WorkflowId:                          workflowID,
+				RunId:                               runID,
+				ActivityId:                          activityID,
+				Identity:                            identity,
+				ResourceId:                          getActivityResourceId(workflowID, activityID),
 			}
 		}
 	}
@@ -2217,13 +2227,14 @@ func convertActivityResultToRespondRequestByID(
 	}
 
 	return &workflowservice.RespondActivityTaskFailedByIdRequest{
-		Namespace:  namespace,
-		WorkflowId: workflowID,
-		RunId:      runID,
-		ActivityId: activityID,
-		Failure:    failureConverter.ErrorToFailure(err),
-		Identity:   identity,
-		ResourceId: getActivityResourceId(workflowID, activityID),
+		PropagatedNexusSerializationContext: propagated,
+		Namespace:                           namespace,
+		WorkflowId:                          workflowID,
+		RunId:                               runID,
+		ActivityId:                          activityID,
+		Failure:                             failureConverter.ErrorToFailure(err),
+		Identity:                            identity,
+		ResourceId:                          getActivityResourceId(workflowID, activityID),
 	}
 }
 

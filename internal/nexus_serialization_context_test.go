@@ -18,6 +18,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/notificationservice/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -1508,6 +1509,31 @@ func TestNexusOperationFailureEventsUseScheduledFailureConverter(t *testing.T) {
 			require.ErrorIs(t, callbackErr, selectedErr)
 			require.Equal(t, 1, selectedConverter.failureToErrorCalls)
 			require.Zero(t, fallbackConverter.failureToErrorCalls)
+		})
+	}
+}
+
+func TestNexusWorkerCallbackNotificationCompletionSource(t *testing.T) {
+	dc := converter.GetDefaultDataConverter()
+	for _, tc := range []struct {
+		name      string
+		source    *notificationservice.CompletionSource
+		wantError string
+	}{
+		{"legacy", nil, ""},
+		{"empty descriptor", &notificationservice.CompletionSource{}, "requires the original Nexus endpoint"},
+		{"incomplete Nexus descriptor", &notificationservice.CompletionSource{Kind: &notificationservice.CompletionSource_Nexus{Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint"}}}, "requires the original Nexus endpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := callbackNotificationDataConverter(dc, dc, &NexusOperationContext{}, &notificationservice.OnCompleteRequest{
+				Source: tc.source,
+			})
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, callbackPayloadDataConverter{DataConverter: dc, caller: dc}, got)
 		})
 	}
 }

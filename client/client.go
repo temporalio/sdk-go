@@ -1043,6 +1043,11 @@ type (
 	// NOTE: Experimental
 	StartNexusOperationOptions = internal.ClientStartNexusOperationOptions
 
+	// NexusCompletionCallback configures a receiving worker callback.
+	//
+	// NOTE: Experimental
+	NexusCompletionCallback = internal.ClientNexusCompletionCallback
+
 	// NexusClientOptions contains options for creating a NexusClient.
 	//
 	// NOTE: Experimental

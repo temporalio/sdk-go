@@ -18,6 +18,8 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/notificationservice/v1"
+	apiproxy "go.temporal.io/api/proxy"
 	apinexus "go.temporal.io/api/temporalnexus"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
@@ -25,6 +27,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"go.temporal.io/sdk/converter"
+	commonconverter "go.temporal.io/sdk/internal/common/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
 )
@@ -96,15 +99,13 @@ func newNexusTaskHandler(
 
 func (h *nexusTaskHandler) Execute(task *workflowservice.PollNexusTaskQueueResponse) (*workflowservice.RespondNexusTaskCompletedRequest, *workflowservice.RespondNexusTaskFailedRequest, error) {
 	failureReasonSupport := getEffectiveTemporalFailureResponses(task.GetRequest().GetCapabilities().GetTemporalFailureResponses())
-	pollerGroupID := task.GetPollerGroupId()
 	nctx, handlerErr := h.newNexusOperationContext(task)
 	if handlerErr != nil {
 		failureRequest, err := h.fillInFailure(
-			task.TaskToken,
+			task,
 			handlerErr,
 			failureReasonSupport,
 			h.failureConverter,
-			pollerGroupID,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -121,18 +122,17 @@ func (h *nexusTaskHandler) Execute(task *workflowservice.PollNexusTaskQueueRespo
 	}
 	if handlerErr != nil {
 		failureRequest, err := h.fillInFailure(
-			task.TaskToken,
+			task,
 			handlerErr,
 			failureReasonSupport,
 			failureConverter,
-			pollerGroupID,
 		)
 		if err != nil {
 			return nil, nil, err
 		}
 		return nil, failureRequest, nil
 	}
-	completedRequest, err := h.fillInCompletion(task.TaskToken, res, failureReasonSupport, pollerGroupID)
+	completedRequest, err := h.fillInCompletion(task, res, failureReasonSupport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -145,25 +145,23 @@ func (h *nexusTaskHandler) ExecuteContext(nctx *NexusOperationContext, task *wor
 		h.failureConverter,
 		nctx.nexusSerializationContext,
 	)
-	pollerGroupID := task.GetPollerGroupId()
 	res, handlerErr, err := h.execute(nctx, task)
 	if err != nil {
 		return nil, nil, err
 	}
 	if handlerErr != nil {
 		failureRequest, err := h.fillInFailure(
-			task.TaskToken,
+			task,
 			handlerErr,
 			failureReasonSupport,
 			failureConverter,
-			pollerGroupID,
 		)
 		if err != nil {
 			return nil, nil, err
 		}
 		return nil, failureRequest, nil
 	}
-	completedRequest, err := h.fillInCompletion(task.TaskToken, res, failureReasonSupport, pollerGroupID)
+	completedRequest, err := h.fillInCompletion(task, res, failureReasonSupport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,8 +214,22 @@ func (h *nexusTaskHandler) handleStartOperation(
 		h.failureConverter,
 		nctx.nexusSerializationContext,
 	)
+	payload := req.GetPayload()
+	inputConverter := dataConverter
+	isWorkerCallback := nctx.Endpoint == "" &&
+		string(payload.GetMetadata()[apiproxy.SystemPayloadMetadataKey]) == "true" &&
+		string(payload.GetMetadata()[converter.MetadataMessageType]) == string((&notificationservice.OnCompleteRequest{}).ProtoReflect().Descriptor().FullName())
+	if isWorkerCallback {
+		inputConverter = commonconverter.WithSystemNexusTransferDataConverter(systemNexusDataConverter, func(transfer any) (converter.DataConverter, error) {
+			notification, ok := transfer.(*notificationservice.OnCompleteRequest)
+			if !ok {
+				return nil, errors.New("unexpected worker callback transfer type")
+			}
+			return callbackNotificationDataConverter(h.dataConverter, dataConverter, nctx, notification)
+		})
+	}
 	serializer := &payloadSerializer{
-		converter: dataConverter,
+		converter: inputConverter,
 		payload:   req.GetPayload(),
 	}
 	// Create a fake lazy value, Temporal server already converts Nexus content into payloads.
@@ -388,7 +400,11 @@ func (h *nexusTaskHandler) handleStartOperation(
 		links = append(links, h.responseLinks(nctx)...)
 		// *nexus.HandlerStartOperationResultSync is generic, we can't type switch unfortunately.
 		value := reflect.ValueOf(t).Elem().FieldByName("Value").Interface()
-		payload, err := dataConverter.ToPayload(value)
+		resultConverter := dataConverter
+		if isWorkerCallback {
+			resultConverter = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dataConverter)
+		}
+		payload, err := resultConverter.ToPayload(value)
 		if err != nil {
 			nctx.log.Error("Cannot convert Nexus sync result", tagError, err)
 			return nil, nexus.NewHandlerErrorf(
@@ -544,7 +560,24 @@ func (h *nexusTaskHandler) newNexusOperationContext(response *workflowservice.Po
 	}, nil
 }
 
-func (h *nexusTaskHandler) fillInCompletion(taskToken []byte, res *nexuspb.Response, failureReasonSupport bool, pollerGroupID string) (*workflowservice.RespondNexusTaskCompletedRequest, error) {
+func nexusTaskReplyContext(request *nexuspb.Request) *nexuspb.PropagatedSerializationContext {
+	if request.GetEndpoint() == "" {
+		return nil
+	}
+	if start := request.GetStartOperation(); start != nil {
+		return &nexuspb.PropagatedSerializationContext{
+			Endpoint: request.GetEndpoint(), Service: start.GetService(), Operation: start.GetOperation(),
+		}
+	}
+	if cancel := request.GetCancelOperation(); cancel != nil {
+		return &nexuspb.PropagatedSerializationContext{
+			Endpoint: request.GetEndpoint(), Service: cancel.GetService(), Operation: cancel.GetOperation(),
+		}
+	}
+	return nil
+}
+
+func (h *nexusTaskHandler) fillInCompletion(task *workflowservice.PollNexusTaskQueueResponse, res *nexuspb.Response, failureReasonSupport bool) (*workflowservice.RespondNexusTaskCompletedRequest, error) {
 	// Handle conversion of Failure to OperationError for backwards compatibility with old servers.
 	if res.GetStartOperation().GetFailure() != nil && !failureReasonSupport {
 		// Convert to operation error for backwards compatibility.
@@ -574,26 +607,27 @@ func (h *nexusTaskHandler) fillInCompletion(taskToken []byte, res *nexuspb.Respo
 		}
 	}
 	return &workflowservice.RespondNexusTaskCompletedRequest{
-		Identity:      h.identity,
-		Namespace:     h.namespace,
-		TaskToken:     taskToken,
-		Response:      res,
-		PollerGroupId: pollerGroupID,
+		Identity:                            h.identity,
+		Namespace:                           h.namespace,
+		TaskToken:                           task.GetTaskToken(),
+		Response:                            res,
+		PollerGroupId:                       task.GetPollerGroupId(),
+		PropagatedNexusSerializationContext: nexusTaskReplyContext(task.GetRequest()),
 	}, nil
 }
 
 func (h *nexusTaskHandler) fillInFailure(
-	taskToken []byte,
+	task *workflowservice.PollNexusTaskQueueResponse,
 	handlerError *nexus.HandlerError,
 	failureReasonSupport bool,
 	failureConverter converter.FailureConverter,
-	pollerGroupID string,
 ) (*workflowservice.RespondNexusTaskFailedRequest, error) {
 	r := &workflowservice.RespondNexusTaskFailedRequest{
-		Identity:      h.identity,
-		Namespace:     h.namespace,
-		TaskToken:     taskToken,
-		PollerGroupId: pollerGroupID,
+		Identity:                            h.identity,
+		Namespace:                           h.namespace,
+		TaskToken:                           task.GetTaskToken(),
+		PollerGroupId:                       task.GetPollerGroupId(),
+		PropagatedNexusSerializationContext: nexusTaskReplyContext(task.GetRequest()),
 	}
 	if failureReasonSupport {
 		r.Failure = failureConverter.ErrorToFailure(handlerError)
@@ -666,6 +700,49 @@ func (h *nexusTaskHandler) nexusHandlerErrorToProto(
 		ErrorType:     string(handlerErr.Type),
 		Failure:       failure,
 		RetryBehavior: retryBehavior,
+	}, nil
+}
+
+// A generated notification decodes its nested fields through this instance.
+type callbackPayloadDataConverter struct {
+	converter.DataConverter
+	source *common.Payload
+	caller converter.DataConverter
+}
+
+func (c callbackPayloadDataConverter) FromPayload(payload *common.Payload, value any) error {
+	if payload == c.source {
+		// NexGen passes the address of the optional source field. The default
+		// converter recognizes RawValue through a single pointer.
+		if raw, ok := value.(**converter.RawValue); ok {
+			var decoded converter.RawValue
+			if err := c.caller.FromPayload(payload, &decoded); err != nil {
+				return err
+			}
+			*raw = &decoded
+			return nil
+		}
+		return c.caller.FromPayload(payload, value)
+	}
+	return c.DataConverter.FromPayload(payload, value)
+}
+
+func callbackNotificationDataConverter(base, legacy converter.DataConverter, target *NexusOperationContext, notification *notificationservice.OnCompleteRequest) (converter.DataConverter, error) {
+	if notification.GetSource() == nil {
+		return callbackPayloadDataConverter{DataConverter: legacy, source: notification.GetSourceContext(), caller: legacy}, nil
+	}
+	source := notification.GetSource().GetNexus()
+	if source.GetEndpoint() == "" || source.GetService() == "" || source.GetOperation() == "" {
+		return nil, errors.New("worker callback requires the original Nexus endpoint, service and operation")
+	}
+	return callbackPayloadDataConverter{
+		DataConverter: converter.WithDataConverterSerializationContext(base, converter.NexusSerializationContext{
+			Endpoint: source.GetEndpoint(), Service: source.GetService(), Operation: source.GetOperation(),
+		}),
+		source: notification.GetSourceContext(),
+		caller: converter.WithDataConverterSerializationContext(base, converter.NexusCallbackSerializationContext{
+			Namespace: target.Namespace, Service: target.nexusSerializationContext.Service, Operation: target.nexusSerializationContext.Operation,
+		}),
 	}, nil
 }
 

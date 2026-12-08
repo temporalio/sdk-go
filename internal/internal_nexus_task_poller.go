@@ -165,11 +165,10 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	if handlerErr != nil {
 		// context wasn't propagated to us, use a background context.
 		failedRequest, err := ntp.taskHandler.fillInFailure(
-			response.TaskToken,
+			response,
 			handlerErr,
 			getEffectiveTemporalFailureResponses(response.GetRequest().GetCapabilities().GetTemporalFailureResponses()),
 			ntp.taskHandler.failureConverter,
-			response.GetPollerGroupId(),
 		)
 		if err != nil {
 			return err
@@ -305,11 +304,10 @@ func (ntp *nexusTaskPoller) reportExternalStorageFailure(
 ) error {
 	handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "failed to %s: %v", action, cause)
 	failedRequest, err := ntp.taskHandler.fillInFailure(
-		response.TaskToken,
+		response,
 		handlerErr,
 		getEffectiveTemporalFailureResponses(response.GetRequest().GetCapabilities().GetTemporalFailureResponses()),
 		ntp.taskHandler.failureConverter,
-		response.GetPollerGroupId(),
 	)
 	if err != nil {
 		return err

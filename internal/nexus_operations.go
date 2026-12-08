@@ -68,6 +68,13 @@ func nexusSerializationContextToProto(ctx converter.NexusSerializationContext) *
 	}
 }
 
+func optionalNexusContextToProto(ctx *converter.NexusSerializationContext) *nexuspb.PropagatedSerializationContext {
+	if ctx == nil || ctx.Endpoint == "" {
+		return nil
+	}
+	return nexusSerializationContextToProto(*ctx)
+}
+
 func nexusSerializationContextFromProto(ctx *nexuspb.PropagatedSerializationContext) converter.NexusSerializationContext {
 	return converter.NexusSerializationContext{
 		Endpoint:  ctx.GetEndpoint(),

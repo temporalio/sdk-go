@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Send Nexus serialization context with handler replies and caller-facing Workflow, Update, and Standalone Activity outcomes for context-aware proxies.
+
 ## [1.52.0] - 2026-11-24
 
 ### Added

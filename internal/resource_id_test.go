@@ -354,6 +354,7 @@ func testConvertActivityResultValidation(t *testing.T) {
 				nil,  // worker deployment options
 				tc.workflowID,
 				tc.activityID,
+				nil,
 			)
 
 			// Validate the result based on the test type
@@ -473,6 +474,7 @@ func testConvertActivityResultByIDValidation(t *testing.T) {
 				converter.GetDefaultDataConverter(), // data converter
 				GetDefaultFailureConverter(),        // failure converter
 				true,                                // cancel allowed
+				nil,
 			)
 
 			// Validate the result based on the test type

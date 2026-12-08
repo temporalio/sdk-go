@@ -586,7 +586,7 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 	cancelAllowed := true
 	request := convertActivityResultToRespondRequest(wc.identity, opts.TaskToken,
 		data, opts.Err, dataConverter, failureConverter, wc.namespace, cancelAllowed, nil, nil, nil,
-		opts.WorkflowID, "")
+		opts.WorkflowID, "", optionalNexusContextToProto(opts.NexusSerializationContext))
 	if msg, ok := request.(proto.Message); ok {
 		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
 			Namespace:    cmp.Or(opts.Namespace, wc.namespace),
@@ -647,7 +647,7 @@ func (wc *WorkflowClient) CompleteActivityByIDWithOptions(ctx context.Context, o
 	// We do allow canceled error to be passed here
 	cancelAllowed := true
 	request := convertActivityResultToRespondRequestByID(wc.identity, opts.Namespace, opts.WorkflowID, opts.RunID, opts.ActivityID,
-		data, opts.Err, dataConverter, failureConverter, cancelAllowed)
+		data, opts.Err, dataConverter, failureConverter, cancelAllowed, nil)
 	if msg, ok := request.(proto.Message); ok {
 		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
 			Namespace:    opts.Namespace,
@@ -707,7 +707,7 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 	// We do allow canceled error to be passed here
 	cancelAllowed := true
 	request := convertActivityResultToRespondRequestByID(wc.identity, opts.Namespace, "", opts.ActivityRunID, opts.ActivityID,
-		data, opts.Err, dataConverter, failureConverter, cancelAllowed)
+		data, opts.Err, dataConverter, failureConverter, cancelAllowed, optionalNexusContextToProto(opts.NexusSerializationContext))
 	if msg, ok := request.(proto.Message); ok {
 		storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverActivityInfo{
 			Namespace:    opts.Namespace,
@@ -754,11 +754,12 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 		return err
 	}
 	request := &workflowservice.RecordActivityTaskHeartbeatRequest{
-		TaskToken:  opts.TaskToken,
-		Details:    data,
-		Identity:   wc.identity,
-		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
-		ResourceId: getWorkflowResourceId(opts.WorkflowID),
+		PropagatedNexusSerializationContext: optionalNexusContextToProto(opts.NexusSerializationContext),
+		TaskToken:                           opts.TaskToken,
+		Details:                             data,
+		Identity:                            wc.identity,
+		Namespace:                           cmp.Or(opts.Namespace, wc.namespace),
+		ResourceId:                          getWorkflowResourceId(opts.WorkflowID),
 	}
 	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
 		return err
@@ -793,19 +794,24 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 		TaskQueue:    opts.TaskQueue,
 		IsLocal:      false, // async heartbeat is only for non-local activities
 	}
-	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), actCtx)
+	var serializationContext converter.SerializationContext = actCtx
+	if opts.NexusSerializationContext != nil {
+		serializationContext = *opts.NexusSerializationContext
+	}
+	dataConverter := converter.WithDataConverterSerializationContext(WithContext(ctx, wc.dataConverter), serializationContext)
 	data, err := encodeArgs(dataConverter, opts.Details)
 	if err != nil {
 		return err
 	}
 	byIDRequest := &workflowservice.RecordActivityTaskHeartbeatByIdRequest{
-		Namespace:  cmp.Or(opts.Namespace, wc.namespace),
-		WorkflowId: opts.WorkflowID,
-		RunId:      opts.RunID,
-		ActivityId: opts.ActivityID,
-		Details:    data,
-		Identity:   wc.identity,
-		ResourceId: getActivityResourceId(opts.WorkflowID, opts.ActivityID),
+		PropagatedNexusSerializationContext: optionalNexusContextToProto(opts.NexusSerializationContext),
+		Namespace:                           cmp.Or(opts.Namespace, wc.namespace),
+		WorkflowId:                          opts.WorkflowID,
+		RunId:                               opts.RunID,
+		ActivityId:                          opts.ActivityID,
+		Details:                             data,
+		Identity:                            wc.identity,
+		ResourceId:                          getActivityResourceId(opts.WorkflowID, opts.ActivityID),
 	}
 	if err := visitProtoPayloads(ctx, wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
 		return err
