@@ -149,8 +149,25 @@ func TestParseVersionedModules(t *testing.T) {
 	if got := ReleaseBranchName(date, "abc234de"); got != "chore/release-2026-08-04-abc234de" {
 		t.Fatalf("unexpected branch: %s", got)
 	}
-	if got := ReleaseCommitMessage(modules, date); got != "Prepare release 2026-08-04\n\n"+strings.Join(args, " ") {
-		t.Fatalf("unexpected commit message: %s", got)
+}
+
+func TestReleasePRTitle(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"contrib/tally=0.1.0"}, "Release contrib/tally v0.1.0"},
+		{[]string{"contrib/tally=0.1.0", "sdk=1.48.0"}, "Release Go SDK v1.48.0 and contrib/tally"},
+		{[]string{"contrib/tally=0.1.0", "contrib/envconfig=1.0.3"}, "Release contrib/envconfig v1.0.3 and contrib/tally"},
+		{[]string{"contrib/tally=0.1.0", "contrib/envconfig=1.0.3", "contrib/opentracing=0.2.0"}, "Release contrib/envconfig v1.0.3 and 2 more modules"},
+	} {
+		modules, err := ParseVersionedModules(tt.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ReleasePRTitle(modules); got != tt.want {
+			t.Errorf("ReleasePRTitle(%v) = %q, want %q", tt.args, got, tt.want)
+		}
 	}
 }
 

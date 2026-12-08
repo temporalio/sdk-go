@@ -1,2 +1,0 @@
-**Experimental**: `converter.StorageDriverRetrieveContext.Context` is now cancelled with the caller's context and carries its deadline, so a slow driver no longer holds a client call past its deadline. The caller's context values are still withheld.
-**Experimental**: When retrieving an externally stored update result fails because the caller's context was cancelled or timed out, `Client.UpdateWorkflow`, `Client.UpdateWithStartWorkflow` and `WorkflowUpdateHandle.Get` now return `WorkflowUpdateServiceTimeoutOrCanceledError`, the same as when the update RPC times out.

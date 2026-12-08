@@ -35,7 +35,12 @@ func NewReferenceEncodingVisitor(codecFor ReferenceCodecProvider) PayloadVisitor
 	return &referenceEncodingVisitor{codecFor: codecFor}
 }
 
-func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	var indices []int
 	var references []*commonpb.Payload
 	for i, p := range payloads {
@@ -89,7 +94,12 @@ func NewReferenceOnlyDecodingVisitor(codecFor ReferenceCodecProvider) PayloadVis
 	return &referenceDecodingVisitor{codecFor: codecFor}
 }
 
-func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	var indices []int
 	var encoded []*commonpb.Payload
 	for i, p := range payloads {
