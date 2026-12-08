@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -20,7 +21,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-const devServerVersion = "v1.9.4-time-skipping"
+const devServerVersion = "v1.10.3-sessions"
 
 type TimeSkippingV2TestSuite struct {
 	*require.Assertions
@@ -1497,4 +1498,110 @@ func (s *TimeSkippingV2TestSuite) TestReadAndPollRefuseReusedWorkflowID() {
 	s.NoError(err)
 	s.Nil(tsi)
 	s.assertTimeWasNotSkipped(ctx, second)
+}
+
+func (s *TimeSkippingV2TestSuite) TestFastForwardPropagationRequiresDuration() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	cl := s.server.Client()
+
+	_, err := timeskipping.FastForwardWorkflow(ctx, cl,
+		cl.GetWorkflow(ctx, "wf-"+uuid.NewString(), ""),
+		timeskipping.FastForwardWorkflowOptions{EnableFastForwardPropagation: true})
+	s.Error(err)
+	s.Contains(err.Error(), "needs a Duration to set EnableFastForwardPropagation")
+}
+
+func (s *TimeSkippingV2TestSuite) TestFastForwardPropagationIsStampedOnTheConfig() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	tq := "tq-" + uuid.NewString()
+	w := worker.New(s.server.Client(), tq, worker.Options{})
+	registerTSTestWorkflows(w)
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	run, err := s.server.Client().ExecuteWorkflow(ctx,
+		client.StartWorkflowOptions{ID: "wf-" + uuid.NewString(), TaskQueue: tq},
+		SleepWorkflow, 100000.0)
+	s.NoError(err)
+
+	ok, err := timeskipping.FastForwardWorkflow(ctx, s.server.Client(), run,
+		timeskipping.FastForwardWorkflowOptions{
+			Duration:                     1000 * time.Second,
+			EnableFastForwardPropagation: true,
+		})
+	s.NoError(err)
+	s.True(ok)
+
+	info, err := timeskipping.GetWorkflowTimeSkippingInfo(ctx, s.server.Client(), run)
+	s.NoError(err)
+	s.NotNil(info)
+	s.NotNil(info.EffectiveConfig)
+	s.NotNil(info.EffectiveConfig.FastForwardConfig)
+	s.True(info.EffectiveConfig.FastForwardConfig.EnableFastForwardPropagation,
+		"the fast-forward the server reports back should carry the propagation flag")
+
+	s.NoError(s.server.Client().CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
+}
+
+// childStatePropagation runs a parent that spawns a child under a fast-forward
+// and returns the TimeSkippingStatePropagation the child inherited.
+func (s *TimeSkippingV2TestSuite) childStatePropagation(
+	ctx context.Context, propagate bool,
+) *commonpb.TimeSkippingStatePropagation {
+	tq := "tq-" + uuid.NewString()
+	w := worker.New(s.server.Client(), tq, worker.Options{})
+	registerTSTestWorkflows(w)
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	childID := "child-" + uuid.NewString()
+	cfg := client.TimeSkippingConfig{
+		Enabled: true,
+		FastForwardConfig: &client.FastForwardConfig{
+			ID:                           "ff-" + uuid.NewString(),
+			Duration:                     3 * time.Hour,
+			EnableFastForwardPropagation: propagate,
+		},
+	}
+	run, err := s.server.Client().ExecuteWorkflow(ctx,
+		client.StartWorkflowOptions{ID: "parent-" + uuid.NewString(), TaskQueue: tq, TimeSkippingConfig: &cfg},
+		ParentTimeSkippingWorkflow,
+		ParentTimeSkippingArgs{ChildID: childID, ChildSleepSeconds: 1},
+	)
+	s.NoError(err)
+	var result ParentTimeSkippingResult
+	s.NoError(run.Get(ctx, &result))
+
+	childRun := s.server.Client().GetWorkflow(ctx, childID, "")
+	started, err := findHistoryEvent(ctx, s.server.Client(), childRun, func(e *historypb.HistoryEvent) bool {
+		return e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+	})
+	s.NoError(err)
+	s.NotNil(started)
+	s.assertTimeWasSkipped(ctx, run)
+	return started.GetWorkflowExecutionStartedEventAttributes().GetTimeSkippingStatePropagation()
+}
+
+func (s *TimeSkippingV2TestSuite) TestFastForwardPropagationReachesChild() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	tsp := s.childStatePropagation(ctx, true)
+	s.NotNil(tsp)
+	s.NotNilf(tsp.GetFastForwardTargetTime(),
+		"child's TimeSkippingStatePropagation carries no fast_forward_target_time")
+}
+
+func (s *TimeSkippingV2TestSuite) TestFastForwardDoesNotReachChildByDefault() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	tsp := s.childStatePropagation(ctx, false)
+	s.NotNil(tsp)
+	s.Nilf(tsp.GetFastForwardTargetTime(),
+		"child inherited a fast_forward_target_time without EnableFastForwardPropagation")
+	s.Positivef(tsp.GetInitialSkippedDuration().AsDuration(),
+		"child should still inherit the parent's skipped duration")
 }

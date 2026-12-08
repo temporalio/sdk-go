@@ -52,8 +52,8 @@ type (
 		Reason string
 	}
 
-	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig]. Both
-	// fields are required.
+	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig]. ID
+	// and Duration are required.
 	//
 	// Exposed as: [go.temporal.io/sdk/client.FastForwardConfig]
 	//
@@ -65,6 +65,12 @@ type (
 		// Duration advances virtual time by this amount. Reaching the resulting target
 		// time completes the fast-forward and disables time skipping.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies this fast-forward's target time to
+		// executions started by this one — a parent's child workflows, or a
+		// schedule's actions.
+		//
+		EnableFastForwardPropagation bool
 	}
 
 	// TimeSkippingInfo is the server's view of time skipping on an execution or a
@@ -125,6 +131,10 @@ type (
 		// at all, time skipping is simply enabled and the call waits for the
 		// execution to end.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies the fast-forward's target time to
+		// this workflow's children too. Must be non-zero.
+		EnableFastForwardPropagation bool
 	}
 
 	// ScheduleFastForwardOptions configures a single fast-forward on a schedule.
@@ -139,6 +149,10 @@ type (
 		// terminal state to skip to, and the server requires a fast-forward
 		// whenever time skipping is enabled on a schedule.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies the fast-forward's target time to the
+		// workflows this schedule starts.
+		EnableFastForwardPropagation bool
 	}
 
 	// FastForwardPollResult is the outcome of waiting for a fast-forward.
