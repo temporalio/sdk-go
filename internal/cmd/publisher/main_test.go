@@ -303,7 +303,7 @@ func TestStage(t *testing.T) {
 	`)
 	prCommand := formatCommand("gh", "pr", "create", "--draft", "--base", "main",
 		"--head", "chore/release-2026-08-04-abc234de", "--label", "skip-changelog",
-		"--label", "release", "--title", "Release Go SDK v1.48.0, contrib/envconfig v1.0.3", "--body", prBody,
+		"--label", "release", "--title", "Release Go SDK v1.48.0 and contrib/envconfig", "--body", prBody,
 		"--label", "Release: sdk", "--label", "Release: contrib/envconfig")
 	a, eff := newMockStage(stageApp{modules: modules}, input, nil)
 	eff.commandHandler = func(cmd string) (string, error) {

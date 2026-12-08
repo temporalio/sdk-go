@@ -154,6 +154,26 @@ func TestParseVersionedModules(t *testing.T) {
 	}
 }
 
+func TestReleasePRTitle(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"contrib/tally=0.1.0"}, "Release contrib/tally v0.1.0"},
+		{[]string{"contrib/tally=0.1.0", "sdk=1.48.0"}, "Release Go SDK v1.48.0 and contrib/tally"},
+		{[]string{"contrib/tally=0.1.0", "contrib/envconfig=1.0.3"}, "Release contrib/envconfig v1.0.3 and contrib/tally"},
+		{[]string{"contrib/tally=0.1.0", "contrib/envconfig=1.0.3", "contrib/opentracing=0.2.0"}, "Release contrib/envconfig v1.0.3 and 2 more modules"},
+	} {
+		modules, err := ParseVersionedModules(tt.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ReleasePRTitle(modules); got != tt.want {
+			t.Errorf("ReleasePRTitle(%v) = %q, want %q", tt.args, got, tt.want)
+		}
+	}
+}
+
 func TestParseVersionedModulesRejectsDuplicateModules(t *testing.T) {
 	for _, args := range [][]string{
 		{"sdk=1.48.0", "sdk=1.48.1"},

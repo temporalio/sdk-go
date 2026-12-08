@@ -99,17 +99,10 @@ func (w *worktree) pushBranch() error {
 }
 
 func (w *worktree) openDraftPR(modules []pure.VersionedModule) (string, error) {
-	var releases, entries []string
+	var entries []string
 	for _, module := range modules {
-		name := module.Module.Name()
-		if name == "sdk" {
-			name = "Go SDK"
-		}
-		release := name + " v" + module.Version.String()
-		releases = append(releases, release)
-		entries = append(entries, "- "+release)
+		entries = append(entries, fmt.Sprintf("- %s v%s", module.Module.DisplayName(), module.Version))
 	}
-	title := "Release " + strings.Join(releases, ", ")
 	body := fmt.Sprintf("Prepare release files for:\n\n%s\n\n"+
 		"## Checklist\n\n"+
 		"- [ ] Validate the release before marking this PR ready: `go run ./internal/cmd/publisher vet origin/%s %s`.\n"+
@@ -120,7 +113,7 @@ func (w *worktree) openDraftPR(modules []pure.VersionedModule) (string, error) {
 		"--head", w.branch,
 		"--label", "skip-changelog",
 		"--label", "release",
-		"--title", title,
+		"--title", pure.ReleasePRTitle(modules),
 		"--body", body}
 	if err := w.createLabel("release", "Run release CI"); err != nil {
 		return "", err
