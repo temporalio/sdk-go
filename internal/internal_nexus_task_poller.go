@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	"go.temporal.io/sdk/log"
 )
 
@@ -25,7 +26,7 @@ type nexusTaskPoller struct {
 	taskHandler            *nexusTaskHandler
 	logger                 log.Logger
 	numPollerMetric        *numPollerMetric
-	inboundPayloadVisitor  PayloadVisitor
+	storageParams          extstore.StorageParameters
 	outboundPayloadVisitor PayloadVisitor
 	backgroundContext      context.Context
 	pollerGroups           *pollerGroupManager
@@ -69,7 +70,7 @@ func newNexusTaskPoller(
 		logger:          params.Logger,
 		numPollerMetric: newNumPollerMetric(params.MetricsHandler, metrics.PollerTypeNexusTask),
 
-		inboundPayloadVisitor:  params.inboundPayloadVisitor,
+		storageParams:          params.storageParams,
 		outboundPayloadVisitor: params.outboundPayloadVisitor,
 		backgroundContext:      backgroundContext,
 		pollerGroups:           pollerGroups,
@@ -172,8 +173,11 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// before the handler consumes them. A Nexus task carries at most one input and
 	// one result payload, so payload visits are unconcurrent (the configurable
 	// visit concurrency is scoped to workflow tasks).
+	inboundPayloadVisitor := newInboundPayloadVisitor(
+		converter.WithDataConverterSerializationContext(ntp.taskHandler.dataConverter, nctx.nexusSerializationContext),
+		ntp.storageParams)
 	// Worker shutdown is left to the handler, so it doesn't turn into a failed retrieval.
-	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), ntp.inboundPayloadVisitor, response, 0); visitErr != nil {
+	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), inboundPayloadVisitor, response, 0); visitErr != nil {
 		// A task that fails before its handler runs counts as processed and failed.
 		nctx.metricsHandler.Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStartTime))
 		var systemPayloadErr *proxy.SystemPayloadError
@@ -198,12 +202,13 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// Offload any large result or failure payloads to external storage before the failure count below. A storage
 	// failure replaces the task outcome, so the task counts as failed only once.
 	if err == nil {
+		outboundCtx := withReferenceSerializationContext(ntp.backgroundContext, nctx.nexusSerializationContext)
 		if res != nil {
-			if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
+			if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
 				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation result in external storage", visitErr)
 			}
 		} else if failure != nil {
-			if visitErr := visitProtoPayloads(ntp.backgroundContext, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
+			if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, failure, 0); visitErr != nil {
 				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation failure in external storage", visitErr)
 			}
 		}
