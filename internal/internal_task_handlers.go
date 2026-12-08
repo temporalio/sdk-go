@@ -2260,6 +2260,8 @@ type temporalInvoker struct {
 	outboundPayloadVisitor   PayloadVisitor
 	storageTarget            converter.StorageDriverTargetInfo
 	failureConverter         converter.FailureConverter
+	// activityMetricsHandler carries the activity's tags, for the task the heartbeat path fails itself.
+	activityMetricsHandler metrics.Handler
 }
 
 func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Payloads, skipBatching bool) error {
@@ -2342,10 +2344,15 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		failReq := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken:  i.taskToken,
 			Failure:    i.failureConverter.ErrorToFailure(visitErr),
+			Cause:      activityTaskFailureCause(visitErr),
 			Identity:   i.identity,
 			Namespace:  i.namespace,
 			ResourceId: getActivityResourceIdFromCtx(ctx),
 		}
+		// The poller counts failures from the task's response, which this path skips.
+		i.activityMetricsHandler.
+			WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(visitErr))).
+			Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		failCtx, failCancel := context.WithTimeout(context.Background(), recordTimeout)
 		defer failCancel()
 		_, _ = i.service.RespondActivityTaskFailed(failCtx, failReq)
@@ -2416,6 +2423,7 @@ func newServiceInvoker(
 	identity string,
 	service workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
+	activityMetricsHandler metrics.Handler,
 	cancelHandler context.CancelCauseFunc,
 	heartbeatThrottleInterval time.Duration,
 	workerStopChannel <-chan struct{},
@@ -2431,6 +2439,7 @@ func newServiceInvoker(
 		identity:                  identity,
 		service:                   service,
 		metricsHandler:            metricsHandler,
+		activityMetricsHandler:    activityMetricsHandler,
 		cancelHandler:             cancelHandler,
 		heartbeatThrottleInterval: heartbeatThrottleInterval,
 		closeCh:                   make(chan struct{}),
@@ -2511,17 +2520,17 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		}, nil
 	}
 
-	storageTarget := activityTaskStorageTarget(ath.namespace, t)
-	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
-	invoker := newServiceInvoker(
-		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
-		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
-		newFixedReferenceContextVisitor(ath.outboundPayloadVisitor, serializationContext), storageTarget,
-		failureConverter, ath.client.rpcTimeout)
-
 	workflowType := t.WorkflowType.GetName()
 	activityType := t.ActivityType.GetName()
 	metricsHandler := ath.metricsHandler.WithTags(metrics.ActivityTags(workflowType, activityType, ath.taskQueueName))
+
+	storageTarget := activityTaskStorageTarget(ath.namespace, t)
+	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
+	invoker := newServiceInvoker(
+		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, metricsHandler, cancel,
+		heartbeatThrottleInterval, ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
+		newFixedReferenceContextVisitor(ath.outboundPayloadVisitor, serializationContext), storageTarget,
+		failureConverter, ath.client.rpcTimeout)
 	ctx, err := WithActivityTask(canCtx, t, taskQueue, invoker, ath.logger, metricsHandler,
 		ath.dataConverter, ath.workerStopCh, ath.contextPropagators, ath.registry.interceptors, ath.client)
 	if err != nil {
@@ -2662,6 +2671,7 @@ func (ath *activityTaskHandlerImpl) visitorErrorToActivityFailure(msgPrefix stri
 	return &workflowservice.RespondActivityTaskFailedRequest{
 		TaskToken: t.TaskToken,
 		Failure:   ath.failureConverter.ErrorToFailure(err),
+		Cause:     activityTaskFailureCause(err),
 		Identity:  ath.identity,
 		Namespace: ath.namespace,
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior

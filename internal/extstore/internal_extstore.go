@@ -367,7 +367,12 @@ func (v *externalRetrievalVisitor) WithMessageLimit(ctx context.Context) context
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	// Identify which payloads are storage references and group them by driver.
@@ -488,7 +493,12 @@ func (v *externalStorageVisitor) WithMessageLimit(ctx context.Context) context.C
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	if v.params.driverSelector == nil {

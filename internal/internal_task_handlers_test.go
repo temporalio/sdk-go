@@ -3193,7 +3193,7 @@ func TestHeartBeat_NoError(t *testing.T) {
 			Times(2)
 
 		temporalInvoker := newServiceInvoker(
-			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
+			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
 			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, nil, 0,
 		)
 		defer temporalInvoker.Close(t.Context(), false)
@@ -3228,7 +3228,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(err error) {}, 0,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(err error) {}, 0,
 		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
@@ -3251,7 +3251,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_DeadlineDoesNotCancelActivity() {
 	ctx, cancel := context.WithCancelCause(t.T().Context())
 	defer cancel(nil)
 	invoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancel,
 		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 	defer invoker.Close(t.T().Context(), false)
 	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
@@ -3273,7 +3273,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 	cancelHandler := func(err error) { called = true }
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancelHandler,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancelHandler,
 		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
