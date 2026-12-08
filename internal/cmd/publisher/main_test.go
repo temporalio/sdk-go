@@ -577,7 +577,7 @@ func TestStage(t *testing.T) {
 			return "changelog/fixed/dancing-duck.md\x00", nil
 		case "git diff --name-only --diff-filter=D -z -- contrib/envconfig/changelog/":
 			return "contrib/envconfig/changelog/added/singing-swan.md\x00", nil
-		case `git commit -m "Prepare release 2026-08-04\n\nsdk=1.48.0 contrib/envconfig=1.0.3"`:
+		case `git commit -m "Release Go SDK v1.48.0 and contrib/envconfig"`:
 			testEqualMaps(t, eff.files, output)
 		case prCommand:
 			return "https://github.com/temporalio/sdk-go/pull/123\n", nil
@@ -620,7 +620,7 @@ func TestStage(t *testing.T) {
 		$ git add -A -- CHANGELOG.md internal/version.go changelog/fixed/dancing-duck.md contrib/envconfig/CHANGELOG.md contrib/envconfig/changelog/added/singing-swan.md
 
 		# Running in /tmp/prepare-go-release-123456:
-		$ git commit -m "Prepare release 2026-08-04\n\nsdk=1.48.0 contrib/envconfig=1.0.3"
+		$ git commit -m "Release Go SDK v1.48.0 and contrib/envconfig"
 
 		# Running in /tmp/prepare-go-release-123456:
 		$ git push --set-upstream origin chore/release-2026-08-04-abc234de
@@ -771,7 +771,7 @@ func TestStageCommitFailed(t *testing.T) {
 			delete(eff.files, "changelog/fixed/dancing-duck.md")
 		case "git diff --name-only --diff-filter=D -z -- changelog/":
 			return "changelog/fixed/dancing-duck.md\x00", nil
-		case `git commit -m "Prepare release 2026-08-04\n\nsdk=1.48.0"`:
+		case `git commit -m "Release Go SDK v1.48.0"`:
 			testEqualMaps(t, eff.files, output)
 			return "", errors.New("command failed")
 		}
@@ -803,7 +803,7 @@ func TestStageCommitFailed(t *testing.T) {
 		$ git add -A -- CHANGELOG.md internal/version.go changelog/fixed/dancing-duck.md
 
 		# Running in /tmp/prepare-go-release-123456:
-		$ git commit -m "Prepare release 2026-08-04\n\nsdk=1.48.0"
+		$ git commit -m "Release Go SDK v1.48.0"
 		command failed
 
 		# Running in /repo:

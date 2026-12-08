@@ -257,8 +257,3 @@ func ReleasePRTitle(modules []VersionedModule) string {
 		return fmt.Sprintf("%s and %d more modules", title, len(modules)-1)
 	}
 }
-
-// ReleaseCommitMessage describes the release date and modules in a commit.
-func ReleaseCommitMessage(modules []VersionedModule, releaseDate time.Time) string {
-	return "Prepare release " + releaseDate.Format(time.DateOnly) + "\n\n" + FormatVersionedModules(modules)
-}
