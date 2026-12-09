@@ -608,7 +608,8 @@ func (ts *IntegrationTestSuite) TestEventGroups_Nexus() {
 
 	endpointName := "sdk-go-event-groups-" + uuid.NewString()
 	taskQueue := ts.taskQueueName + "-nexus-" + uuid.NewString()
-	res, err := ts.client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+	operator := ts.client.OperatorService()
+	res, err := operator.CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexuspb.EndpointSpec{
 			Name: endpointName,
 			Target: &nexuspb.EndpointTarget{
@@ -622,11 +623,17 @@ func (ts *IntegrationTestSuite) TestEventGroups_Nexus() {
 		},
 	})
 	ts.NoError(err)
-	ts.T().Cleanup(func() {
-		_, _ = ts.client.OperatorService().DeleteNexusEndpoint(context.Background(), &operatorservice.DeleteNexusEndpointRequest{
+	t := ts.T()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+		defer cancel()
+		_, err := operator.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{
 			Id:      res.GetEndpoint().GetId(),
 			Version: res.GetEndpoint().GetVersion(),
 		})
+		if err != nil {
+			t.Errorf("delete Nexus endpoint during cleanup: %v", err)
+		}
 	})
 
 	op := nexus.NewSyncOperation("op", func(ctx context.Context, _ string, _ nexus.StartOperationOptions) (string, error) {
