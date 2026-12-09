@@ -13,15 +13,13 @@ import (
 	"runtime"
 	"strings"
 
-	"go.temporal.io/api/notificationservice/v1"
+	notificationservice "go.temporal.io/api/notificationservice/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 )
-
-const workflowServiceWIT = "workflowservice/v1/workflow-service.wit"
 
 // options holds parsed command line flags
 type options struct {
@@ -92,6 +90,10 @@ func newBuildDir(sdk sdkDir) (buildDir, error) {
 
 func (d buildDir) witDir() string {
 	return filepath.Join(string(d), "wit")
+}
+
+func (d buildDir) serviceWIT(service, name string) string {
+	return filepath.Join(d.witDir(), service, "v1", name)
 }
 
 func (d buildDir) witDepsDir() string {
@@ -186,35 +188,36 @@ func (a app) run() (err error) {
 		return fmt.Errorf("generating proto descriptors: %w", err)
 	}
 
-	for _, spec := range []struct{ wit, target string }{
-		{wit: workflowServiceWIT, target: "workflow"},
-		{wit: "notificationservice/v1/notification-service.wit"},
-	} {
-		if err := nexgen(nexgenOptions{
-			language:       "go",
-			inputs:         []string{filepath.Join(a.tmp.witDir(), filepath.FromSlash(spec.wit)), a.tmp.witDepsDir()},
-			descriptors:    []string{a.tmp.descriptorsFile()},
-			supportPackage: "go.temporal.io/sdk/internal",
-			output:         a.tmp.generatedDir(),
-			systemNexus:    true,
-			format:         true,
-			target:         spec.target,
-		}); err != nil {
-			return fmt.Errorf("nexgen %s: %w", spec.wit, err)
-		}
+	generation := nexgenOptions{
+		language:       "go",
+		inputs:         []string{a.tmp.serviceWIT("workflowservice", "workflow-service.wit"), a.tmp.witDepsDir()},
+		descriptors:    []string{a.tmp.descriptorsFile()},
+		supportPackage: "go.temporal.io/sdk/internal",
+		output:         a.tmp.generatedDir(),
+		systemNexus:    true,
+		format:         true,
+		targets:        []string{"workflow"},
+	}
+	if err := nexgen(generation); err != nil {
+		return fmt.Errorf("generating workflow service bindings: %w", err)
+	}
+
+	generation.inputs[0] = a.tmp.serviceWIT("notificationservice", "notification-service.wit")
+	generation.targets = nil // Models and facade only.
+	if err := nexgen(generation); err != nil {
+		return fmt.Errorf("generating notification service models: %w", err)
 	}
 
 	return a.updateGeneratedFiles()
 }
 
 func (a app) updateGeneratedFiles() error {
-	files := []struct{ generated, destination string }{
+	for _, file := range []struct{ generated, destination string }{
 		{"workflowservice.go", "internal/workflowservice.go"},
 		{"workflowservice_facade.go", "workflow/workflowservice.go"},
 		{"notificationservice.go", "internal/notificationservice.go"},
-		{"notificationservice_facade.go", "temporalnexus/notificationservice.go"},
-	}
-	for _, file := range files {
+		{"notificationservice_facade.go", "temporalnexus/notification.go"},
+	} {
 		generatedFile := filepath.Join(a.tmp.generatedDir(), file.generated)
 		checkedInFile := filepath.Join(string(a.sdk), filepath.FromSlash(file.destination))
 		generated, err := os.ReadFile(generatedFile)
@@ -240,20 +243,9 @@ func (a app) updateGeneratedFiles() error {
 }
 
 func (a app) stageWitFiles() error {
-	if err := os.CopyFS(a.tmp.witDir(), os.DirFS(a.api.witDir())); err != nil {
-		return fmt.Errorf("copying from api-go: %w", err)
-	}
-
-	// This SDK revision has no System Nexus storage-target hook. Omit the Go
-	// helper from the staged Workflow WIT until the SDK supports it.
-	workflowPath := filepath.Join(a.tmp.witDir(), filepath.FromSlash(workflowServiceWIT))
-	workflowWIT, err := os.ReadFile(workflowPath)
+	err := os.CopyFS(a.tmp.witDir(), os.DirFS(a.api.witDir()))
 	if err != nil {
-		return fmt.Errorf("reading staged Workflow WIT: %w", err)
-	}
-	workflowWIT = bytes.Replace(workflowWIT, []byte(` go="SignalWithStartWorkflowStorageTarget"`), nil, 1)
-	if err := os.WriteFile(workflowPath, workflowWIT, 0o644); err != nil {
-		return fmt.Errorf("writing staged Workflow WIT: %w", err)
+		return fmt.Errorf("copying from api-go: %w", err)
 	}
 	return nil
 }
@@ -301,7 +293,7 @@ type nexgenOptions struct {
 	output         string
 	systemNexus    bool
 	format         bool
-	target         string
+	targets        []string
 }
 
 func nexgen(options nexgenOptions) error {
@@ -323,8 +315,8 @@ func nexgen(options nexgenOptions) error {
 	if options.systemNexus {
 		args = append(args, "--system-nexus")
 	}
-	if options.target != "" {
-		args = append(args, "--targets", options.target)
+	for _, target := range options.targets {
+		args = append(args, "--targets", target)
 	}
 	if options.format {
 		args = append(args, "--format")

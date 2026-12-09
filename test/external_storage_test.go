@@ -2,10 +2,12 @@ package test_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,11 +16,14 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -590,7 +595,7 @@ func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {
 
 	// Poll history until the first WorkflowTaskFailed event appears, then
 	// terminate rather than waiting for the execution timeout to expire.
-	var failureMsg string
+	var failed *historypb.WorkflowTaskFailedEventAttributes
 	s.Eventually(func() bool {
 		iter := s.client.GetWorkflowHistory(ctx, wfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for iter.HasNext() {
@@ -599,15 +604,88 @@ func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {
 				return false
 			}
 			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED {
-				failureMsg = event.GetWorkflowTaskFailedEventAttributes().GetFailure().GetMessage()
+				failed = event.GetWorkflowTaskFailedEventAttributes()
 				return true
 			}
 		}
 		return false
 	}, 10*time.Second, 200*time.Millisecond, "expected a WorkflowTaskFailed event")
 
-	s.Contains(failureMsg, "[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, failed.GetCause())
+	s.Equal("ExternalStorageError", failed.GetFailure().GetApplicationFailureInfo().GetType())
+	s.Contains(failed.GetFailure().GetMessage(), "[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
 	s.NoError(s.client.TerminateWorkflow(ctx, wfID, "", "test complete"))
+}
+
+// failFirstRetrieveDriver fails only its first retrieve.
+type failFirstRetrieveDriver struct {
+	*memStorageDriver
+	failed atomic.Bool
+}
+
+func (d *failFirstRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	if d.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("storage unavailable")
+	}
+	return d.memStorageDriver.Retrieve(ctx, claims)
+}
+
+func extStoreActivityInputWorkflow(ctx workflow.Context) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 10 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	return workflow.ExecuteActivity(ctx, "extStoreActivityInput", oversized(72)).Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestActivityRetrieveFailure() {
+	metricsHandler := metrics.NewCapturingHandler()
+	c, err := s.newDefaultClient(func(options *client.Options) {
+		options.WorkerHeartbeatInterval = -1
+		options.MetricsHandler = metricsHandler
+		options.ExternalStorage = converter.ExternalStorage{
+			// The workflow's input is inline, so the first retrieve is the activity's input.
+			Drivers:              []converter.StorageDriver{&failFirstRetrieveDriver{memStorageDriver: newMemDriver("test")}},
+			PayloadSizeThreshold: extStoreThreshold,
+		}
+	})
+	s.NoError(err)
+	defer c.Close()
+
+	w := worker.New(c, s.taskQueueName, worker.Options{})
+	w.RegisterWorkflow(extStoreActivityInputWorkflow)
+	w.RegisterActivityWithOptions(func(context.Context, string) error { return nil },
+		activity.RegisterOptions{Name: "extStoreActivityInput"})
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	run, err := c.ExecuteWorkflow(ctx, s.startOpts("ext-activity-retrieve-fail-"+uuid.NewString()), extStoreActivityInputWorkflow)
+	s.NoError(err)
+	var activityErr *temporal.ActivityError
+	s.ErrorAs(run.Get(ctx, nil), &activityErr)
+
+	var failed *historypb.ActivityTaskFailedEventAttributes
+	iter := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		event, err := iter.Next()
+		s.NoError(err)
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED {
+			failed = event.GetActivityTaskFailedEventAttributes()
+		}
+	}
+	s.NotNil(failed)
+	s.Equal("ExternalStorageError", failed.GetFailure().GetApplicationFailureInfo().GetType())
+
+	var reasons []string
+	for _, counter := range metricsHandler.Counters() {
+		if counter.Name == metrics.ActivityExecutionFailedCounter {
+			reasons = append(reasons, counter.Tags[metrics.FailureReasonTagName])
+		}
+	}
+	s.Equal([]string{metrics.FailureReasonExternalStorageError}, reasons)
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,6 +1180,240 @@ func (s *ExternalStorageTestSuite) TestTargetContext_UpdateSchedule() {
 	}, ctxs[0].Target)
 }
 
+func (s *ExternalStorageTestSuite) createStoredSchedule(ctx context.Context) client.ScheduleHandle {
+	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
+			Workflow:            extStoreTargetWorkflow,
+			Args:                []any{oversized(72)},
+			Memo:                map[string]any{"memo": oversized(72)},
+			TaskQueue:           s.taskQueueName,
+			WorkflowTaskTimeout: 5 * time.Second,
+			StaticSummary:       oversized(1),
+			StaticDetails:       oversized(2),
+		},
+	})
+	s.NoError(err)
+	return handle
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_ReusedPayloadsNotStoredAgain() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle := s.createStoredSchedule(ctx)
+	defer func() { _ = handle.Delete(ctx) }()
+	before, err := handle.Describe(ctx)
+	s.NoError(err)
+	beforeAction := before.Schedule.Action.(*client.ScheduleWorkflowAction)
+	storesBefore, _ := s.driver.getStoreCounts()
+
+	for range 2 {
+		s.NoError(handle.Update(ctx, client.ScheduleUpdateOptions{
+			DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+				input.Description.Schedule.State.Note = "changed"
+				return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+			},
+		}))
+	}
+
+	storesAfter, _ := s.driver.getStoreCounts()
+	s.Equal(storesBefore, storesAfter)
+	after, err := handle.Describe(ctx)
+	s.NoError(err)
+	afterAction := after.Schedule.Action.(*client.ScheduleWorkflowAction)
+	s.True(proto.Equal(beforeAction.Args[0].(*commonpb.Payload), afterAction.Args[0].(*commonpb.Payload)))
+	s.True(proto.Equal(beforeAction.Memo["memo"].(*commonpb.Payload), afterAction.Memo["memo"].(*commonpb.Payload)))
+	s.Equal(oversized(1), afterAction.StaticSummary)
+	s.Equal(oversized(2), afterAction.StaticDetails)
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_ChangedSummaryStored() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle := s.createStoredSchedule(ctx)
+	defer func() { _ = handle.Delete(ctx) }()
+	storesBefore, _ := s.driver.getStoreCounts()
+
+	s.NoError(handle.Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			input.Description.Schedule.Action.(*client.ScheduleWorkflowAction).StaticSummary = oversized(3)
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	storesAfter, _ := s.driver.getStoreCounts()
+	s.Equal(storesBefore+1, storesAfter)
+	after, err := handle.Describe(ctx)
+	s.NoError(err)
+	afterAction := after.Schedule.Action.(*client.ScheduleWorkflowAction)
+	s.Equal(oversized(3), afterAction.StaticSummary)
+	s.Equal(oversized(2), afterAction.StaticDetails)
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_ChangedArgsAndMemoStoredInPlace() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
+			Workflow:            "extStoreTargetWorkflow",
+			Args:                []any{oversized(72), "small"},
+			Memo:                map[string]any{"kept": oversized(72)},
+			TaskQueue:           s.taskQueueName,
+			WorkflowTaskTimeout: 5 * time.Second,
+		},
+	})
+	s.NoError(err)
+	defer func() { _ = handle.Delete(ctx) }()
+	before, err := handle.Describe(ctx)
+	s.NoError(err)
+	beforeAction := before.Schedule.Action.(*client.ScheduleWorkflowAction)
+	s.driver.resetStoreContexts()
+
+	s.NoError(handle.Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			action := input.Description.Schedule.Action.(*client.ScheduleWorkflowAction)
+			action.Args[1] = oversized(73)
+			action.Memo["added"] = oversized(74)
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	// One store call for the changed argument and one for the added memo entry.
+	s.Len(s.driver.getStoreContexts(), 2)
+	after, err := handle.Describe(ctx)
+	s.NoError(err)
+	afterAction := after.Schedule.Action.(*client.ScheduleWorkflowAction)
+	s.Len(afterAction.Args, 2)
+	s.True(proto.Equal(beforeAction.Args[0].(*commonpb.Payload), afterAction.Args[0].(*commonpb.Payload)))
+	s.True(proto.Equal(beforeAction.Memo["kept"].(*commonpb.Payload), afterAction.Memo["kept"].(*commonpb.Payload)))
+	for _, p := range []*commonpb.Payload{afterAction.Args[1].(*commonpb.Payload), afterAction.Memo["added"].(*commonpb.Payload)} {
+		s.Equal("temporal.api.sdk.v1.ExternalStorageReference", string(p.GetMetadata()["messageType"]))
+	}
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_EncodedArgsAndMemoStored() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle := s.createStoredSchedule(ctx)
+	defer func() { _ = handle.Delete(ctx) }()
+	encodedArg, err := converter.GetDefaultDataConverter().ToPayload(oversized(73))
+	s.NoError(err)
+	encodedMemo, err := converter.GetDefaultDataConverter().ToPayload(oversized(74))
+	s.NoError(err)
+	s.driver.resetStoreContexts()
+
+	s.NoError(handle.Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			action := input.Description.Schedule.Action.(*client.ScheduleWorkflowAction)
+			action.Args = append(action.Args, encodedArg)
+			action.Memo["encoded"] = encodedMemo
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	s.Len(s.driver.getStoreContexts(), 2)
+	after, err := handle.Describe(ctx)
+	s.NoError(err)
+	afterAction := after.Schedule.Action.(*client.ScheduleWorkflowAction)
+	for _, p := range []*commonpb.Payload{afterAction.Args[1].(*commonpb.Payload), afterAction.Memo["encoded"].(*commonpb.Payload)} {
+		s.Equal("temporal.api.sdk.v1.ExternalStorageReference", string(p.GetMetadata()["messageType"]))
+	}
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_StoredArgsWithoutStorage() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle, err := s.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
+			Workflow:            extStoreTargetWorkflow,
+			Args:                []any{oversized(72)},
+			TaskQueue:           s.taskQueueName,
+			WorkflowTaskTimeout: 5 * time.Second,
+		},
+	})
+	s.NoError(err)
+	defer func() { _ = handle.Delete(ctx) }()
+	before, err := handle.Describe(ctx)
+	s.NoError(err)
+
+	noStorageClient, err := s.newDefaultClient()
+	s.NoError(err)
+	defer noStorageClient.Close()
+	s.NoError(noStorageClient.ScheduleClient().GetHandle(ctx, handle.GetID()).Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			input.Description.Schedule.State.Note = "changed"
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	after, err := handle.Describe(ctx)
+	s.NoError(err)
+	s.Equal("changed", after.Schedule.State.Note)
+	s.True(proto.Equal(
+		before.Schedule.Action.(*client.ScheduleWorkflowAction).Args[0].(*commonpb.Payload),
+		after.Schedule.Action.(*client.ScheduleWorkflowAction).Args[0].(*commonpb.Payload)))
+}
+
+func (s *ExternalStorageTestSuite) TestScheduleUpdate_InlinePayloadsStored() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	noStorageClient, err := s.newDefaultClient()
+	s.NoError(err)
+	defer noStorageClient.Close()
+	handle, err := noStorageClient.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ext-reused-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:                  "ext-reused-schedule-wf-" + uuid.NewString(),
+			Workflow:            extStoreTargetWorkflow,
+			Args:                []any{oversized(72)},
+			Memo:                map[string]any{"memo": oversized(72)},
+			TaskQueue:           s.taskQueueName,
+			WorkflowTaskTimeout: 5 * time.Second,
+			StaticSummary:       oversized(1),
+			StaticDetails:       oversized(2),
+		},
+	})
+	s.NoError(err)
+	defer func() { _ = handle.Delete(ctx) }()
+
+	s.NoError(s.client.ScheduleClient().GetHandle(ctx, handle.GetID()).Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			input.Description.Schedule.State.Note = "changed"
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	resp, err := s.client.WorkflowService().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+		Namespace:  s.config.Namespace,
+		ScheduleId: handle.GetID(),
+	})
+	s.NoError(err)
+	workflow := resp.GetSchedule().GetAction().GetStartWorkflow()
+	for _, p := range []*commonpb.Payload{
+		workflow.GetInput().GetPayloads()[0],
+		workflow.GetMemo().GetFields()["memo"],
+		workflow.GetUserMetadata().GetSummary(),
+		workflow.GetUserMetadata().GetDetails(),
+	} {
+		s.Equal("temporal.api.sdk.v1.ExternalStorageReference", string(p.GetMetadata()["messageType"]))
+	}
+}
+
 func extStoreTargetStandaloneActivity(_ context.Context, _ string) (string, error) {
 	return oversized(72), nil
 }
@@ -1432,6 +1744,220 @@ func (s *ExternalStorageTestSuite) TestTargetContext_CompleteActivityByActivityI
 	}, ctxs[0].Target)
 }
 
+func extStoreHeartbeatActivity(ctx context.Context) error {
+	activity.RecordHeartbeat(ctx, oversized(72))
+	return nil
+}
+
+func extStoreHeartbeatWorkflow(ctx workflow.Context) error {
+	ao := workflow.ActivityOptions{
+		StartToCloseTimeout: 10 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	}
+	return workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, ao), extStoreHeartbeatActivity).Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_ActivityHeartbeat() {
+	s.worker.RegisterWorkflow(extStoreHeartbeatWorkflow)
+	s.worker.RegisterActivity(extStoreHeartbeatActivity)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-heartbeat-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreHeartbeatWorkflow)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+
+	// [0] worker-side: activity heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		WorkflowType: "extStoreHeartbeatWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_StandaloneActivityHeartbeat() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+
+	s.worker.RegisterActivity(extStoreHeartbeatActivity)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	activityID := "ext-target-standalone-heartbeat-" + uuid.NewString()
+	handle, err := s.client.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  activityID,
+		TaskQueue:           s.taskQueueName,
+		StartToCloseTimeout: 10 * time.Second,
+	}, extStoreHeartbeatActivity)
+	s.NoError(err)
+	s.NoError(handle.Get(ctx, nil))
+
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+
+	// [0] worker-side: activity heartbeat details
+	s.Equal(converter.StorageDriverActivityInfo{
+		Namespace:    s.config.Namespace,
+		ActivityID:   activityID,
+		RunID:        handle.GetRunID(),
+		ActivityType: "extStoreHeartbeatActivity",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordActivityHeartbeat() {
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncActivity"})
+	s.worker.RegisterWorkflow(extStoreAsyncActivityWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-record-heartbeat-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreAsyncActivityWorkflow)
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for activity task token")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatWithOptions(ctx, client.RecordActivityHeartbeatOptions{
+		TaskToken:    taskToken,
+		WorkflowID:   wfID,
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(run.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordActivityHeartbeatByID() {
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncActivity"})
+	s.worker.RegisterWorkflow(extStoreAsyncActivityWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	wfID := "ext-target-record-heartbeat-byid-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(wfID), extStoreAsyncActivityWorkflow)
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for activity to start")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatByIDWithOptions(ctx, client.RecordActivityHeartbeatByIDOptions{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		ActivityID:   "async-act",
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(run.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   wfID,
+		RunID:        run.GetRunID(),
+		WorkflowType: "extStoreAsyncActivityWorkflow",
+	}, ctxs[0].Target)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_RecordStandaloneActivityHeartbeatByID() {
+	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
+		s.T().SkipNow()
+	}
+
+	taskTokenCh := make(chan []byte, 1)
+	s.worker.RegisterActivityWithOptions(func(ctx context.Context) error {
+		taskTokenCh <- activity.GetInfo(ctx).TaskToken
+		return activity.ErrResultPending
+	}, activity.RegisterOptions{Name: "extStoreAsyncStandaloneActivity"})
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	activityID := "ext-target-record-standalone-heartbeat-" + uuid.NewString()
+	handle, err := s.client.ExecuteActivity(ctx, client.StartActivityOptions{
+		ID:                  activityID,
+		TaskQueue:           s.taskQueueName,
+		StartToCloseTimeout: 15 * time.Second,
+	}, "extStoreAsyncStandaloneActivity")
+	s.NoError(err)
+
+	var taskToken []byte
+	select {
+	case taskToken = <-taskTokenCh:
+	case <-ctx.Done():
+		s.Fail("timed out waiting for standalone activity to start")
+	}
+
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.RecordActivityHeartbeatByIDWithOptions(ctx, client.RecordActivityHeartbeatByIDOptions{
+		Namespace:    s.config.Namespace,
+		RunID:        handle.GetRunID(),
+		ActivityID:   activityID,
+		ActivityType: "extStoreAsyncStandaloneActivity",
+		Details:      []any{oversized(72)},
+	}))
+	ctxs := s.driver.getStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	s.NoError(handle.Get(ctx, nil))
+
+	s.Len(ctxs, 1)
+
+	// [0] client-side: heartbeat details
+	s.Equal(converter.StorageDriverActivityInfo{
+		Namespace:    s.config.Namespace,
+		ActivityID:   activityID,
+		RunID:        handle.GetRunID(),
+		ActivityType: "extStoreAsyncStandaloneActivity",
+	}, ctxs[0].Target)
+}
+
 // extStoreCaNWorkflow continues-as-new on its first run (empty input), passing
 // an oversized payload to the next run, which simply returns that value.
 func extStoreCaNWorkflow(ctx workflow.Context, input string) (string, error) {
@@ -1693,6 +2219,16 @@ func (s *ExternalStorageTestSuite) TestAmbientNamespace() {
 	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
 	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 
-	s.NoError(s.client.CompleteActivity(ctx, taskToken, nil, nil))
+	// Neither does a completion addressed only by task token.
+	s.driver.resetStoreContexts()
+	s.NoError(s.client.CompleteActivity(ctx, taskToken, oversized(72), nil))
+	storeCtxs = s.driver.getStoreContexts()
+	selectCtxs = selector.getAndReset()
+	s.Len(storeCtxs, 1)
+	s.Len(selectCtxs, 1)
+	s.Nil(storeCtxs[0].Target)
+	s.Nil(selectCtxs[0].Target)
+	s.Equal(s.config.Namespace, storeCtxs[0].Namespace)
+	s.Equal(s.config.Namespace, selectCtxs[0].Namespace)
 	s.NoError(run.Get(ctx, nil))
 }

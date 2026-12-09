@@ -133,10 +133,10 @@ type NexusClient struct {
 
 // GetWorkflowClient returns the underlying Temporal client for advanced or fallback use cases.
 //
-// Signals sent through this client carry the operation's request ID so a retried Nexus task does
-// not deliver them twice. Because they share that ID, only one signal may be sent per operation
-// invocation; a second returns a BAD_REQUEST handler error rather than being silently dropped by
-// the server. For the same reason SignalWithStartWorkflow requires an explicit workflow ID.
+// Signals sent through this client reuse the operation's request ID, so a retried Nexus task
+// doesn't deliver them twice. Only one signal is allowed per invocation: the server would
+// silently drop a second with the same ID, so it returns an error instead.
+// SignalWithStartWorkflow also requires a workflow ID so that retries target the same workflow.
 //
 // Signals sent through [GetClient] are not limited, but each carries its own request ID and is
 // delivered again when a Nexus task is retried.
@@ -191,7 +191,7 @@ func StartUntypedWorkflow[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 
 	// Prevent the test env client from panicking when we try to use it from an operation.
@@ -303,7 +303,7 @@ func startUpdate[R any](
 			"unexpected error initializing async UpdateWorkflow operation")
 	}
 	if !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			errMultipleAsyncOperationsMsg)
 	}
 	defer func() {
@@ -432,6 +432,8 @@ func validateUpdateWorkflowNexusOperation(u client.UpdateWorkflowOptions) error 
 //
 // Use this package-level function for compatibility with Go versions before 1.27. When building
 // with Go 1.27 or later, the same operation is also available as a method on [NexusClient].
+//
+// NOTE: Experimental
 func StartActivity[I, O any, AF func(context.Context, I) (O, error)](
 	ctx context.Context,
 	nc NexusClient,
@@ -450,6 +452,8 @@ func StartActivity[I, O any, AF func(context.Context, I) (O, error)](
 // to the activity start request.
 //
 // See [StartActivity] for the type-safe variant.
+//
+// NOTE: Experimental
 func StartUntypedActivity[R any](
 	ctx context.Context,
 	nc NexusClient,
@@ -458,7 +462,7 @@ func StartUntypedActivity[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 	ctx = context.WithValue(ctx, internal.IsWorkflowRunOpContextKey, true)
 
@@ -498,7 +502,7 @@ func startActivity[R any](
 	}
 	if activityOpts.ScheduleToCloseTimeout == 0 && activityOpts.StartToCloseTimeout == 0 {
 		return TemporalOperationResult[R]{}, &nexus.HandlerError{
-			Type:    nexus.HandlerErrorTypeBadRequest,
+			Type:    nexus.HandlerErrorTypeInternal,
 			Message: "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
 		}
 	}

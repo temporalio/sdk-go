@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal"
 	"go.temporal.io/sdk/workflow"
 )
@@ -166,12 +167,12 @@ func TestDoubleStartGuard(t *testing.T) {
 	_, err := StartUntypedWorkflow[string](t.Context(), nc, client.StartWorkflowOptions{}, "ignored")
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.Contains(t, handlerErr.Message, "only one async operation")
 
 	_, err = StartWorkflow(t.Context(), nc, client.StartWorkflowOptions{}, func(_ workflow.Context, _ string) (string, error) { return "", nil }, "ignored")
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 }
 
 func TestStartUpdateWorkflowGuards(t *testing.T) {
@@ -189,7 +190,7 @@ func TestStartUpdateWorkflowGuards(t *testing.T) {
 	})
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, "only one async operation")
 	// attempt to run async without callback
 	_, err = StartUpdateWorkflow[string](
@@ -310,6 +311,40 @@ func TestStartUpdateWithStartWorkflowGuards(t *testing.T) {
 		UpdateOptions:          update,
 	})
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, errMultipleAsyncOperationsMsg)
+}
+
+// TestDynamicTemporalOperationValidation checks constructor errors and the cancellation defaults on a valid unnamed handler.
+func TestDynamicTemporalOperationValidation(t *testing.T) {
+	valid := DynamicTemporalOperationOptions{
+		Start: func(context.Context, NexusClient, converter.RawValue, StartTemporalOperationOptions) (TemporalOperationResult[any], error) {
+			return NewSyncResult[any]("value"), nil
+		},
+	}
+	for _, tc := range []struct {
+		name      string
+		options   DynamicTemporalOperationOptions
+		wantError bool
+	}{
+		{name: "missing start", wantError: true},
+		{name: "valid", options: valid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, err := NewDynamicTemporalOperation(tc.options)
+			if tc.wantError {
+				require.ErrorContains(t, err, "Start is required")
+				require.Nil(t, handler)
+				require.Panics(t, func() { MustNewDynamicTemporalOperation(tc.options) })
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, MustNewDynamicTemporalOperation(tc.options))
+			operation := handler.(*internal.TemporalDynamicNexusOperation).OperationHandler.(*temporalOperation[*nexus.LazyValue, any])
+			require.Empty(t, operation.Name())
+			require.NotNil(t, operation.options.CancelWorkflowRun)
+			require.NotNil(t, operation.options.CancelWorkflowUpdate)
+			require.NotNil(t, operation.options.CancelActivityExecution)
+		})
+	}
 }

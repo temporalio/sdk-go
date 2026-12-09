@@ -20,12 +20,13 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/notificationservice/v1"
-	apiproxy "go.temporal.io/api/proxy"
+	"go.temporal.io/api/proxy"
 	apinexus "go.temporal.io/api/temporalnexus"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"go.temporal.io/sdk/converter"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
@@ -217,25 +218,24 @@ func (h *nexusTaskHandler) handleStartOperation(
 		nctx.nexusSerializationContext,
 	)
 	payload := req.GetPayload()
-	inputConverter := dataConverter
+	serializer := &payloadSerializer{
+		converter: dataConverter,
+		payload:   payload,
+	}
 	isWorkerCallback := nctx.Endpoint == "" &&
-		string(payload.GetMetadata()[apiproxy.SystemPayloadMetadataKey]) == "true" &&
+		string(payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" &&
 		string(payload.GetMetadata()[converter.MetadataMessageType]) == string((&notificationservice.OnCompleteRequest{}).ProtoReflect().Descriptor().FullName())
 	if isWorkerCallback {
 		sourceAware := slices.Contains(h.sourceAwareOperations, NexusCompletionSourceOperation{
 			Service: req.GetService(), Operation: req.GetOperation(),
 		})
-		inputConverter = commonconverter.WithSystemNexusTransferDataConverter(systemNexusDataConverter, func(transfer any) (converter.DataConverter, error) {
+		serializer.resolveSystemDataConverter = func(transfer any) (converter.DataConverter, error) {
 			notification, ok := transfer.(*notificationservice.OnCompleteRequest)
 			if !ok {
 				return nil, errors.New("unexpected worker callback transfer type")
 			}
 			return callbackNotificationDataConverter(h.dataConverter, dataConverter, notification, sourceAware)
-		})
-	}
-	serializer := &payloadSerializer{
-		converter: inputConverter,
-		payload:   req.GetPayload(),
+		}
 	}
 	// Create a fake lazy value, Temporal server already converts Nexus content into payloads.
 	input := nexus.NewLazyValue(
@@ -717,16 +717,6 @@ type callbackPayloadDataConverter struct {
 
 func (c callbackPayloadDataConverter) FromPayload(payload *common.Payload, value any) error {
 	if payload == c.source {
-		// NexGen passes the address of the optional source field. The default
-		// converter recognizes RawValue through a single pointer.
-		if raw, ok := value.(**converter.RawValue); ok {
-			var decoded converter.RawValue
-			if err := c.caller.FromPayload(payload, &decoded); err != nil {
-				return err
-			}
-			*raw = &decoded
-			return nil
-		}
 		return c.caller.FromPayload(payload, value)
 	}
 	return c.DataConverter.FromPayload(payload, value)
@@ -752,12 +742,52 @@ func callbackNotificationDataConverter(base, legacy converter.DataConverter, not
 // payloadSerializer is a fake nexus Serializer that uses a data converter to read from an embedded payload instead of
 // using the given nexus.Context. Supports only Deserialize.
 type payloadSerializer struct {
-	converter converter.DataConverter
-	payload   *common.Payload
+	converter                  converter.DataConverter
+	payload                    *common.Payload
+	decoded                    bool
+	resolveSystemDataConverter func(any) (converter.DataConverter, error)
+}
+
+// systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
+// handler error. Only a well-formed but unknown message type is retryable, because a newer worker may know it.
+func systemPayloadErrorToHandlerError(err *proxy.SystemPayloadError) *nexus.HandlerError {
+	var cause error = err
+	if err.Reason == proxy.SystemPayloadErrorUnknownMessageType {
+		if protoreflect.FullName(err.MessageType).IsValid() {
+			return &nexus.HandlerError{
+				Type:          nexus.HandlerErrorTypeInternal,
+				Message:       fmt.Sprintf("unrecognized system Nexus envelope message type %q", err.MessageType),
+				Cause:         err,
+				RetryBehavior: nexus.HandlerErrorRetryBehaviorRetryable,
+			}
+		}
+		cause = fmt.Errorf("invalid message type %q: %w", err.MessageType, err)
+	}
+	return &nexus.HandlerError{
+		Type:    nexus.HandlerErrorTypeBadRequest,
+		Message: "invalid system Nexus operation input",
+		Cause:   cause,
+	}
 }
 
 func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
-	err := p.converter.FromPayload(p.payload, v)
+	if p.decoded {
+		// Only the Temporal dynamic handler reads this input, and codecs already ran.
+		raw, ok := v.(*converter.RawValue)
+		if !ok {
+			return fmt.Errorf("dynamic Temporal operation input can only be read as converter.RawValue, got %T", v)
+		}
+		*raw = converter.NewRawValue(p.payload)
+		return nil
+	}
+	dc := p.converter
+	// The poller validates the envelope during payload visitation, before the handler reads the input.
+	if p.resolveSystemDataConverter != nil {
+		dc = commonconverter.WithSystemNexusTransferDataConverter(systemNexusDataConverter, p.resolveSystemDataConverter)
+	} else if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {
+		dc = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dc)
+	}
+	err := dc.FromPayload(p.payload, v)
 	if err == nil {
 		return nil
 	}

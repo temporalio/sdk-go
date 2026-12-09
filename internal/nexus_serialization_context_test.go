@@ -967,7 +967,7 @@ func TestNexusTaskHandlerSerializationContextInputAndSyncResult(t *testing.T) {
 	require.NoError(t, service.Register(operation))
 	registry := nexus.NewServiceRegistry()
 	require.NoError(t, registry.Register(service))
-	registry.Use(nexusMiddleware(nil))
+	registry.Use(nexusMiddleware(nil, nil))
 	handler, err := registry.NewHandler()
 	require.NoError(t, err)
 
@@ -1046,7 +1046,7 @@ func TestNexusTaskHandlerFailureSerializationContext(t *testing.T) {
 			require.NoError(t, service.Register(operation))
 			registry := nexus.NewServiceRegistry()
 			require.NoError(t, registry.Register(service))
-			registry.Use(nexusMiddleware(nil))
+			registry.Use(nexusMiddleware(nil, nil))
 			handler, err := registry.NewHandler()
 			require.NoError(t, err)
 

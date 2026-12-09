@@ -14,8 +14,10 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -236,6 +238,7 @@ type (
 		dc                    converter.DataConverter
 		failureConverter      converter.FailureConverter
 		inboundPayloadVisitor PayloadVisitor
+		failurePayloadVisitor PayloadVisitor
 	}
 
 	// ClientNexusOperationCancellationInfo contains cancellation information for a Nexus operation.
@@ -407,7 +410,7 @@ func (d *ClientNexusOperationExecutionDescription) GetLastAttemptFailure() error
 	if failure == nil {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.failurePayloadVisitor, failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(failure)
@@ -751,7 +754,20 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 	if in.Options.StartToCloseTimeout > 0 {
 		request.StartToCloseTimeout = durationpb.New(in.Options.StartToCloseTimeout)
 	}
-	if err := visitProtoPayloads(ctx, w.outboundPayloadVisitor, request, 0); err != nil {
+	outboundPayloadVisitor := &referenceContextVisitor{
+		inner: w.client.newOutboundPayloadVisitor(w.client.dataConverter),
+		// Unlike the input, the summary is encoded without a serialization context.
+		contextFor: func(msg proto.Message) (converter.SerializationContext, bool) {
+			switch msg.(type) {
+			case *workflowservice.StartNexusOperationExecutionRequest:
+				return nexusContext, true
+			case *sdkpb.UserMetadata:
+				return nil, true
+			}
+			return nil, false
+		},
+	}
+	if err := visitProtoPayloads(ctx, outboundPayloadVisitor, request, 0); err != nil {
 		return nil, err
 	}
 
@@ -815,8 +831,7 @@ func (w *workflowClientInterceptor) PollNexusOperationResult(
 		dataConverter = converter.WithDataConverterSerializationContext(dataConverter, serializationContext)
 		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, serializationContext)
 	}
-
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(dataConverter), resp, 0); err != nil {
 		return nil, err
 	}
 
@@ -858,6 +873,8 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 		Operation: info.Operation,
 	}
 	failureConverter := converter.WithFailureConverterSerializationContext(w.client.failureConverter, nexusContext)
+	dc := WithContext(ctx, w.client.dataConverter)
+	failurePayloadVisitor := w.client.newInboundPayloadVisitor(converter.WithDataConverterSerializationContext(dc, nexusContext))
 
 	var cancellationInfo *ClientNexusOperationCancellationInfo
 	if info.CancellationInfo != nil {
@@ -872,7 +889,7 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 			Reason:                  info.CancellationInfo.Reason,
 			lastAttemptFailure:      info.CancellationInfo.LastAttemptFailure,
 			failureConverter:        failureConverter,
-			inboundPayloadVisitor:   w.inboundPayloadVisitor,
+			inboundPayloadVisitor:   failurePayloadVisitor,
 		}
 	}
 
@@ -906,9 +923,10 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 			OperationToken:          info.OperationToken,
 			Identity:                info.Identity,
 			CancellationInfo:        cancellationInfo,
-			dc:                      WithContext(ctx, w.client.dataConverter),
+			dc:                      dc,
 			failureConverter:        failureConverter,
-			inboundPayloadVisitor:   w.inboundPayloadVisitor,
+			inboundPayloadVisitor:   w.client.newInboundPayloadVisitor(dc),
+			failurePayloadVisitor:   failurePayloadVisitor,
 		},
 	}, nil
 }

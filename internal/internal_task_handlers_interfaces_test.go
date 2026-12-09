@@ -50,6 +50,7 @@ func (wth sampleWorkflowTaskHandler) GetOrCreateWorkflowContext(
 		wth: &workflowTaskHandlerImpl{
 			cache: wth.cache,
 		},
+		referenceContexts: newWorkflowReferenceContexts("", "", ""),
 	}
 	// The mutex is expected to already be locked in situations where unlock on the execution
 	// context is called.

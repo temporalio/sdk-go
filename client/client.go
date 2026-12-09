@@ -669,6 +669,36 @@ type (
 	// NOTE: Experimental
 	VersioningOverrideChange = internal.VersioningOverrideChange
 
+	// TimeSkippingConfig is the time skipping (v2) configuration for an execution or a
+	// schedule. Time skipping is a testing facility and is not intended for production
+	// workloads.
+	//
+	// NOTE: Experimental
+	TimeSkippingConfig = internal.TimeSkippingConfig
+
+	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig].
+	//
+	// NOTE: Experimental
+	FastForwardConfig = internal.FastForwardConfig
+
+	// TimeSkippingInfo is the server's view of time skipping on an execution or a
+	// schedule, as reported by [ScheduleInfo.TimeSkippingInfo].
+	//
+	// NOTE: Experimental
+	TimeSkippingInfo = internal.TimeSkippingInfo
+
+	// TimeSkippingFastForwardInfo is the server's view of one fast-forward inside a
+	// [TimeSkippingInfo].
+	//
+	// NOTE: Experimental
+	TimeSkippingFastForwardInfo = internal.TimeSkippingFastForwardInfo
+
+	// TimeSkippingConfigChange sets or clears an execution's time skipping
+	// configuration when used with [WorkflowExecutionOptionsChanges].
+	//
+	// NOTE: Experimental
+	TimeSkippingConfigChange = internal.TimeSkippingConfigChange
+
 	// VersioningOverride is a property in [WorkflowExecutionOptions] that changes the versioning
 	// configuration of a specific workflow execution.
 	//
@@ -1368,6 +1398,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity. If the activity is canceled,
 		// the error returned will be a CanceledError. If the activity is paused by the server, the error returned will be a
 		// ErrActivityPaused. If the activity is reset by the server, the error returned will be a ErrActivityReset.
