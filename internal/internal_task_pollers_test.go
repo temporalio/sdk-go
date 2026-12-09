@@ -1331,6 +1331,11 @@ func TestErrorToFailWorkflowTaskCause(t *testing.T) {
 			err:   payloadSizeError{message: "too large", size: 100, limit: 50},
 			cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE,
 		},
+		{
+			name:  "external storage error",
+			err:   externalStorageFailure(t),
+			cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+		},
 	}
 
 	for _, tc := range tests {

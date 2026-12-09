@@ -133,10 +133,10 @@ type NexusClient struct {
 
 // GetWorkflowClient returns the underlying Temporal client for advanced or fallback use cases.
 //
-// Signals sent through this client carry the operation's request ID so a retried Nexus task does
-// not deliver them twice. Because they share that ID, only one signal may be sent per operation
-// invocation; a second returns a BAD_REQUEST handler error rather than being silently dropped by
-// the server. For the same reason SignalWithStartWorkflow requires an explicit workflow ID.
+// Signals sent through this client reuse the operation's request ID, so a retried Nexus task
+// doesn't deliver them twice. Only one signal is allowed per invocation: the server would
+// silently drop a second with the same ID, so it returns an error instead.
+// SignalWithStartWorkflow also requires a workflow ID so that retries target the same workflow.
 //
 // Signals sent through [GetClient] are not limited, but each carries its own request ID and is
 // delivered again when a Nexus task is retried.
@@ -144,6 +144,14 @@ type NexusClient struct {
 // NOTE: Experimental
 func (nc NexusClient) GetWorkflowClient() client.Client {
 	return nc.client
+}
+
+// NewWithStartWorkflowOperation creates a workflow start operation for
+// [StartUpdateWithStartWorkflow]. options.ID must be set explicitly.
+//
+// NOTE: Experimental
+func (nc NexusClient) NewWithStartWorkflowOperation(options client.StartWorkflowOptions, workflow any, args ...any) client.WithStartWorkflowOperation {
+	return nc.client.NewWithStartWorkflowOperation(options, workflow, args...)
 }
 
 // StartWorkflow starts a type-safe workflow run for a Nexus operation, linking the execution
@@ -183,7 +191,7 @@ func StartUntypedWorkflow[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 
 	// Prevent the test env client from panicking when we try to use it from an operation.
@@ -214,6 +222,56 @@ func StartUpdateWorkflow[R any](
 	nc NexusClient,
 	updateWorkflowOptions client.UpdateWorkflowOptions,
 ) (TemporalOperationResult[R], error) {
+	return startUpdate[R](ctx, nc, &updateWorkflowOptions, nil, func(ctx context.Context) (client.WorkflowUpdateHandle, error) {
+		return GetClient(ctx).UpdateWorkflow(ctx, updateWorkflowOptions)
+	})
+}
+
+// StartUpdateWithStartWorkflow starts a workflow if needed and runs an update on it for a Nexus
+// operation, linking the execution chain to the Nexus operation (callbacks, links, request ID).
+// The operation completes with the update result: sync if the update already completed, otherwise
+// async with an update operation token. Only [client.WorkflowUpdateStageAccepted] is supported.
+//
+// StartWorkflowOptions.ID must be set so that a retried Nexus task targets the same workflow. If
+// UpdateOptions.WorkflowID is empty, it defaults to that ID. If the start's TaskQueue is empty, it
+// defaults to the current worker's task queue.
+//
+// Use this package-level function for compatibility with Go versions before 1.27. When building
+// with Go 1.27 or later, the same operation is also available as a method on [NexusClient].
+//
+// NOTE: Experimental
+func StartUpdateWithStartWorkflow[R any](
+	ctx context.Context,
+	nc NexusClient,
+	options client.UpdateWithStartWorkflowOptions,
+) (TemporalOperationResult[R], error) {
+	startOpts, err := internal.StartWorkflowOptionsFromWithStartOperation(options.StartWorkflowOperation)
+	if err != nil {
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(
+			nexus.HandlerErrorTypeInternal, "invalid update-with-start request: %w", err)
+	}
+	if options.UpdateOptions.WorkflowID == "" {
+		options.UpdateOptions.WorkflowID = startOpts.ID
+	} else if options.UpdateOptions.WorkflowID != startOpts.ID {
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
+			"invalid update-with-start request: UpdateOptions.WorkflowID %q must match StartWorkflowOptions.ID %q",
+			options.UpdateOptions.WorkflowID, startOpts.ID)
+	}
+
+	return startUpdate[R](ctx, nc, &options.UpdateOptions, startOpts, func(ctx context.Context) (client.WorkflowUpdateHandle, error) {
+		return GetClient(ctx).UpdateWithStartWorkflow(ctx, options)
+	})
+}
+
+// startUpdate fills in the Nexus callback, links, request IDs, and defaults on the given options,
+// then calls execute, which must send a request built from them.
+func startUpdate[R any](
+	ctx context.Context,
+	nc NexusClient,
+	updateWorkflowOptions *client.UpdateWorkflowOptions,
+	startWorkflowOptions *client.StartWorkflowOptions,
+	execute func(context.Context) (client.WorkflowUpdateHandle, error),
+) (TemporalOperationResult[R], error) {
 	if updateWorkflowOptions.UpdateID == "" {
 		// If an Update ID is not provided, use the RequestID. This is done to protect
 		// against cases where an unset UpdateID request with the same RequestID is
@@ -221,7 +279,7 @@ func StartUpdateWorkflow[R any](
 		updateWorkflowOptions.UpdateID = nc.startOperationOptions.RequestID
 	}
 
-	if err := validateUpdateWorkflowNexusOperation(updateWorkflowOptions); err != nil {
+	if err := validateUpdateWorkflowNexusOperation(*updateWorkflowOptions); err != nil {
 		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(
 			nexus.HandlerErrorTypeInternal, "invalid update request: %w", err)
 	}
@@ -230,6 +288,9 @@ func StartUpdateWorkflow[R any](
 	if !ok {
 		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(
 			nexus.HandlerErrorTypeInternal, "internal error")
+	}
+	if startWorkflowOptions != nil && startWorkflowOptions.TaskQueue == "" {
+		startWorkflowOptions.TaskQueue = nctx.TaskQueue
 	}
 
 	opFailed := true
@@ -242,7 +303,7 @@ func StartUpdateWorkflow[R any](
 			"unexpected error initializing async UpdateWorkflow operation")
 	}
 	if !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest,
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
 			errMultipleAsyncOperationsMsg)
 	}
 	defer func() {
@@ -266,14 +327,22 @@ func StartUpdateWorkflow[R any](
 			Cause:   err,
 		}
 	}
-	internal.SetLinksOnNexusOperation(&updateWorkflowOptions, links)
-	internal.SetRequestIDOnNexusOperation(&updateWorkflowOptions, nc.startOperationOptions.RequestID)
+	internal.SetLinksOnNexusOperation(updateWorkflowOptions, links)
+	internal.SetRequestIDOnNexusOperation(updateWorkflowOptions, nc.startOperationOptions.RequestID)
+	if startWorkflowOptions != nil {
+		// No callbacks on the start: the operation completes when the update does.
+		internal.SetLinksOnNexusOperation(startWorkflowOptions, links)
+		// A stable ID dedupes the start on a retried Nexus task. It must differ from the update's
+		// because the server records one event per request ID.
+		startRequestID := uuid.NewSHA1(uuid.Nil, []byte(nc.startOperationOptions.RequestID+":start")).String()
+		internal.SetRequestIDOnNexusOperation(startWorkflowOptions, startRequestID)
+	}
 	header := nc.startOperationOptions.CallbackHeader
 	if header == nil {
 		header = make(nexus.Header)
 	}
 	header.Set(nexus.HeaderOperationToken, token)
-	internal.SetCallbacksOnNexusOperation(&updateWorkflowOptions, []*commonpb.Callback{
+	internal.SetCallbacksOnNexusOperation(updateWorkflowOptions, []*commonpb.Callback{
 		{
 			Variant: &commonpb.Callback_Nexus_{
 				Nexus: &commonpb.Callback_Nexus{
@@ -285,21 +354,16 @@ func StartUpdateWorkflow[R any](
 		},
 	})
 
-	responseInfo := internal.SetResponseInfoOnUpdateWorkflowOptions(&updateWorkflowOptions)
+	responseInfo := internal.SetResponseInfoOnUpdateWorkflowOptions(updateWorkflowOptions)
 
-	handle, err := GetClient(ctx).UpdateWorkflow(ctx, updateWorkflowOptions)
+	handle, err := execute(ctx)
 	if err != nil {
 		return TemporalOperationResult[R]{}, err
 	}
 
-	if responseInfo.Link == nil {
-		return TemporalOperationResult[R]{}, &nexus.HandlerError{
-			Type:  nexus.HandlerErrorTypeInternal,
-			Cause: errors.New("unexpected error retrieving links from UpdateWorkflow response"),
-		}
+	if responseInfo.Link != nil {
+		nexus.AddHandlerLinks(ctx, ConvertCommonLinkToNexusLink(responseInfo.Link))
 	}
-
-	nexus.AddHandlerLinks(ctx, ConvertCommonLinkToNexusLink(responseInfo.Link))
 
 	if internal.IsUpdateWorkflowCompleted(handle) {
 		// If the update workflow handle is completed already, return a sync response.
@@ -315,6 +379,15 @@ func StartUpdateWorkflow[R any](
 		}
 		// Success case: Required for correctness on retried UpdateWorkflow rpc with same updateID.
 		return NewSyncResult(result), nil
+	}
+	// Only async results need the link, so check it after the sync return: an already-completed
+	// update-with-start may have none (servers without temporalio/temporal#12584, or completions
+	// recorded before accepted_event_id existed).
+	if responseInfo.Link == nil {
+		return TemporalOperationResult[R]{}, &nexus.HandlerError{
+			Type:  nexus.HandlerErrorTypeNotImplemented,
+			Cause: errors.New("UpdateWorkflow response has no link; update-backed Nexus operations require Temporal Server 1.32.0 or later"),
+		}
 	}
 	opFailed = false
 	// regenerate token so it has the actual run ID that update is running on
@@ -359,6 +432,8 @@ func validateUpdateWorkflowNexusOperation(u client.UpdateWorkflowOptions) error 
 //
 // Use this package-level function for compatibility with Go versions before 1.27. When building
 // with Go 1.27 or later, the same operation is also available as a method on [NexusClient].
+//
+// NOTE: Experimental
 func StartActivity[I, O any, AF func(context.Context, I) (O, error)](
 	ctx context.Context,
 	nc NexusClient,
@@ -377,6 +452,8 @@ func StartActivity[I, O any, AF func(context.Context, I) (O, error)](
 // to the activity start request.
 //
 // See [StartActivity] for the type-safe variant.
+//
+// NOTE: Experimental
 func StartUntypedActivity[R any](
 	ctx context.Context,
 	nc NexusClient,
@@ -385,7 +462,7 @@ func StartUntypedActivity[R any](
 	args ...any,
 ) (TemporalOperationResult[R], error) {
 	if nc.asyncStarted != nil && !nc.asyncStarted.CompareAndSwap(false, true) {
-		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, errMultipleAsyncOperationsMsg)
+		return TemporalOperationResult[R]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, errMultipleAsyncOperationsMsg)
 	}
 	ctx = context.WithValue(ctx, internal.IsWorkflowRunOpContextKey, true)
 
@@ -425,7 +502,7 @@ func startActivity[R any](
 	}
 	if activityOpts.ScheduleToCloseTimeout == 0 && activityOpts.StartToCloseTimeout == 0 {
 		return TemporalOperationResult[R]{}, &nexus.HandlerError{
-			Type:    nexus.HandlerErrorTypeBadRequest,
+			Type:    nexus.HandlerErrorTypeInternal,
 			Message: "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
 		}
 	}

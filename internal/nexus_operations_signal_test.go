@@ -122,7 +122,7 @@ func TestOnlyOneSignalPerInvocation(t *testing.T) {
 			err := tc.second(ctx, client)
 			var handlerErr *nexus.HandlerError
 			require.ErrorAs(t, err, &handlerErr)
-			require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+			require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 			require.ErrorContains(t, err, "only one signal can be sent per Nexus operation invocation")
 		})
 	}
@@ -154,7 +154,7 @@ func TestSignalWithStartRequiresWorkflowID(t *testing.T) {
 		StartWorkflowOptions{TaskQueue: "tq"}, "TestWorkflow")
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, "requires a workflow ID")
 
 	// The rejected call must not consume the invocation's single signal slot.

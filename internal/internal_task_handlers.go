@@ -3,6 +3,7 @@ package internal
 // All code in this file is private to the package.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -121,6 +122,7 @@ type (
 		currentWorkflowTask *workflowservice.PollWorkflowTaskQueueResponse
 		laTunnel            *localActivityTunnel
 		cached              bool
+		referenceContexts   *workflowReferenceContexts
 	}
 
 	// workflowTaskHandlerImpl is the implementation of WorkflowTaskHandler
@@ -146,6 +148,8 @@ type (
 		deadlockDetectionTimeout  time.Duration
 		capabilities              *workflowservice.GetSystemInfoResponse_Capabilities
 		namespaceWorker           *sharedNamespaceWorker
+		sdkName                   string
+		sdkVersion                string
 	}
 
 	activityCancellationCallbacks struct {
@@ -163,6 +167,7 @@ type (
 		metricsHandler                   metrics.Handler
 		logger                           log.Logger
 		backgroundContext                context.Context
+		activityResponseContext          context.Context
 		registry                         *registry
 		activityProvider                 activityProvider
 		dataConverter                    converter.DataConverter
@@ -175,7 +180,6 @@ type (
 		versionStamp                     *commonpb.WorkerVersionStamp
 		deployment                       *deploymentpb.Deployment
 		workerDeploymentOptions          *deploymentpb.WorkerDeploymentOptions
-		inboundPayloadVisitor            PayloadVisitor
 		outboundPayloadVisitor           PayloadVisitor
 		storageParams                    extstore.StorageParameters
 		activityCancellationCallbacks    *activityCancellationCallbacks
@@ -236,6 +240,9 @@ type (
 	workflowTaskCompletion struct {
 		rawRequest             proto.Message
 		applyCompletionMetrics func()
+		// updateReferenceContexts is the context of each update outcome in rawRequest
+		// that is not encoded with the workflow's context, by protocol instance ID.
+		updateReferenceContexts map[string]converter.SerializationContext
 	}
 )
 
@@ -613,6 +620,8 @@ func newWorkflowTaskHandler(params workerExecutionParameters, ppMgr pressurePoin
 		deadlockDetectionTimeout:  params.DeadlockDetectionTimeout,
 		capabilities:              params.capabilities,
 		namespaceWorker:           params.namespaceWorker,
+		sdkName:                   cmp.Or(params.sdkName, SDKName),
+		sdkVersion:                cmp.Or(params.sdkVersion, SDKVersion),
 	}
 }
 
@@ -620,9 +629,13 @@ func newWorkflowExecutionContext(
 	workflowInfo *WorkflowInfo,
 	taskHandler *workflowTaskHandlerImpl,
 ) *workflowExecutionContextImpl {
+	referenceContexts := newWorkflowReferenceContexts(
+		workflowInfo.Namespace, workflowInfo.WorkflowExecution.ID, workflowInfo.WorkflowType.Name)
+	referenceContexts.taskQueue = workflowInfo.TaskQueueName
 	workflowContext := &workflowExecutionContextImpl{
-		workflowInfo: workflowInfo,
-		wth:          taskHandler,
+		workflowInfo:      workflowInfo,
+		wth:               taskHandler,
+		referenceContexts: referenceContexts,
 	}
 	workflowContext.createEventHandler()
 	return workflowContext
@@ -864,6 +877,10 @@ func (wth *workflowTaskHandlerImpl) GetOrCreateWorkflowContext(
 			// we are getting partial history task, but cached state was already evicted.
 			// we need to reset history so we get events from beginning to replay/rebuild the state
 			metricsHandler.Counter(metrics.StickyCacheMiss).Inc(1)
+			// The run's context does not exist yet. The caller resolves the first page
+			// again with the run's own table once it does.
+			useReferenceContexts(historyIterator, newWorkflowReferenceContexts(
+				wth.namespace, task.WorkflowExecution.GetWorkflowId(), task.WorkflowType.GetName()))
 			if _, err = resetHistory(task, historyIterator); err != nil {
 				return
 			}
@@ -890,6 +907,7 @@ func (wth *workflowTaskHandlerImpl) GetOrCreateWorkflowContext(
 		}
 	}
 
+	useReferenceContexts(historyIterator, workflowContext.referenceContexts)
 	err = workflowContext.resetStateIfDestroyed(task, historyIterator)
 	if err != nil {
 		workflowContext.Unlock(err)
@@ -1172,13 +1190,13 @@ ProcessEvents:
 			taskMessages = append(taskMessages, admittedUpdates...)
 			msgs = indexMessagesByEventID(taskMessages)
 			taskMessages = []*protocolpb.Message{}
-			if eventHandler.sdkVersion != SDKVersion {
+			if eventHandler.sdkVersion != w.wth.sdkVersion {
 				eventHandler.sdkVersionUpdated = true
-				eventHandler.sdkVersion = SDKVersion
+				eventHandler.sdkVersion = w.wth.sdkVersion
 			}
-			if eventHandler.sdkName != SDKName {
+			if eventHandler.sdkName != w.wth.sdkName {
 				eventHandler.sdkNameUpdated = true
-				eventHandler.sdkName = SDKName
+				eventHandler.sdkName = w.wth.sdkName
 			}
 		}
 
@@ -1518,9 +1536,12 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 	}
 
 	w.newMessages = append(w.newMessages, eventHandler.takeOutgoingMessages()...)
+	// Collected before completed updates are cleared, because their outcomes are in this completion.
+	updateContexts := updateReferenceContexts(eventHandler.protocols)
 	eventHandler.protocols.ClearCompleted()
 
 	completeRequest := w.wth.completeWorkflow(eventHandler, w.currentWorkflowTask, w, w.newCommands, w.newMessages, !waitLocalActivities)
+	completeRequest.updateReferenceContexts = updateContexts
 	w.clearCurrentTask()
 
 	return &completeRequest
@@ -2153,6 +2174,7 @@ func newActivityTaskHandlerWithCustomProvider(
 		logger:                           params.Logger,
 		metricsHandler:                   params.MetricsHandler,
 		backgroundContext:                params.BackgroundContext,
+		activityResponseContext:          params.activityResponseContext,
 		registry:                         registry,
 		activityProvider:                 activityProvider,
 		dataConverter:                    params.DataConverter,
@@ -2174,7 +2196,6 @@ func newActivityTaskHandlerWithCustomProvider(
 			params.UseBuildIDForVersioning,
 			params.DeploymentOptions.Version,
 		),
-		inboundPayloadVisitor:         params.inboundPayloadVisitor,
 		outboundPayloadVisitor:        params.outboundPayloadVisitor,
 		storageParams:                 params.storageParams,
 		activityCancellationCallbacks: params.activityCancellationCallbacks,
@@ -2239,7 +2260,10 @@ type temporalInvoker struct {
 	namespace                string
 	excludeInternalFromRetry *atomic.Bool // borrowed from client in order to tell if internal errors are retriable
 	outboundPayloadVisitor   PayloadVisitor
+	storageTarget            converter.StorageDriverTargetInfo
 	failureConverter         converter.FailureConverter
+	// activityMetricsHandler carries the activity's tags, for the task the heartbeat path fails itself.
+	activityMetricsHandler metrics.Handler
 }
 
 func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Payloads, skipBatching bool) error {
@@ -2315,17 +2339,22 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		ResourceId: getActivityResourceIdFromCtx(ctx),
 	}
 	var err error
-	if visitErr := visitProtoPayloads(ctx, i.outboundPayloadVisitor, request, 0); visitErr != nil {
+	if visitErr := visitProtoPayloads(extstore.WithStorageTarget(ctx, i.storageTarget), i.outboundPayloadVisitor, request, 0); visitErr != nil {
 		// Proactively fail the task so the server can retry immediately rather than
 		// waiting for the heartbeat timeout. Errors are ignored — if the RPC fails the
 		// activity will still be timed out by the server.
 		failReq := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken:  i.taskToken,
 			Failure:    i.failureConverter.ErrorToFailure(visitErr),
+			Cause:      activityTaskFailureCause(visitErr),
 			Identity:   i.identity,
 			Namespace:  i.namespace,
 			ResourceId: getActivityResourceIdFromCtx(ctx),
 		}
+		// The poller counts failures from the task's response, which this path skips.
+		i.activityMetricsHandler.
+			WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(visitErr))).
+			Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		failCtx, failCancel := context.WithTimeout(context.Background(), recordTimeout)
 		defer failCancel()
 		_, _ = i.service.RespondActivityTaskFailed(failCtx, failReq)
@@ -2396,12 +2425,14 @@ func newServiceInvoker(
 	identity string,
 	service workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
+	activityMetricsHandler metrics.Handler,
 	cancelHandler context.CancelCauseFunc,
 	heartbeatThrottleInterval time.Duration,
 	workerStopChannel <-chan struct{},
 	namespace string,
 	excludeInternalFromRetry *atomic.Bool,
 	outboundPayloadVisitor PayloadVisitor,
+	storageTarget converter.StorageDriverTargetInfo,
 	failureConverter converter.FailureConverter,
 	rpcTimeout time.Duration,
 ) ServiceInvoker {
@@ -2410,6 +2441,7 @@ func newServiceInvoker(
 		identity:                  identity,
 		service:                   service,
 		metricsHandler:            metricsHandler,
+		activityMetricsHandler:    activityMetricsHandler,
 		cancelHandler:             cancelHandler,
 		heartbeatThrottleInterval: heartbeatThrottleInterval,
 		closeCh:                   make(chan struct{}),
@@ -2417,6 +2449,7 @@ func newServiceInvoker(
 		namespace:                 namespace,
 		excludeInternalFromRetry:  excludeInternalFromRetry,
 		outboundPayloadVisitor:    outboundPayloadVisitor,
+		storageTarget:             storageTarget,
 		failureConverter:          failureConverter,
 		rpcTimeout:                rpcTimeout,
 	}
@@ -2467,22 +2500,39 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		defer unregister()
 	}
 
-	if err := visitProtoPayloads(canCtx, ath.inboundPayloadVisitor, t, ath.storageParams.MaxOperationsPerMessage()); err != nil {
+	// Heartbeat details are decoded with the propagated context and the rest of the
+	// task with the activity's, so their storage references are resolved separately.
+	// Cancellation is left to the activity, so a cancelled task is still reported as cancelled
+	// rather than as a failed retrieval.
+	visitCtx := context.WithoutCancel(canCtx)
+	var visitErr error
+	if details := t.GetHeartbeatDetails(); details != nil {
+		visitErr = visitProtoPayloads(visitCtx, newInboundPayloadVisitor(dataConverter, ath.storageParams),
+			details, ath.storageParams.MaxOperationsPerMessage())
+	}
+	if visitErr == nil {
+		activityDataConverter := converter.WithDataConverterSerializationContext(ath.dataConverter, activityContext)
+		visitErr = visitProtoPayloads(visitCtx, newInboundPayloadVisitor(activityDataConverter, ath.storageParams),
+			t, ath.storageParams.MaxOperationsPerMessage())
+	}
+	if visitErr != nil {
 		return activityTaskResult{
-			response:   ath.visitorErrorToActivityFailure("Activity task preprocess error: ", t, err),
-			failureErr: err,
+			response:   ath.visitorErrorToActivityFailure("Activity task preprocess error: ", t, visitErr),
+			failureErr: visitErr,
 		}, nil
 	}
-
-	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
-	invoker := newServiceInvoker(
-		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, cancel, heartbeatThrottleInterval,
-		ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry, ath.outboundPayloadVisitor, failureConverter,
-		ath.client.rpcTimeout)
 
 	workflowType := t.WorkflowType.GetName()
 	activityType := t.ActivityType.GetName()
 	metricsHandler := ath.metricsHandler.WithTags(metrics.ActivityTags(workflowType, activityType, ath.taskQueueName))
+
+	storageTarget := activityTaskStorageTarget(ath.namespace, t)
+	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
+	invoker := newServiceInvoker(
+		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, metricsHandler, cancel,
+		heartbeatThrottleInterval, ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
+		newFixedReferenceContextVisitor(ath.outboundPayloadVisitor, serializationContext), storageTarget,
+		failureConverter, ath.client.rpcTimeout)
 	ctx, err := WithActivityTask(canCtx, t, taskQueue, invoker, ath.logger, metricsHandler,
 		ath.dataConverter, ath.workerStopCh, ath.contextPropagators, ath.registry.interceptors, ath.client)
 	if err != nil {
@@ -2584,29 +2634,14 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		t.WorkflowExecution.GetWorkflowId(), t.ActivityId)
 
 	if msg, ok := response.(proto.Message); ok {
-		var storageTarget converter.StorageDriverTargetInfo
-		if t.WorkflowExecution.GetWorkflowId() != "" {
-			storageTarget = converter.StorageDriverWorkflowInfo{
-				Namespace:    ath.namespace,
-				WorkflowID:   t.WorkflowExecution.GetWorkflowId(),
-				RunID:        t.WorkflowExecution.GetRunId(),
-				WorkflowType: t.WorkflowType.GetName(),
-			}
-		} else {
-			storageTarget = converter.StorageDriverActivityInfo{
-				Namespace:    ath.namespace,
-				ActivityID:   t.ActivityId,
-				RunID:        t.ActivityRunId,
-				ActivityType: t.ActivityType.GetName(),
-			}
-		}
-		// Use backgroundContext as base so a cancelled activity context (e.g. pause/reset)
-		// does not prevent the outbound storage visitor from making HTTP calls.
-		outboundBase := ath.backgroundContext
+		// Preserve caller cancellation and deadlines, but do not let activity
+		// cancellation or worker shutdown replace the activity response.
+		outboundBase := ath.activityResponseContext
 		if outboundBase == nil {
 			outboundBase = context.Background()
 		}
 		outboundCtx := extstore.WithStorageTarget(outboundBase, storageTarget)
+		outboundCtx = withReferenceSerializationContext(outboundCtx, serializationContext)
 		if err := visitProtoPayloads(outboundCtx, ath.outboundPayloadVisitor, msg, ath.storageParams.MaxOperationsPerMessage()); err != nil {
 			return activityTaskResult{
 				response:   ath.visitorErrorToActivityFailure("Activity task postprocess error: ", t, err),
@@ -2638,6 +2673,7 @@ func (ath *activityTaskHandlerImpl) visitorErrorToActivityFailure(msgPrefix stri
 	return &workflowservice.RespondActivityTaskFailedRequest{
 		TaskToken: t.TaskToken,
 		Failure:   ath.failureConverter.ErrorToFailure(err),
+		Cause:     activityTaskFailureCause(err),
 		Identity:  ath.identity,
 		Namespace: ath.namespace,
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
@@ -2703,6 +2739,23 @@ func createNewCommandWithMetadata(commandType enumspb.CommandType, metadata *sdk
 	return &commandpb.Command{
 		CommandType:  commandType,
 		UserMetadata: metadata,
+	}
+}
+
+func activityTaskStorageTarget(namespace string, t *workflowservice.PollActivityTaskQueueResponse) converter.StorageDriverTargetInfo {
+	if t.WorkflowExecution.GetWorkflowId() != "" {
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    namespace,
+			WorkflowID:   t.WorkflowExecution.GetWorkflowId(),
+			RunID:        t.WorkflowExecution.GetRunId(),
+			WorkflowType: t.WorkflowType.GetName(),
+		}
+	}
+	return converter.StorageDriverActivityInfo{
+		Namespace:    namespace,
+		ActivityID:   t.ActivityId,
+		RunID:        t.ActivityRunId,
+		ActivityType: t.ActivityType.GetName(),
 	}
 }
 

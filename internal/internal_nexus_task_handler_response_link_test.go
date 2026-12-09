@@ -50,7 +50,7 @@ func newResponseLinkTestTaskHandler(t *testing.T, async bool) *nexusTaskHandler 
 
 	reg := nexus.NewServiceRegistry()
 	require.NoError(t, reg.Register(service))
-	reg.Use(nexusMiddleware(nil))
+	reg.Use(nexusMiddleware(nil, nil))
 	handler, err := reg.NewHandler()
 	require.NoError(t, err)
 
@@ -146,7 +146,7 @@ func TestResponseOmitsResponseLinksWhenNoneStashed(t *testing.T) {
 	require.NoError(t, service.Register(op))
 	reg := nexus.NewServiceRegistry()
 	require.NoError(t, reg.Register(service))
-	reg.Use(nexusMiddleware(nil))
+	reg.Use(nexusMiddleware(nil, nil))
 	handler, err := reg.NewHandler()
 	require.NoError(t, err)
 
@@ -199,7 +199,7 @@ func TestNexusStartRequestIDPropagatesToActivityStart(t *testing.T) {
 			require.NoError(t, service.Register(op))
 			registry := nexus.NewServiceRegistry()
 			require.NoError(t, registry.Register(service))
-			registry.Use(nexusMiddleware(nil))
+			registry.Use(nexusMiddleware(nil, nil))
 			handler, err := registry.NewHandler()
 			require.NoError(t, err)
 
@@ -301,14 +301,15 @@ func TestNexusPollerCompletionUsesResponsePollerGroupID(t *testing.T) {
 			metricsHandler:  metrics.NopHandler,
 			pollTimeTracker: &pollTimeTracker{},
 		},
-		namespace:       namespace,
-		taskQueueName:   taskQueue,
-		identity:        identity,
-		service:         service,
-		taskHandler:     handler,
-		logger:          ilog.NewDefaultLogger(),
-		numPollerMetric: newNumPollerMetric(metrics.NopHandler, metrics.PollerTypeNexusTask),
-		pollerGroups:    pollerGroups,
+		namespace:         namespace,
+		taskQueueName:     taskQueue,
+		identity:          identity,
+		service:           service,
+		taskHandler:       handler,
+		logger:            ilog.NewDefaultLogger(),
+		numPollerMetric:   newNumPollerMetric(metrics.NopHandler, metrics.PollerTypeNexusTask),
+		pollerGroups:      pollerGroups,
+		backgroundContext: t.Context(),
 	}
 
 	polledTask, err := poller.PollTask(lease)

@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/internal/common/serializer"
 	iconverter "go.temporal.io/sdk/internal/converter"
+	"go.temporal.io/sdk/internal/extstore"
 )
 
 const (
@@ -3160,4 +3161,206 @@ func (s *workflowClientTestSuite) TestPollActivityResultUsesPerIterationContext(
 	)
 	s.NoError(err)
 	s.NotNil(out.Result)
+}
+
+// blockingRetrieveDriver stores nothing and, unless retrieveErr is set, blocks every
+// retrieve until its context ends.
+type blockingRetrieveDriver struct {
+	retrieveErr error
+}
+
+func (*blockingRetrieveDriver) Name() string { return "blocking-retrieve" }
+func (*blockingRetrieveDriver) Type() string { return "test" }
+
+func (*blockingRetrieveDriver) Store(_ converter.StorageDriverStoreContext, payloads []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	claims := make([]converter.StorageDriverClaim, len(payloads))
+	for i := range claims {
+		claims[i] = converter.StorageDriverClaim{ClaimData: map[string]string{"key": fmt.Sprint(i)}}
+	}
+	return claims, nil
+}
+
+func (d *blockingRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, _ []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	if d.retrieveErr != nil {
+		return nil, d.retrieveErr
+	}
+	<-ctx.Context.Done()
+	return nil, ctx.Context.Err()
+}
+
+func TestUpdateResultRetrievalTimeout(t *testing.T) {
+	// Returns a client whose update results are external storage references that the
+	// driver retrieves by blocking until the caller's context ends.
+	init := func(t *testing.T, driver *blockingRetrieveDriver) (*workflowservicemock.MockWorkflowServiceClient, *WorkflowClient, *updatepb.Outcome) {
+		storage := converter.ExternalStorage{
+			Drivers:              []converter.StorageDriver{driver},
+			PayloadSizeThreshold: 1,
+		}
+		params, err := extstore.ExternalStorageToParams(storage)
+		require.NoError(t, err)
+		result, err := converter.GetDefaultDataConverter().ToPayload("result")
+		require.NoError(t, err)
+		ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params), result)
+		require.NoError(t, err)
+		require.True(t, extstore.IsStorageReference(ref))
+
+		svc := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+		client := NewServiceClient(svc, nil, ClientOptions{ExternalStorage: storage})
+		svc.EXPECT().
+			GetSystemInfo(gomock.Any(), gomock.Any()).
+			AnyTimes().
+			Return(&workflowservice.GetSystemInfoResponse{}, nil)
+		outcome := &updatepb.Outcome{
+			Value: &updatepb.Outcome_Success{Success: &commonpb.Payloads{Payloads: []*commonpb.Payload{ref}}},
+		}
+		return svc, client, outcome
+	}
+	updateOptions := UpdateWorkflowOptions{
+		WorkflowID:   workflowID,
+		UpdateName:   "update",
+		WaitForStage: WorkflowUpdateStageCompleted,
+	}
+	completed := func(outcome *updatepb.Outcome) *workflowservice.UpdateWorkflowExecutionResponse {
+		return &workflowservice.UpdateWorkflowExecutionResponse{
+			Stage:   enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+			Outcome: outcome,
+		}
+	}
+
+	t.Run("UpdateWorkflow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, client, outcome := init(t, &blockingRetrieveDriver{})
+			svc.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any(), gomock.Any()).Return(completed(outcome), nil)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			_, err := client.UpdateWorkflow(ctx, updateOptions)
+			var timeoutErr *WorkflowUpdateServiceTimeoutOrCanceledError
+			require.ErrorAs(t, err, &timeoutErr)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	})
+
+	t.Run("PollWorkflowUpdate", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, client, outcome := init(t, &blockingRetrieveDriver{})
+			svc.EXPECT().PollWorkflowExecutionUpdate(gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(&workflowservice.PollWorkflowExecutionUpdateResponse{Outcome: outcome}, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			handle := client.GetWorkflowUpdateHandle(GetWorkflowUpdateHandleOptions{WorkflowID: workflowID, UpdateID: "update-id"})
+			var result string
+			err := handle.Get(ctx, &result)
+			var timeoutErr *WorkflowUpdateServiceTimeoutOrCanceledError
+			require.ErrorAs(t, err, &timeoutErr)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	})
+
+	t.Run("UpdateWithStartWorkflow", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, client, outcome := init(t, &blockingRetrieveDriver{})
+			svc.EXPECT().ExecuteMultiOperation(gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(&workflowservice.ExecuteMultiOperationResponse{
+					Responses: []*workflowservice.ExecuteMultiOperationResponse_Response{
+						{Response: &workflowservice.ExecuteMultiOperationResponse_Response_StartWorkflow{
+							StartWorkflow: &workflowservice.StartWorkflowExecutionResponse{RunId: runID},
+						}},
+						{Response: &workflowservice.ExecuteMultiOperationResponse_Response_UpdateWorkflow{
+							UpdateWorkflow: completed(outcome),
+						}},
+					},
+				}, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			startOp := client.NewWithStartWorkflowOperation(StartWorkflowOptions{
+				ID:                       workflowID,
+				WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+				TaskQueue:                taskqueue,
+			}, workflowType)
+			_, err := client.UpdateWithStartWorkflow(ctx, UpdateWithStartWorkflowOptions{
+				UpdateOptions:          updateOptions,
+				StartWorkflowOperation: startOp,
+			})
+			var timeoutErr *WorkflowUpdateServiceTimeoutOrCanceledError
+			require.ErrorAs(t, err, &timeoutErr)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		})
+	})
+
+	t.Run("driver error is not a timeout", func(t *testing.T) {
+		driverErr := errors.New("driver failed")
+		svc, client, outcome := init(t, &blockingRetrieveDriver{retrieveErr: driverErr})
+		svc.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any(), gomock.Any()).Return(completed(outcome), nil)
+
+		_, err := client.UpdateWorkflow(t.Context(), updateOptions)
+		require.ErrorIs(t, err, driverErr)
+		var timeoutErr *WorkflowUpdateServiceTimeoutOrCanceledError
+		require.False(t, errors.As(err, &timeoutErr))
+	})
+}
+
+// The run returned by an Update-with-Start operation must retrieve a workflow result that was
+// stored externally, like a run from ExecuteWorkflow does.
+func TestUpdateWithStartRunRetrievesStoredResult(t *testing.T) {
+	driver := newCountingStorageDriver()
+	storage := converter.ExternalStorage{
+		Drivers:              []converter.StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+	}
+	params, err := extstore.ExternalStorageToParams(storage)
+	require.NoError(t, err)
+	result, err := converter.GetDefaultDataConverter().ToPayload("result")
+	require.NoError(t, err)
+	ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params), result)
+	require.NoError(t, err)
+	require.True(t, extstore.IsStorageReference(ref))
+
+	svc := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+	client := NewServiceClient(svc, nil, ClientOptions{ExternalStorage: storage})
+	svc.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any()).AnyTimes().
+		Return(&workflowservice.GetSystemInfoResponse{}, nil)
+	svc.EXPECT().ExecuteMultiOperation(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.ExecuteMultiOperationResponse{
+			Responses: []*workflowservice.ExecuteMultiOperationResponse_Response{
+				{Response: &workflowservice.ExecuteMultiOperationResponse_Response_StartWorkflow{
+					StartWorkflow: &workflowservice.StartWorkflowExecutionResponse{RunId: "run-1"},
+				}},
+				{Response: &workflowservice.ExecuteMultiOperationResponse_Response_UpdateWorkflow{
+					UpdateWorkflow: &workflowservice.UpdateWorkflowExecutionResponse{
+						Stage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+					},
+				}},
+			},
+		}, nil)
+	svc.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.GetWorkflowExecutionHistoryResponse{
+			History: &historypb.History{Events: []*historypb.HistoryEvent{{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
+					WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{
+						Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{ref}},
+					},
+				},
+			}}},
+		}, nil)
+
+	startOp := client.NewWithStartWorkflowOperation(StartWorkflowOptions{
+		ID:                       "wf-update-with-start",
+		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		TaskQueue:                "tq",
+	}, "myWorkflow")
+	_, err = client.UpdateWithStartWorkflow(t.Context(), UpdateWithStartWorkflowOptions{
+		UpdateOptions:          UpdateWorkflowOptions{UpdateName: "my-update", WaitForStage: WorkflowUpdateStageCompleted},
+		StartWorkflowOperation: startOp,
+	})
+	require.NoError(t, err)
+	run, err := startOp.Get(t.Context())
+	require.NoError(t, err)
+
+	var got string
+	require.NoError(t, run.Get(t.Context(), &got))
+	require.Equal(t, "result", got)
 }

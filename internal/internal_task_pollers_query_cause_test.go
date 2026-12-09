@@ -51,6 +51,11 @@ func TestWorkflowQueryFailureCause(t *testing.T) {
 			err:  unknownSdkFlagError{},
 			want: enums.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR,
 		},
+		{
+			name: "external storage error",
+			err:  externalStorageFailure(t),
+			want: enums.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

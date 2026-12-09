@@ -110,8 +110,8 @@ func testActivityHeartbeatResourceID(t *testing.T) {
 
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			invoker := newServiceInvoker([]byte("test-token"), "test-identity", service, metrics.NopHandler, cancel,
-				1*time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{}, nil, GetDefaultFailureConverter(), 0)
+			invoker := newServiceInvoker([]byte("test-token"), "test-identity", service, metrics.NopHandler, metrics.NopHandler, cancel,
+				1*time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{}, nil, nil, GetDefaultFailureConverter(), 0)
 
 			// Only the activity environment creation varies
 			activityCtx, _ := newActivityContext(ctx, nil, tc.createActivityEnv(invoker))
@@ -756,14 +756,14 @@ func testRecordWorkerHeartbeatResourceID(t *testing.T) {
 	wfClient.workerGroupingKey = "test-worker-grouping-key-123"
 
 	// Create a sharedNamespaceWorker and call sendHeartbeats
-	heartbeatCtx, heartbeatCancel := context.WithCancel(t.Context())
-	defer heartbeatCancel()
+	workerCtx, workerCtxCancel := context.WithCancel(t.Context())
+	defer workerCtxCancel()
 
 	hw := &sharedNamespaceWorker{
 		client:          wfClient,
 		namespace:       "test-namespace",
-		workerCtx:       heartbeatCtx,
-		heartbeatCancel: heartbeatCancel,
+		workerCtx:       workerCtx,
+		workerCtxCancel: workerCtxCancel,
 		callbacks: map[string]func() *workerpb.WorkerHeartbeat{
 			"test-worker": func() *workerpb.WorkerHeartbeat {
 				return &workerpb.WorkerHeartbeat{

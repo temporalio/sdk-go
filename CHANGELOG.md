@@ -1,44 +1,31 @@
-<!--
-High-level release notes for the main Go SDK module. Changes to independently
-released modules under `contrib` belong in the `CHANGELOG.md` for that module.
-Loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-
-When your PR includes a user-facing change, add an entry below under the
-appropriate heading (create the heading if it does not yet exist). Within
-each heading content can be free-form. Feel free to include examples, links
-to docs, or any other relevant information.
-
-### Added            — new features
-### Changed          — changes in existing functionality
-### Deprecated       — soon-to-be-removed features
-### Breaking Changes — removed or backwards-incompatible features
-### Fixed            — notable bug fixes
-### Security         — notable security fixes
--->
-
 # Changelog
 
-## [Unreleased]
+## [1.53.0] - 2026-12-08
 
 ### Added
 
-- **Experimental**: `converter.StorageDriverStoreContext` and
-  `converter.StorageDriverSelectContext` have a `Namespace` field holding the
-  namespace of the client or worker performing the operation, so drivers and
-  selectors can partition by namespace even when there is no `Target`.
-- Added experimental `worker.GetSlotUsage`, which returns a snapshot of a worker's task slot usage.
-- Added experimental `worker.GetInfo`, which returns a snapshot of a worker's state, currently its task
-  slot usage.
+- **Experimental**: `temporalnexus` exposes `OnCompleteRequest`, its success and failure result types, and `OnCompleteResponse` for Nexus completion notifications.
+
+- Nexus workers decode marked System Nexus envelopes separately and use the configured data converter and codecs for embedded user values. Unrecognized envelope types produce retryable internal handler errors; other invalid envelopes produce bad-request handler errors.
+
+- **Experimental**: Added time skipping (v2) for workflows and schedules. A test can advance an execution's virtual clock instead of waiting out its timers, so an hour-long sleep or a week of scheduled runs completes in moments. Unlike the older Java test server (used by SDKs other than Go), each execution has its own virtual clock. See the [timeskipping](https://pkg.go.dev/go.temporal.io/sdk/timeskipping) package. Requires a Temporal Server with time skipping enabled, such as with `timeskipping.StartDevServer`.
+
+- **Experimental**: Added `temporalnexus.StartUpdateWithStartWorkflow` (also a `NexusClient` method on Go 1.27+), which backs a Nexus operation with update-with-start. It starts the workflow if needed and runs the update, propagating the operation's callback, links, and request ID so the operation completes asynchronously with the update result and retried Nexus tasks are deduplicated. Not supported in `TestWorkflowEnvironment`.
+
+- **Experimental**: Added `temporalnexus.NewDynamicTemporalOperation` and `temporalnexus.MustNewDynamicTemporalOperation` for one unnamed Nexus operation fallback per service. The `Start` callback and Nexus inbound interceptors receive input as `converter.RawValue`.
 
 ### Changed
 
-- `converter.NewZlibCodec` reuses zlib writers and readers across payloads instead of creating them
-  for every payload. A writer is about 1 MB of allocation, so encoding allocates far less, which
-  reduces garbage collection in workers that encode many payloads. The encoded output is unchanged.
+- **Experimental**: Workflow and Activity tasks that fail because of external storage now report the `EXTERNAL_STORAGE_FAILURE` cause, are counted with `failure_reason="ExternalStorageError"`, and fail with an application failure of type `ExternalStorageError`. A Workflow task that fails while retrieving its payloads is now counted in `temporal_workflow_task_execution_failed`.
 
-### Deprecated
+- **Experimental**: `temporalnexus.StartUpdateWorkflow` now fails with a non-retryable `NOT_IMPLEMENTED` handler error when the server is older than 1.32.0, instead of a retryable `INTERNAL` error that was retried until the operation timed out.
 
-### :boom: Breaking Changes
+- **Experimental**: Workers, clients, and the payload HTTP handler can now read external storage reference payloads that are encoded with the configured payload codecs and marked with `__temporal_external_storage_reference` metadata. A custom `DataConverter` must implement `converter.PayloadCodecProvider` for its codecs to apply to references. This release does not write them yet. A later release will, once workers have had time to upgrade.
+- **Experimental**: `converter.PayloadHTTPHandlerOptions` replaces `PreStorageCodecs` and `PostStorageCodecs` with a single `Codecs` list, applied the same way workers apply them.
+
+- **Experimental**: SDK validation errors for Nexus handler code (starting more than one async operation or sending more than one signal per invocation, calling signalWithStart without a workflow ID, or starting an activity with neither StartToCloseTimeout nor ScheduleToCloseTimeout) now return a retryable `INTERNAL` error instead of a non-retryable `BAD_REQUEST`, so retries can succeed after a fixed handler is deployed.
+
+- **Experimental**: A Nexus worker logs a warning when it cannot retrieve or store a payload in external storage. The worker also increments `temporal_nexus_task_execution_failed` with the failure reason `handler_error_INTERNAL`. The failure converter for the task failure now receives the `converter.NexusSerializationContext` of the operation.
 
 ### Fixed
 
@@ -49,8 +36,51 @@ to docs, or any other relevant information.
   copy decoded from the sent payload, as activity mocks do, so it matches on the decoded value: a
   value that does not survive the data converter unchanged, such as a `time.Time` with a monotonic
   clock reading, no longer matches an expected argument built from the original.
+- Session creation signals now use the worker client's data converter, interceptors, and context propagators instead of an internal client with default settings, so payload codecs such as encryption apply to them.  Data converters must be compatible between the Workflow Worker and the servicing Session Worker.  Additionally, any user that has implemented a bespoke encryption interceptor to cover this gap should remove it to prevent double-encryption.
 
-### Security
+- **Experimental**: The workflow run returned by an Update-with-Start operation now retrieves an externally stored workflow result, as runs from `Client.ExecuteWorkflow` already did.
+
+- `ScheduleHandle.Describe` and `ScheduleHandle.Update` now retrieve an externally stored schedule action summary and details instead of failing to decode them, and `ScheduleHandle.Update` sends unchanged externally stored action arguments, memo, summary, and details back as they were described rather than storing them again.
+
+- The workflow test environment no longer hashes the test executable when scheduling an activity, avoiding false deadlock errors (`TMPRL1101`) with large test binaries.
+
+- **Experimental**: External storage drivers and selectors now receive a `Target` for activity heartbeat details. A worker heartbeat targets the scheduling workflow, or the activity itself for a standalone activity; `Client.RecordActivityHeartbeatByID` does the same based on whether a workflow ID is given; `Client.RecordActivityHeartbeatWithOptions` targets the workflow when `WorkflowID` is set.
+- **Experimental**: `Client.CompleteActivity` no longer passes external storage drivers a workflow `Target` with empty IDs when given only a task token; the result has no `Target` unless `CompleteActivityOptions.WorkflowID` is set.
+
+- **Experimental**: `converter.StorageDriverRetrieveContext.Context` is now cancelled with the caller's context and carries its deadline, so a slow driver no longer holds a client call past its deadline. The caller's context values are still withheld.
+- **Experimental**: When retrieving an externally stored update result fails because the caller's context was cancelled or timed out, `Client.UpdateWorkflow`, `Client.UpdateWithStartWorkflow` and `WorkflowUpdateHandle.Get` now return `WorkflowUpdateServiceTimeoutOrCanceledError`, the same as when the update RPC times out.
+
+- Worker shutdown no longer replaces activity results or failures (including non-retryable `SessionWorkerShutdown` failures) with a retryable `context canceled` error during outbound payload processing.
+
+## [1.52.0] - 2026-11-24
+
+### Added
+
+- Workflows can inspect cancellation causes with `workflow.Cause` and cancel local contexts with `workflow.WithCancelCause`. Reasons supplied through `client.CancelWorkflowWithOptions` or the new `workflow.RequestCancelExternalWorkflowWithOptions` are available as cancellation causes inside the target workflow. `Context.Err()` continues to return `workflow.ErrCanceled`. External- and child-workflow cancellation requests inherit the context's cause when no nonempty reason is supplied.
+- `internalbindings.WorkflowEnvironment` exposes `GetCancellationReason` and reason parameters on child- and external-workflow cancellation requests for SDKs built on top of the Go SDK.
+
+- **Experimental**: `converter.StorageDriverStoreContext` and `converter.StorageDriverSelectContext` have a `Namespace` field holding the namespace of the client or worker performing the operation, so drivers and selectors can partition by namespace even when there is no `Target`.
+- **Experimental**: Added `worker.GetInfo`, which returns a snapshot of a worker's state, currently its task slot usage.
+
+### Changed
+
+- Reduced gRPC interceptor allocations when the effective metrics handler is a no-op.
+- `converter.NewZlibCodec` reuses zlib writers and readers across payloads instead of creating them for every payload. A writer is about 1 MB of allocation, so encoding allocates far less, which reduces garbage collection in workers that encode many payloads. The encoded output is unchanged.
+
+- Removed an allocation when resolving workflow and activity function names.
+
+- Reduced allocations when converting batches of values to payloads.
+
+### Fixed
+
+- Retry transient Temporal CLI download failures when starting a dev server with `testsuite.StartDevServer`.
+
+- Marked `workflow.SignalWithStart` as experimental.
+- `client.Options.SdkName` and `client.Options.SdkVersion` now also apply to the SDK metadata of workflow task completions, not only to worker heartbeats.
+- Workers no longer advertise a worker control task queue unless worker heartbeats and commands are supported and the shared namespace command poller is running.
+- Workers let the server complete outstanding worker-command polls on namespaces that support graceful poll shutdown.
+
+- Fixed session-worker updates overwriting ordinary activity-worker gauges and distorting worker heartbeats. Session metrics are exported under the task queues they poll, and the activity heartbeat reports only the ordinary activity worker.
 
 ## [1.51.0] - 2026-11-10
 
