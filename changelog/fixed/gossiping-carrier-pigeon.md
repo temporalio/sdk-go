@@ -1,0 +1,3 @@
+Fixed a data race in `TestWorkflowEnvironment` when a workflow changes the data it passed to `SignalExternalWorkflow` before the `OnSignalExternalWorkflow` mock reads it.
+The `OnSignalExternalWorkflow` mock now matches on a copy of the signal arg decoded from the sent payload, as activity mocks do. The mock also passes this copy to its `Return` and `Run` functions. Thus a test that compares the arg by pointer can need an update. A test can also need an update if the data converter changes its expected value, for example a `time.Time` with a monotonic clock reading.
+If the signal arg for the mock does not decode, the workflow now fails with a `PanicError` and the mock is not called.

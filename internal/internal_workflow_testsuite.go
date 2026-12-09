@@ -2880,7 +2880,7 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	runID string,
 	signalName string,
 	input *commonpb.Payloads,
-	arg any,
+	argType reflect.Type,
 	argConverter converter.DataConverter,
 	header *commonpb.Header,
 	childWorkflowOnly bool,
@@ -2913,8 +2913,8 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	// target workflow is not child workflow, we need the mock. The mock needs to be called in a separate goroutinue
 	// so it can block and wait on the requested delay time (if configured). If we run it in main thread, and the mock
 	// configured to delay, it will block the main loop which stops the world.
+	sent := decodeSignalArg(argConverter, input, argType, signalName)
 	env.runningCount++
-	sent := decodeSignalArg(argConverter, input, arg)
 	go func() {
 		args := []any{namespace, workflowID, runID, signalName, sent}
 		// below call will panic if mock is not properly setup.
@@ -2935,17 +2935,18 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 
 // decodeSignalArg returns the signal argument decoded from a copy of its
 // payload with dc, the converter that encoded it, so the mock sees the data as
-// it was sent and shares no memory with the workflow. It returns arg itself
-// when arg is nil or the payload does not decode.
-func decodeSignalArg(dc converter.DataConverter, input *commonpb.Payloads, arg any) any {
-	if arg == nil {
+// it was sent and shares no memory with the workflow. It returns nil when
+// argType is nil. It panics when the payload does not decode, as activity
+// mocks do, so the workflow fails and the mock is not called.
+func decodeSignalArg(dc converter.DataConverter, input *commonpb.Payloads, argType reflect.Type, signalName string) any {
+	if argType == nil {
 		return nil
 	}
 	// The byte slice converter puts the caller's slice in the payload as is.
 	input = proto.Clone(input).(*commonpb.Payloads)
-	valuePtr := reflect.New(reflect.TypeOf(arg))
+	valuePtr := reflect.New(argType)
 	if err := decodeArg(dc, input, valuePtr.Interface()); err != nil {
-		return arg
+		panic(fmt.Sprintf("Decode error: %v in signal %q with arg of type %v", err, signalName, argType))
 	}
 	return valuePtr.Elem().Interface()
 }

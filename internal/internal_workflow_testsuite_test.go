@@ -2956,9 +2956,25 @@ func (s *WorkflowTestSuiteUnitTest) Test_SignalExternalWorkflow_MockGetsArgAsSen
 	})
 
 	s.Run("payload that does not decode", func() {
-		sent := &signalExternalUndecodableArg{N: 1}
-		seen := sendAndCapture(nil, sent, func() {})
-		s.Same(sent, seen, "an arg that does not decode must reach the mock unchanged, as before")
+		oldLogger := s.GetLogger()
+		s.SetLogger(ilog.NewNopLogger()) // the workflow panic logs a stack trace
+		defer s.SetLogger(oldLogger)
+		var called atomic.Bool
+		env := s.NewTestWorkflowEnvironment()
+		env.OnSignalExternalWorkflow(mock.Anything, "target", "", "sig", mock.Anything).Return(
+			func(namespace, workflowID, runID, signalName string, arg any) error {
+				called.Store(true)
+				return nil
+			}).Maybe()
+		env.ExecuteWorkflow(func(ctx Context) error {
+			return SignalExternalWorkflow(ctx, "target", "", "sig", &signalExternalUndecodableArg{N: 1}).Get(ctx, nil)
+		})
+		s.True(env.IsWorkflowCompleted())
+		var panicErr *PanicError
+		s.Require().True(errors.As(env.GetWorkflowError(), &panicErr),
+			"a signal arg that does not decode must fail the workflow, got %v", env.GetWorkflowError())
+		s.Contains(panicErr.Error(), `signal "sig"`, "the failure does not name the signal")
+		s.False(called.Load(), "the mock got a signal arg that did not decode")
 	})
 }
 

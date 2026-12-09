@@ -443,7 +443,7 @@ func (wc *workflowEnvironmentImpl) SignalExternalWorkflow(
 	runID string,
 	signalName string,
 	input *commonpb.Payloads,
-	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ any,
+	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ reflect.Type,
 	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ converter.DataConverter,
 	header *commonpb.Header,
 	childWorkflowOnly bool,

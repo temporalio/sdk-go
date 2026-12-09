@@ -2018,7 +2018,7 @@ func signalExternalWorkflow(ctx Context, workflowID, runID, signalName string, a
 		runID,
 		signalName,
 		input,
-		arg,
+		reflect.TypeOf(arg),
 		dataConverter,
 		header,
 		childWorkflowOnly,

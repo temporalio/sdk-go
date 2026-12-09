@@ -29,13 +29,6 @@
 
 ### Fixed
 
-- Workers no longer advertise a worker control task queue unless worker heartbeats and commands
-  are supported and the shared namespace command poller is running.
-- Fixed a data race in `TestWorkflowEnvironment` when a workflow changes the data it passed to
-  `SignalExternalWorkflow` before the `OnSignalExternalWorkflow` mock reads it. The mock now gets a
-  copy decoded from the sent payload, as activity mocks do, so it matches on the decoded value: a
-  value that does not survive the data converter unchanged, such as a `time.Time` with a monotonic
-  clock reading, no longer matches an expected argument built from the original.
 - Session creation signals now use the worker client's data converter, interceptors, and context propagators instead of an internal client with default settings, so payload codecs such as encryption apply to them.  Data converters must be compatible between the Workflow Worker and the servicing Session Worker.  Additionally, any user that has implemented a bespoke encryption interceptor to cover this gap should remove it to prevent double-encryption.
 
 - **Experimental**: The workflow run returned by an Update-with-Start operation now retrieves an externally stored workflow result, as runs from `Client.ExecuteWorkflow` already did.
