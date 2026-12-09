@@ -133,7 +133,7 @@ type (
 		Duration time.Duration
 
 		// EnableFastForwardPropagation applies the fast-forward's target time to
-		// this workflow's children too. Must be non-zero.
+		// this workflow's children too. Needs a non-zero Duration.
 		EnableFastForwardPropagation bool
 	}
 

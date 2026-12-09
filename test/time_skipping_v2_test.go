@@ -1509,7 +1509,7 @@ func (s *TimeSkippingV2TestSuite) TestFastForwardPropagationRequiresDuration() {
 		cl.GetWorkflow(ctx, "wf-"+uuid.NewString(), ""),
 		timeskipping.FastForwardWorkflowOptions{EnableFastForwardPropagation: true})
 	s.Error(err)
-	s.Contains(err.Error(), "needs a Duration to set EnableFastForwardPropagation")
+	s.Contains(err.Error(), "needs a non-zero Duration to set EnableFastForwardPropagation")
 }
 
 func (s *TimeSkippingV2TestSuite) TestFastForwardPropagationIsStampedOnTheConfig() {
