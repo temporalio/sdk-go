@@ -8,11 +8,12 @@ import (
 )
 
 type nexusWorkerOptions struct {
-	executionParameters workerExecutionParameters
-	client              Client
-	workflowService     workflowservice.WorkflowServiceClient
-	handler             nexus.Handler
-	registry            *registry
+	executionParameters   workerExecutionParameters
+	sourceAwareOperations []NexusCompletionSourceOperation
+	client                Client
+	workflowService       workflowservice.WorkflowServiceClient
+	handler               nexus.Handler
+	registry              *registry
 }
 
 type nexusWorker struct {
@@ -33,23 +34,20 @@ func newNexusWorker(opts nexusWorkerOptions) (*nexusWorker, error) {
 	if _, ok := params.NexusTaskPollerBehavior.(*pollerBehaviorAutoscaling); ok {
 		pollerGroups = newPollerGroupManager(params.pollerGroupSnapshotStore)
 	}
-	poller := newNexusTaskPoller(
-		newNexusTaskHandler(
-			opts.handler,
-			opts.executionParameters.Identity,
-			opts.executionParameters.Namespace,
-			opts.executionParameters.TaskQueue,
-			opts.client,
-			opts.executionParameters.DataConverter,
-			opts.executionParameters.FailureConverter,
-			opts.executionParameters.Logger,
-			opts.executionParameters.MetricsHandler,
-			opts.registry,
-		),
-		opts.workflowService,
-		params,
-		pollerGroups,
+	taskHandler := newNexusTaskHandler(
+		opts.handler,
+		opts.executionParameters.Identity,
+		opts.executionParameters.Namespace,
+		opts.executionParameters.TaskQueue,
+		opts.client,
+		opts.executionParameters.DataConverter,
+		opts.executionParameters.FailureConverter,
+		opts.executionParameters.Logger,
+		opts.executionParameters.MetricsHandler,
+		opts.registry,
 	)
+	taskHandler.sourceAwareOperations = opts.sourceAwareOperations
+	poller := newNexusTaskPoller(taskHandler, opts.workflowService, params, pollerGroups)
 
 	bwo := baseWorkerOptions{
 		pollerRate:       defaultPollerRate,

@@ -41,12 +41,6 @@ type ActivitySerializationContext = commonconverter.ActivitySerializationContext
 // NOTE: Experimental
 type NexusSerializationContext = commonconverter.NexusSerializationContext
 
-// NexusCallbackSerializationContext identifies the caller-side handler for opaque
-// worker callback data. It is used symmetrically at registration and delivery.
-//
-// NOTE: Experimental
-type NexusCallbackSerializationContext = commonconverter.NexusCallbackSerializationContext
-
 // DataConverterWithSerializationContext is an optional interface that [DataConverter]
 // implementations can implement to receive serialization context.
 //

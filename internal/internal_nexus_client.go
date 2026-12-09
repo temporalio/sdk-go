@@ -64,16 +64,17 @@ type (
 		Summary string
 
 		// CompletionCallbacks dispatch to worker handlers in this client's namespace.
-		// Use only with Servers and worker queues enabled for callback-target encoding.
+		// The receiving worker determines how to decode the outcome.
 		CompletionCallbacks []ClientNexusCompletionCallback
 	}
 
 	// ClientNexusCompletionCallback configures a receiving worker callback.
 	ClientNexusCompletionCallback struct {
-		TaskQueue     string
-		Service       string
-		Operation     string
-		SourceContext any
+		TaskQueue string
+		Service   string
+		Operation string
+		// SourceContext is an optional payload encoded for the receiving callback.
+		SourceContext *commonpb.Payload
 	}
 
 	// ClientNexusClientOptions contains options for creating a NexusClient.
@@ -717,19 +718,10 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 			return nil, errors.New("worker callback task queue, service and operation are required")
 		}
 		target := &commonpb.Callback_NexusHandler{
-			TaskQueueName:           callback.TaskQueue,
-			Service:                 callback.Service,
-			Operation:               callback.Operation,
-			IncludeCompletionSource: true,
-		}
-		if callback.SourceContext != nil {
-			callbackConverter := converter.WithDataConverterSerializationContext(dataConverter, converter.NexusCallbackSerializationContext{
-				Namespace: w.client.namespace, Service: callback.Service, Operation: callback.Operation,
-			})
-			target.SourceContext, err = callbackConverter.ToPayload(callback.SourceContext)
-			if err != nil {
-				return nil, fmt.Errorf("encode worker callback source context: %w", err)
-			}
+			TaskQueueName: callback.TaskQueue,
+			Service:       callback.Service,
+			Operation:     callback.Operation,
+			SourceContext: callback.SourceContext,
 		}
 		callbacks = append(callbacks, &commonpb.Callback{Variant: &commonpb.Callback_NexusHandler_{NexusHandler: target}})
 	}

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1357,7 +1358,8 @@ func getActivityEnvironmentFromCtx(ctx context.Context) *activityEnvironment {
 // AggregatedWorker combines management of both workflowWorker and activityWorker worker lifecycle.
 type AggregatedWorker struct {
 	// Stored for creating a nexus worker on Start.
-	executionParams workerExecutionParameters
+	executionParams       workerExecutionParameters
+	sourceAwareOperations []NexusCompletionSourceOperation
 	// Memoized start function. Ensures start runs once and returns the same error when called multiple times.
 	memoizedStart func() error
 
@@ -1634,11 +1636,12 @@ func (aw *AggregatedWorker) start() error {
 			return fmt.Errorf("failed to create a nexus worker: %w", err)
 		}
 		aw.nexusWorker, err = newNexusWorker(nexusWorkerOptions{
-			executionParameters: aw.executionParams,
-			client:              aw.client,
-			workflowService:     aw.client.workflowService,
-			handler:             handler,
-			registry:            aw.registry,
+			executionParameters:   aw.executionParams,
+			sourceAwareOperations: aw.sourceAwareOperations,
+			client:                aw.client,
+			workflowService:       aw.client.workflowService,
+			handler:               handler,
+			registry:              aw.registry,
 		})
 		if err != nil {
 			return fmt.Errorf("failed to create a nexus worker: %w", err)
@@ -2816,6 +2819,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		stopDone:                     make(chan struct{}),
 		capabilities:                 &capabilities,
 		executionParams:              workerParams,
+		sourceAwareOperations:        slices.Clone(options.NexusCompletionSourceOperations),
 		workerInstanceKey:            workerInstanceKey,
 		plugins:                      plugins,
 		pluginRegistryOptions:        &pluginRegistryOptions,

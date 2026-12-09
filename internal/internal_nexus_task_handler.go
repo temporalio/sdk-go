@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -59,16 +60,17 @@ func getEffectiveTemporalFailureResponses(serverValue bool) bool {
 }
 
 type nexusTaskHandler struct {
-	nexusHandler     nexus.Handler
-	identity         string
-	namespace        string
-	taskQueueName    string
-	client           Client
-	dataConverter    converter.DataConverter
-	failureConverter converter.FailureConverter
-	logger           log.Logger
-	metricsHandler   metrics.Handler
-	registry         *registry
+	nexusHandler          nexus.Handler
+	identity              string
+	namespace             string
+	taskQueueName         string
+	client                Client
+	dataConverter         converter.DataConverter
+	failureConverter      converter.FailureConverter
+	logger                log.Logger
+	metricsHandler        metrics.Handler
+	registry              *registry
+	sourceAwareOperations []NexusCompletionSourceOperation
 }
 
 func newNexusTaskHandler(
@@ -220,12 +222,15 @@ func (h *nexusTaskHandler) handleStartOperation(
 		string(payload.GetMetadata()[apiproxy.SystemPayloadMetadataKey]) == "true" &&
 		string(payload.GetMetadata()[converter.MetadataMessageType]) == string((&notificationservice.OnCompleteRequest{}).ProtoReflect().Descriptor().FullName())
 	if isWorkerCallback {
+		sourceAware := slices.Contains(h.sourceAwareOperations, NexusCompletionSourceOperation{
+			Service: req.GetService(), Operation: req.GetOperation(),
+		})
 		inputConverter = commonconverter.WithSystemNexusTransferDataConverter(systemNexusDataConverter, func(transfer any) (converter.DataConverter, error) {
 			notification, ok := transfer.(*notificationservice.OnCompleteRequest)
 			if !ok {
 				return nil, errors.New("unexpected worker callback transfer type")
 			}
-			return callbackNotificationDataConverter(h.dataConverter, dataConverter, nctx, notification)
+			return callbackNotificationDataConverter(h.dataConverter, dataConverter, notification, sourceAware)
 		})
 	}
 	serializer := &payloadSerializer{
@@ -727,22 +732,20 @@ func (c callbackPayloadDataConverter) FromPayload(payload *common.Payload, value
 	return c.DataConverter.FromPayload(payload, value)
 }
 
-func callbackNotificationDataConverter(base, legacy converter.DataConverter, target *NexusOperationContext, notification *notificationservice.OnCompleteRequest) (converter.DataConverter, error) {
-	if notification.GetSource() == nil {
+func callbackNotificationDataConverter(base, legacy converter.DataConverter, notification *notificationservice.OnCompleteRequest, sourceAware bool) (converter.DataConverter, error) {
+	if !sourceAware {
 		return callbackPayloadDataConverter{DataConverter: legacy, source: notification.GetSourceContext(), caller: legacy}, nil
 	}
 	source := notification.GetSource().GetNexus()
 	if source.GetEndpoint() == "" || source.GetService() == "" || source.GetOperation() == "" {
-		return nil, errors.New("worker callback requires the original Nexus endpoint, service and operation")
+		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "worker callback requires the original Nexus endpoint, service and operation")
 	}
 	return callbackPayloadDataConverter{
 		DataConverter: converter.WithDataConverterSerializationContext(base, converter.NexusSerializationContext{
 			Endpoint: source.GetEndpoint(), Service: source.GetService(), Operation: source.GetOperation(),
 		}),
 		source: notification.GetSourceContext(),
-		caller: converter.WithDataConverterSerializationContext(base, converter.NexusCallbackSerializationContext{
-			Namespace: target.Namespace, Service: target.nexusSerializationContext.Service, Operation: target.nexusSerializationContext.Operation,
-		}),
+		caller: legacy,
 	}, nil
 }
 

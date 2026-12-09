@@ -232,6 +232,12 @@ type (
 	// Options is used to configure a worker instance.
 	Options = internal.WorkerOptions
 
+	// NexusCompletionSourceOperation identifies a worker callback configured in
+	// Options.NexusCompletionSourceOperations.
+	//
+	// NOTE: Experimental.
+	NexusCompletionSourceOperation = internal.NexusCompletionSourceOperation
+
 	// PollerBehavior is used to configure the behavior of the poller.
 	PollerBehavior = internal.PollerBehavior
 

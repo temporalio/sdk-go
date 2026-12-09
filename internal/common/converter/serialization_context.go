@@ -47,15 +47,6 @@ type NexusSerializationContext struct {
 
 func (NexusSerializationContext) isSerializationContext() {}
 
-// NexusCallbackSerializationContext identifies the receiving worker callback.
-type NexusCallbackSerializationContext struct {
-	Namespace string
-	Service   string
-	Operation string
-}
-
-func (NexusCallbackSerializationContext) isSerializationContext() {}
-
 // DataConverterWithSerializationContext is an optional interface that [DataConverter]
 // implementations can implement to receive serialization context.
 //

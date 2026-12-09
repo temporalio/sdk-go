@@ -1515,19 +1515,27 @@ func TestNexusOperationFailureEventsUseScheduledFailureConverter(t *testing.T) {
 
 func TestNexusWorkerCallbackNotificationCompletionSource(t *testing.T) {
 	dc := converter.GetDefaultDataConverter()
+	valid := &notificationservice.CompletionSource{Kind: &notificationservice.CompletionSource_Nexus{
+		Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint", Service: "service", Operation: "operation"},
+	}}
 	for _, tc := range []struct {
-		name      string
-		source    *notificationservice.CompletionSource
-		wantError string
+		name        string
+		source      *notificationservice.CompletionSource
+		sourceAware bool
+		wantError   string
 	}{
-		{"legacy", nil, ""},
-		{"empty descriptor", &notificationservice.CompletionSource{}, "requires the original Nexus endpoint"},
-		{"incomplete Nexus descriptor", &notificationservice.CompletionSource{Kind: &notificationservice.CompletionSource_Nexus{Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint"}}}, "requires the original Nexus endpoint"},
+		{"legacy", nil, false, ""},
+		{"legacy with descriptor", valid, false, ""},
+		{"source aware without descriptor", nil, true, "requires the original Nexus endpoint"},
+		{"source aware with incomplete descriptor", &notificationservice.CompletionSource{Kind: &notificationservice.CompletionSource_Nexus{
+			Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint"},
+		}}, true, "requires the original Nexus endpoint"},
+		{"source aware with descriptor", valid, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := callbackNotificationDataConverter(dc, dc, &NexusOperationContext{}, &notificationservice.OnCompleteRequest{
+			got, err := callbackNotificationDataConverter(dc, dc, &notificationservice.OnCompleteRequest{
 				Source: tc.source,
-			})
+			}, tc.sourceAware)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return

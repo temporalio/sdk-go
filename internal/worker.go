@@ -14,6 +14,11 @@ var (
 )
 
 type (
+	// NexusCompletionSourceOperation identifies a worker callback by its registered service and operation names.
+	NexusCompletionSourceOperation struct {
+		Service   string
+		Operation string
+	}
 	pollerBehaviorSimpleMaximum struct {
 		// maximumNumberOfPollers is the maximum number of pollers the worker is allowed to start.
 		maximumNumberOfPollers int
@@ -152,6 +157,13 @@ type (
 	//
 	// Exposed as: [go.temporal.io/sdk/worker.Options]
 	WorkerOptions struct {
+		// NexusCompletionSourceOperations selects worker callback handlers whose outcomes
+		// use the serialization context of the original Nexus operation. A notification
+		// to a selected handler must include that operation's completion source.
+		//
+		// NOTE: Experimental.
+		NexusCompletionSourceOperations []NexusCompletionSourceOperation
+
 		// Optional: To set the maximum concurrent activity executions this worker can have.
 		// The zero value of this uses the default value.
 		//
