@@ -216,7 +216,10 @@ func (ts *IntegrationTestSuite) TearDownTest() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
-	ts.startWorker()
+	ts.startWorker(func(opts *worker.Options) {
+		// A ~5 MiB completion can exceed the default deadlock-detection window on slow CI.
+		opts.DeadlockDetectionTimeout = 10 * time.Second
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
