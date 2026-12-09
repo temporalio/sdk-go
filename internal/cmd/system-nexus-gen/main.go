@@ -21,18 +21,18 @@ import (
 	"google.golang.org/protobuf/types/descriptorpb"
 )
 
+const workflowServiceWIT = "workflowservice/v1/workflow-service.wit"
+
 // options holds parsed command line flags
 type options struct {
-	check             bool
-	preserveBuildDir  bool
-	notificationsOnly bool
+	check            bool
+	preserveBuildDir bool
 }
 
 func newOptions(args []string) (options, error) {
 	var options options
 
 	flags := flag.NewFlagSet("system-nexus-gen", flag.ContinueOnError)
-	flags.BoolVar(&options.notificationsOnly, "notifications-only", false, "generate or check worker callback bindings only")
 	flags.BoolVar(&options.check, "check", false, "check bindings without modifying the output files")
 	flags.BoolVar(&options.preserveBuildDir, "preserve-build-dir", false, "preserve the build directory, even if the command succeeds")
 	if err := flags.Parse(args); err != nil {
@@ -186,39 +186,33 @@ func (a app) run() (err error) {
 		return fmt.Errorf("generating proto descriptors: %w", err)
 	}
 
-	wit := "workflowservice/v1/workflow-service.wit"
-	target := "workflow"
-	if a.options.notificationsOnly {
-		wit = "notificationservice/v1/notification-service.wit"
-		target = ""
-	}
-	if err := nexgen(nexgenOptions{
-		language:       "go",
-		inputs:         []string{filepath.Join(a.tmp.witDir(), filepath.FromSlash(wit)), a.tmp.witDepsDir()},
-		descriptors:    []string{a.tmp.descriptorsFile()},
-		supportPackage: "go.temporal.io/sdk/internal",
-		output:         a.tmp.generatedDir(),
-		systemNexus:    true,
-		format:         true,
-		target:         target,
-	}); err != nil {
-		return fmt.Errorf("nexgen %s: %w", wit, err)
+	for _, spec := range []struct{ wit, target string }{
+		{wit: workflowServiceWIT, target: "workflow"},
+		{wit: "notificationservice/v1/notification-service.wit"},
+	} {
+		if err := nexgen(nexgenOptions{
+			language:       "go",
+			inputs:         []string{filepath.Join(a.tmp.witDir(), filepath.FromSlash(spec.wit)), a.tmp.witDepsDir()},
+			descriptors:    []string{a.tmp.descriptorsFile()},
+			supportPackage: "go.temporal.io/sdk/internal",
+			output:         a.tmp.generatedDir(),
+			systemNexus:    true,
+			format:         true,
+			target:         spec.target,
+		}); err != nil {
+			return fmt.Errorf("nexgen %s: %w", spec.wit, err)
+		}
 	}
 
 	return a.updateGeneratedFiles()
 }
 
 func (a app) updateGeneratedFiles() error {
-	type binding struct{ generated, destination string }
-	files := []binding{
+	files := []struct{ generated, destination string }{
 		{"workflowservice.go", "internal/workflowservice.go"},
 		{"workflowservice_facade.go", "workflow/workflowservice.go"},
-	}
-	if a.options.notificationsOnly {
-		files = []binding{
-			{"notificationservice.go", "internal/notificationservice.go"},
-			{"notificationservice_facade.go", "temporalnexus/notificationservice.go"},
-		}
+		{"notificationservice.go", "internal/notificationservice.go"},
+		{"notificationservice_facade.go", "temporalnexus/notificationservice.go"},
 	}
 	for _, file := range files {
 		generatedFile := filepath.Join(a.tmp.generatedDir(), file.generated)
@@ -246,14 +240,25 @@ func (a app) updateGeneratedFiles() error {
 }
 
 func (a app) stageWitFiles() error {
-	err := os.CopyFS(a.tmp.witDir(), os.DirFS(a.api.witDir()))
-	if err != nil {
+	if err := os.CopyFS(a.tmp.witDir(), os.DirFS(a.api.witDir())); err != nil {
 		return fmt.Errorf("copying from api-go: %w", err)
+	}
+
+	// This SDK revision has no System Nexus storage-target hook. Omit the Go
+	// helper from the staged Workflow WIT until the SDK supports it.
+	workflowPath := filepath.Join(a.tmp.witDir(), filepath.FromSlash(workflowServiceWIT))
+	workflowWIT, err := os.ReadFile(workflowPath)
+	if err != nil {
+		return fmt.Errorf("reading staged Workflow WIT: %w", err)
+	}
+	workflowWIT = bytes.Replace(workflowWIT, []byte(` go="SignalWithStartWorkflowStorageTarget"`), nil, 1)
+	if err := os.WriteFile(workflowPath, workflowWIT, 0o644); err != nil {
+		return fmt.Errorf("writing staged Workflow WIT: %w", err)
 	}
 	return nil
 }
 
-// genProtoDescriptors generates a proto descriptor set for the workflowservice API.
+// genProtoDescriptors generates a proto descriptor set for the System Nexus APIs.
 // Equivalent to running protoc with --include_imports.
 func (a app) genProtoDescriptors() error {
 	outputFile := a.tmp.descriptorsFile()
