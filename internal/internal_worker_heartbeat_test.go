@@ -288,9 +288,21 @@ func TestWorkerCommandPollUsesWorkerCommandsQueue(t *testing.T) {
 }
 
 func TestWorkerCommandFailureDiagnostics(t *testing.T) {
-	t.Parallel()
+	t.Run("disabled", func(t *testing.T) {
+		t.Setenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS", "")
+		checkWorkerCommandFailureDiagnostics(t, false)
+	})
+	t.Run("enabled", func(t *testing.T) {
+		t.Setenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS", "true")
+		checkWorkerCommandFailureDiagnostics(t, true)
+	})
+}
+
+func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled bool) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		const queue = "temporal-sys/worker-commands/test-ns/grouping-key"
+		const metricsQueue = "temporal-sys-worker-commands"
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		handler := metrics.NewCapturingHandler()
@@ -371,7 +383,13 @@ func TestWorkerCommandFailureDiagnostics(t *testing.T) {
 		require.Regexp(t, "^WARN +Failed handling worker command task TaskQueue "+queue, lines[1])
 
 		counts := map[string]int64{}
+		workerCounts := map[string]int64{}
 		for _, counter := range handler.Counters() {
+			if counter.Tags[metrics.TaskQueueTagName] == metricsQueue {
+				require.Empty(t, counter.Tags[metrics.WorkerCommandsTagName])
+				workerCounts[counter.Name] += counter.Value()
+				continue
+			}
 			require.Equal(t, "true", counter.Tags[metrics.WorkerCommandsTagName])
 			require.Equal(t, metrics.NoneTagValue, counter.Tags[metrics.TaskQueueTagName])
 			counts[counter.Name] += counter.Value()
@@ -384,13 +402,37 @@ func TestWorkerCommandFailureDiagnostics(t *testing.T) {
 		require.EqualValues(t, 2, counts[metrics.TemporalRequestFailure+attemptSuffix])
 
 		timerNames := map[string]bool{}
+		var taskTimings int64
 		for _, timer := range handler.Timers() {
+			if timer.Name == metrics.NexusTaskExecutionLatency {
+				require.Equal(t, metricsQueue, timer.Tags[metrics.TaskQueueTagName])
+				require.Empty(t, timer.Tags[metrics.WorkerCommandsTagName])
+				taskTimings += timer.Count()
+				continue
+			}
 			require.Equal(t, "true", timer.Tags[metrics.WorkerCommandsTagName])
 			require.Equal(t, metrics.NoneTagValue, timer.Tags[metrics.TaskQueueTagName])
 			timerNames[timer.Name] = true
 		}
 		require.True(t, timerNames[metrics.TemporalLongRequestLatency])
 		require.True(t, timerNames[metrics.TemporalRequestLatency])
+
+		if workerMetricsEnabled {
+			require.Equal(t, map[string]int64{
+				metrics.WorkerStartCounter: 1,
+				metrics.PollerStartCounter: 1,
+			}, workerCounts)
+			require.EqualValues(t, 2, taskTimings)
+			require.Len(t, handler.Gauges(), 1)
+			pollers := handler.Gauges()[0]
+			require.Equal(t, metrics.NumPoller, pollers.Name)
+			require.Equal(t, metricsQueue, pollers.Tags[metrics.TaskQueueTagName])
+			require.Empty(t, pollers.Tags[metrics.WorkerCommandsTagName])
+		} else {
+			require.Empty(t, workerCounts)
+			require.Zero(t, taskTimings)
+			require.Empty(t, handler.Gauges())
+		}
 	})
 }
 
@@ -796,7 +838,7 @@ func TestWorkerCommandCancelActivity(t *testing.T) {
 				},
 			},
 		},
-	})
+	}, metrics.NopHandler)
 	if err != nil {
 		t.Fatal(err)
 	}
