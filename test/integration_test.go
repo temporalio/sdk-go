@@ -101,9 +101,14 @@ func TestIntegrationSuite(t *testing.T) {
 	suite.Run(t, new(IntegrationTestSuite))
 }
 
+func TestExecuteWorkflowWithoutClient(t *testing.T) {
+	ts := &IntegrationTestSuite{}
+	err := ts.executeWorkflow("missing-client", SimplestWorkflow, nil)
+	require.ErrorContains(t, err, "call ts.startWorker() or ts.startClient()")
+}
+
 func (ts *IntegrationTestSuite) SetupSuite() {
 	ts.Assertions = require.New(ts.T())
-	ts.activities = newActivities()
 	ts.workflows = &Workflows{}
 	err := ts.InitConfigAndNamespace()
 	if ts.client != nil {
@@ -140,17 +145,19 @@ func (ts *IntegrationTestSuite) TearDownSuite() {
 	}
 }
 
+// SetupTest resets the fixture. Tests call startWorker for the default fixture,
+// or use newWorker and startRegisteredWorker to add registrations before starting.
+// Tests that only need a client call startClient.
 func (ts *IntegrationTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	// Restore configuration changed by tests that temporarily disable caching.
 	worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)
-	// The previous test's cleanup can still reference the client after TearDownTest.
 	ts.client = nil
 	ts.worker = nil
 	ts.workerStopped = false
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
 	ts.metricsHandler = metrics.NewCapturingHandler()
-	ts.activities.clearInvoked()
+	ts.activities = newActivities()
 	ts.tracer = newTracingInterceptor()
 	ts.inboundSignalInterceptor = newSignalInterceptor()
 }
@@ -171,6 +178,8 @@ func (ts *IntegrationTestSuite) startClient(configure ...ConfigureClientOptions)
 		}
 	})
 	ts.NoError(err)
+	// Later cleanups can use the client before it closes.
+	ts.T().Cleanup(c.Close)
 	ts.client = c
 	ts.activities.client = c
 }
@@ -207,16 +216,10 @@ func (ts *IntegrationTestSuite) TearDownTest() {
 		ts.worker.Stop()
 		ts.workerStopped = true
 	}
-	if ts.client != nil {
-		ts.client.Close()
-	}
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
-	ts.startWorker(func(opts *worker.Options) {
-		// A ~5 MiB completion can exceed the default deadlock-detection window on slow CI.
-		opts.DeadlockDetectionTimeout = 10 * time.Second
-	})
+	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -8661,6 +8664,10 @@ func (ts *IntegrationTestSuite) executeWorkflowWithOption(
 func (ts *IntegrationTestSuite) executeWorkflowWithContextAndOption(
 	ctx context.Context, options client.StartWorkflowOptions, wfFunc any, retValPtr any, args ...any,
 ) error {
+	if ts.client == nil {
+		return errors.New("integration test client is nil: call ts.startWorker() or ts.startClient() before executing a workflow")
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx, options, wfFunc, args...)
