@@ -82,8 +82,7 @@ func (w *worktree) commitRelease(modules []pure.VersionedModule) error {
 	if err != nil {
 		return fmt.Errorf("stage release files: %w", err)
 	}
-	gitArgs := []string{"commit", "-m", pure.ReleaseCommitMessage(modules, w.eff.today())}
-	_, err = w.eff.runCommand(w.worktreeRoot, "git", gitArgs...)
+	_, err = w.eff.runCommand(w.worktreeRoot, "git", "commit", "-m", pure.ReleasePRTitle(modules))
 	if err != nil {
 		return fmt.Errorf("commit release files: %w", err)
 	}
@@ -99,13 +98,21 @@ func (w *worktree) pushBranch() error {
 }
 
 func (w *worktree) openDraftPR(modules []pure.VersionedModule) (string, error) {
-	title, body, _ := strings.Cut(pure.ReleaseCommitMessage(modules, w.eff.today()), "\n\n")
+	var entries []string
+	for _, module := range modules {
+		entries = append(entries, fmt.Sprintf("- %s v%s", module.Module.DisplayName(), module.Version))
+	}
+	body := fmt.Sprintf("Prepare release files for:\n\n%s\n\n"+
+		"## Checklist\n\n"+
+		"- [ ] Validate the release before marking this PR ready: `go run ./internal/cmd/publisher vet origin/%s %s`.\n"+
+		"- [x] Update module changelogs.",
+		strings.Join(entries, "\n"), w.branch, pure.FormatVersionedModules(modules))
 	args := []string{"pr", "create", "--draft",
 		"--base", "main",
 		"--head", w.branch,
 		"--label", "skip-changelog",
 		"--label", "release",
-		"--title", title,
+		"--title", pure.ReleasePRTitle(modules),
 		"--body", body}
 	if err := w.createLabel("release", "Run release CI"); err != nil {
 		return "", err
