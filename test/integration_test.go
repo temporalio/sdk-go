@@ -70,11 +70,10 @@ func init() {
 }
 
 const (
-	ctxTimeout                    = 30 * time.Second
-	namespaceCacheRefreshInterval = 20 * time.Second
-	testContextKey1               = "test-context-key1"
-	testContextKey2               = "test-context-key2"
-	testContextKey3               = "test-context-key3"
+	ctxTimeout      = 30 * time.Second
+	testContextKey1 = "test-context-key1"
+	testContextKey2 = "test-context-key2"
+	testContextKey3 = "test-context-key3"
 )
 
 type IntegrationTestSuite struct {
@@ -107,12 +106,7 @@ func TestExecuteWorkflowWithoutClient(t *testing.T) {
 func (ts *IntegrationTestSuite) SetupSuite() {
 	ts.Assertions = require.New(ts.T())
 	ts.workflows = &Workflows{}
-	err := ts.InitConfigAndNamespace()
-	if ts.client != nil {
-		ts.client.Close()
-		ts.client = nil
-	}
-	ts.NoError(err)
+	ts.NoError(ts.InitConfigAndNamespace())
 }
 
 func (ts *IntegrationTestSuite) TearDownSuite() {
