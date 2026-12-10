@@ -1,0 +1,1 @@
+**Experimental**: An interrupted fast-forward is reported as a `timeskipping.FastForwardInterruptedError` when the server signals it with the new `FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE` result, matching the existing behavior detected by polling.
