@@ -436,7 +436,8 @@ func (eh *history) hasMoreEvents() bool {
 }
 
 func (eh *history) getMoreEvents() (*historypb.History, error) {
-	return eh.workflowTask.historyIterator.GetNextPage()
+	page, err := eh.workflowTask.historyIterator.GetNextPage()
+	return page, unwrapHistoryPayloadError(err)
 }
 
 func (eh *history) verifyAllEventsProcessed() error {
@@ -1596,7 +1597,7 @@ func (w *workflowExecutionContextImpl) ResetIfStale(task *workflowservice.PollWo
 			tagPreviousStartedEventID, task.GetPreviousStartedEventId(),
 		)
 		w.clearState()
-		return w.resetStateIfDestroyed(task, historyIterator)
+		return unwrapHistoryPayloadError(w.resetStateIfDestroyed(task, historyIterator))
 	}
 	return nil
 }
