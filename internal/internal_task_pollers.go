@@ -593,9 +593,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	var taskErr error
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
-		// A sticky cache miss retrieves the first history page here.
-		if errors.As(err, new(*extstore.ExternalStorageError)) {
-			wtp.handleInboundVisitorError(task.task, err)
+		// A sticky cache miss, or a cached context that was destroyed, fetches the
+		// first history page here.
+		var payloadErr *historyPayloadError
+		if errors.As(err, &payloadErr) {
+			wtp.handleInboundVisitorError(task.task, payloadErr.err)
 			return nil
 		}
 		return err
@@ -1818,9 +1820,28 @@ func (r *retrievingHistoryIterator) GetNextPage() (*historypb.History, error) {
 		visitor = newWorkflowTaskInboundVisitor(r.inboundVisitor, r.dataConverter, r.referenceContexts)
 	}
 	if err := visitProtoPayloads(context.Background(), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
-		return nil, err
+		return nil, &historyPayloadError{err: err}
 	}
 	return history, nil
+}
+
+// historyPayloadError is returned by retrievingHistoryIterator when visiting the
+// payloads of a fetched page fails, so the poller can fail the task right away.
+// Callers that report the error unwrap it first, because the failure converter
+// names a failure after the outermost error type.
+type historyPayloadError struct{ err error }
+
+func (e *historyPayloadError) Error() string { return e.err.Error() }
+
+func (e *historyPayloadError) Unwrap() error { return e.err }
+
+// unwrapHistoryPayloadError returns the error a historyPayloadError wraps, or err
+// itself.
+func unwrapHistoryPayloadError(err error) error {
+	if e, ok := err.(*historyPayloadError); ok {
+		return e.err
+	}
+	return err
 }
 
 func useReferenceContexts(historyIterator HistoryIterator, contexts *workflowReferenceContexts) {

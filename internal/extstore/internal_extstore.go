@@ -284,7 +284,11 @@ const metadataEncodingProtoJSON = "json/protobuf"
 // SDK versions. Retained solely for backward-compatible reads.
 const metadataEncodingStorageRefLegacy = "json/external-storage-reference"
 
-var errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+var (
+	errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+	errReferenceNotDecoded  = errors.New("[TMPRL1106] Encountered an encoded external storage reference that could not be decoded. " +
+		"Check that the payload codec used to write it is configured")
+)
 
 // metadataReferenceMarker marks every storage reference payload, so a reference
 // can be recognized even after a codec has encoded it.
