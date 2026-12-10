@@ -654,6 +654,9 @@ var systemnexus_nexusOperationRegistry = map[SystemNexusRegistryKey]SystemNexusR
 		SerializationContext: func(request any) converter.SerializationContext {
 			return SignalWithStartWorkflowSerializationContext(request.(systemnexus_signalWithStartWorkflowRequest))
 		},
+		StorageTarget: func(request any) converter.StorageDriverWorkflowInfo {
+			return SignalWithStartWorkflowStorageTarget(request.(systemnexus_signalWithStartWorkflowRequest))
+		},
 	},
 }
 
