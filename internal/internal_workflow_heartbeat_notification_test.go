@@ -230,6 +230,7 @@ func TestWorkflowHeartbeatNotificationAvailability(t *testing.T) {
 						require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, request.TaskQueue.Kind)
 					}
 					require.Equal(t, available, request.GetCapabilities().GetSupportsWorkflowHeartbeatNotification())
+					require.Equal(t, worker.executionParams.namespaceWorker.controlTaskQueue(), request.WorkerControlTaskQueue)
 				}
 				client.eagerDispatcher.registerWorker(worker.workflowWorker)
 				request := &workflowservice.StartWorkflowExecutionRequest{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}
@@ -305,19 +306,21 @@ func (s *TaskHandlersTestSuite) TestWorkflowHeartbeatNotificationQueries() {
 
 func (s *TaskHandlersTestSuite) TestWorkflowHeartbeatNotificationSafeYield() {
 	for _, scenario := range []struct {
-		name           string
-		localActivity  bool
-		readyResult    bool
-		heartbeatError error
-		timedHeartbeat bool
-		stopWorker     bool
-		panicWorkflow  bool
+		name             string
+		localActivity    bool
+		readyResult      bool
+		heartbeatError   error
+		timedHeartbeat   bool
+		timedReplacement bool
+		stopWorker       bool
+		panicWorkflow    bool
 	}{
 		{name: "normal completion"},
 		{name: "pending local activity", localActivity: true},
 		{name: "WHN before ready local activity result", localActivity: true, readyResult: true},
 		{name: "heartbeat failure", localActivity: true, heartbeatError: errors.New("heartbeat failed")},
 		{name: "timed fallback", localActivity: true, timedHeartbeat: true},
+		{name: "WHN followed by timed replacement heartbeat", localActivity: true, timedReplacement: true},
 		{name: "worker shutdown", localActivity: true, stopWorker: true},
 		{name: "workflow panic", panicWorkflow: true},
 	} {
@@ -364,6 +367,7 @@ func (s *TaskHandlersTestSuite) TestWorkflowHeartbeatNotificationSafeYield() {
 				}, 0, "WHNSafeYield"), laResultCh: make(chan *localActivityResult)}
 				task.task.TaskToken = []byte("executing")
 				task.task.WorkflowExecution = execution
+				task.task.StartedEventId = 3
 				wfctx, err := handler.GetOrCreateWorkflowContext(task.task, nil)
 				require.NoError(t, err)
 				done := make(chan struct{})
@@ -372,17 +376,31 @@ func (s *TaskHandlersTestSuite) TestWorkflowHeartbeatNotificationSafeYield() {
 				heartbeats := 0
 				go func() {
 					defer close(done)
+					defer func() { wfctx.Unlock(taskErr) }()
 					result, taskErr = handler.ProcessWorkflowTask(task, wfctx, func(completion *workflowTaskCompletion, start time.Time) (*workflowTask, error) {
 						heartbeats++
-						if scenario.timedHeartbeat {
+						timedHeartbeat := scenario.timedHeartbeat || (scenario.timedReplacement && heartbeats == 2)
+						if timedHeartbeat {
 							require.Equal(t, 8*time.Second, time.Since(start))
 						} else {
 							require.Less(t, time.Since(start), 8*time.Second)
 						}
-						require.True(t, completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest).ForceCreateNewWorkflowTask)
+						request := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+						require.True(t, request.ForceCreateNewWorkflowTask)
+						require.Equal(t, !timedHeartbeat, request.NotificationTriggeredHeartbeat)
+						if scenario.timedReplacement && heartbeats == 1 {
+							next := &workflowTask{task: createWorkflowTaskWithQueries([]*historypb.HistoryEvent{
+								createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+								createTestEventWorkflowTaskScheduled(5, &historypb.WorkflowTaskScheduledEventAttributes{}),
+								createTestEventWorkflowTaskStarted(6),
+							}, 3, "WHNSafeYield", nil, false), laResultCh: task.laResultCh}
+							next.task.WorkflowExecution = execution
+							next.task.TaskToken = []byte("replacement")
+							next.task.StartedEventId = 6
+							return next, nil
+						}
 						return nil, scenario.heartbeatError
 					})
-					wfctx.Unlock(taskErr)
 				}()
 				<-started
 				if scenario.readyResult {
@@ -410,12 +428,17 @@ func (s *TaskHandlersTestSuite) TestWorkflowHeartbeatNotificationSafeYield() {
 					if scenario.stopWorker {
 						require.Zero(t, heartbeats)
 					} else {
-						require.Equal(t, 1, heartbeats)
+						expectedHeartbeats := 1
+						if scenario.timedReplacement {
+							expectedHeartbeats++
+						}
+						require.Equal(t, expectedHeartbeats, heartbeats)
 					}
 					require.Nil(t, result)
 				} else if !scenario.panicWorkflow {
 					require.Zero(t, heartbeats)
 					require.NotNil(t, result)
+					require.False(t, result.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest).NotificationTriggeredHeartbeat)
 				}
 				if scenario.heartbeatError != nil {
 					require.ErrorContains(t, taskErr, scenario.heartbeatError.Error())
@@ -803,9 +826,11 @@ func TestWorkflowHeartbeatNotificationRPC(t *testing.T) {
 				next.TaskToken, next.StartedEventId = []byte("next"), 7
 				next.WorkflowExecution = first.WorkflowExecution
 				start := time.Now()
+				var notificationTriggers []bool
 				gomock.InOrder(
 					service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
 						DoAndReturn(func(_ context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+							notificationTriggers = append(notificationTriggers, req.NotificationTriggeredHeartbeat)
 							require.Equal(t, first.TaskToken, req.TaskToken)
 							require.True(t, req.ForceCreateNewWorkflowTask)
 							require.True(t, req.ReturnNewWorkflowTask)
@@ -814,6 +839,7 @@ func TestWorkflowHeartbeatNotificationRPC(t *testing.T) {
 						}),
 					service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
 						DoAndReturn(func(_ context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+							notificationTriggers = append(notificationTriggers, req.NotificationTriggeredHeartbeat)
 							require.Equal(t, next.TaskToken, req.TaskToken)
 							require.False(t, req.ForceCreateNewWorkflowTask)
 							require.Equal(t, enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, req.Commands[len(req.Commands)-1].CommandType)
@@ -867,6 +893,7 @@ func TestWorkflowHeartbeatNotificationRPC(t *testing.T) {
 				close(finishActivity)
 				require.NoError(t, <-activityDone)
 				require.NoError(t, <-workflowDone)
+				require.Equal(t, []bool{true, false}, notificationTriggers)
 				require.Equal(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH, shared.workflowHeartbeatNotifications.notify(next.TaskToken, next.WorkflowExecution).GetOutcome())
 			})
 		})

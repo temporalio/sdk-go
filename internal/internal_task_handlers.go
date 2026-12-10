@@ -1019,6 +1019,7 @@ processWorkflowLoop:
 			for {
 				deadlineToTrigger := time.Duration(float32(ratioToForceCompleteWorkflowTaskComplete) * float32(workflowContext.workflowInfo.WorkflowTaskTimeout))
 				delayDuration := time.Until(startTime.Add(deadlineToTrigger))
+				notificationTriggeredHeartbeat := false
 
 			heartbeatLoop:
 				for {
@@ -1038,9 +1039,13 @@ processWorkflowLoop:
 							return
 						default:
 							unregisterHeartbeat()
+							completion := workflowContext.CompleteWorkflowTask(workflowTask, false)
+							if request, ok := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest); ok {
+								request.NotificationTriggeredHeartbeat = notificationTriggeredHeartbeat
+							}
 							// force complete, call the workflow task heartbeat function
 							workflowTask, err = heartbeatFunc(
-								workflowContext.CompleteWorkflowTask(workflowTask, false),
+								completion,
 								startTime,
 							)
 							if err != nil {
@@ -1058,6 +1063,7 @@ processWorkflowLoop:
 					// Prefer an already queued WHN over ready Local Activity results.
 					select {
 					case <-heartbeatNotification:
+						notificationTriggeredHeartbeat = true
 						delayDuration = 0
 						continue heartbeatLoop
 					default:
@@ -1070,6 +1076,7 @@ processWorkflowLoop:
 					select {
 					case <-heartbeatNotification:
 						// Reuse the timed heartbeat path for completion and shutdown handling.
+						notificationTriggeredHeartbeat = true
 						delayDuration = 0
 						continue heartbeatLoop
 

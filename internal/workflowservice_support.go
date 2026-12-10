@@ -29,6 +29,13 @@ func SignalWithStartWorkflowSerializationContext(request SignalWithStartWorkflow
 	}
 }
 
+func SignalWithStartWorkflowStorageTarget(request SignalWithStartWorkflowModelRequest) converter.StorageDriverWorkflowInfo {
+	return converter.StorageDriverWorkflowInfo{
+		Namespace:  request.GetNamespace(),
+		WorkflowID: request.GetID(),
+	}
+}
+
 // --- Duration (google.protobuf.Duration) ---
 
 func DurationToProto(_ converter.DataConverter, d *time.Duration) (*durationpb.Duration, error) {
