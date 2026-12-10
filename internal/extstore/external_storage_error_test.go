@@ -73,22 +73,24 @@ func TestVisitorFailuresAreExternalStorageErrors(t *testing.T) {
 			cause: errStorageNotConfigured,
 		},
 		{
-			name: "encode reference",
-			visit: func(t *testing.T) error {
-				_, err := visitPayloads(t.Context(), NewReferenceEncodingVisitor(codecProvider(failingCodec{err: driverErr})), []*commonpb.Payload{makeReference(t, 512)})
-				return err
-			},
-			cause: driverErr,
-		},
-		{
-			name: "decode reference",
+			name: "decode reference without storage configured",
 			visit: func(t *testing.T) error {
 				encoded, err := visitPayloads(t.Context(), NewReferenceEncodingVisitor(codecProvider(&wrapCodec{})), []*commonpb.Payload{makeReference(t, 512)})
 				require.NoError(t, err)
-				_, err = visitPayloads(t.Context(), NewReferenceDecodingVisitor(storageParams(t), codecProvider(failingCodec{err: driverErr})), encoded)
+				_, err = visitPayloads(t.Context(), NewReferenceDecodingVisitor(StorageParameters{}, codecProvider(&wrapCodec{})), encoded)
 				return err
 			},
-			cause: driverErr,
+			cause: errStorageNotConfigured,
+		},
+		{
+			name: "decode reference to a non-reference",
+			visit: func(t *testing.T) error {
+				encoded, err := visitPayloads(t.Context(), NewReferenceEncodingVisitor(codecProvider(&wrapCodec{})), []*commonpb.Payload{makeReference(t, 512)})
+				require.NoError(t, err)
+				_, err = visitPayloads(t.Context(), NewReferenceDecodingVisitor(storageParams(t), codecProvider(passthroughCodec{})), encoded)
+				return err
+			},
+			cause: errReferenceNotDecoded,
 		},
 	}
 	for _, tt := range tests {
@@ -97,6 +99,69 @@ func TestVisitorFailuresAreExternalStorageErrors(t *testing.T) {
 			var storageErr *ExternalStorageError
 			require.ErrorAs(t, err, &storageErr)
 			require.ErrorIs(t, err, tt.cause)
+		})
+	}
+}
+
+// duplicatingCodec returns two payloads for each one it is given.
+type duplicatingCodec struct{}
+
+func (duplicatingCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return append(payloads, payloads...), nil
+}
+
+func (duplicatingCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return append(payloads, payloads...), nil
+}
+
+func TestReferenceCodecFailuresAreNotExternalStorageErrors(t *testing.T) {
+	codecErr := errors.New("codec unavailable")
+	encodeWith := func(t *testing.T, codec ReferenceCodec) error {
+		_, err := visitPayloads(t.Context(), NewReferenceEncodingVisitor(codecProvider(codec)), []*commonpb.Payload{makeReference(t, 512)})
+		return err
+	}
+	decodeWith := func(t *testing.T, codec ReferenceCodec) error {
+		encoded, err := visitPayloads(t.Context(), NewReferenceEncodingVisitor(codecProvider(&wrapCodec{})), []*commonpb.Payload{makeReference(t, 512)})
+		require.NoError(t, err)
+		_, err = visitPayloads(t.Context(), NewReferenceDecodingVisitor(storageParams(t), codecProvider(codec)), encoded)
+		return err
+	}
+
+	tests := []struct {
+		name    string
+		visit   func(t *testing.T) error
+		wantErr func(t *testing.T, err error)
+	}{
+		{
+			name:    "encode",
+			visit:   func(t *testing.T) error { return encodeWith(t, failingCodec{err: codecErr}) },
+			wantErr: func(t *testing.T, err error) { require.ErrorIs(t, err, codecErr) },
+		},
+		{
+			name:    "decode",
+			visit:   func(t *testing.T) error { return decodeWith(t, failingCodec{err: codecErr}) },
+			wantErr: func(t *testing.T, err error) { require.ErrorIs(t, err, codecErr) },
+		},
+		{
+			name:  "encode returns the wrong number of payloads",
+			visit: func(t *testing.T) error { return encodeWith(t, duplicatingCodec{}) },
+			wantErr: func(t *testing.T, err error) {
+				require.ErrorContains(t, err, "received 2 payloads from codec, expected 1")
+			},
+		},
+		{
+			name:  "decode returns the wrong number of payloads",
+			visit: func(t *testing.T) error { return decodeWith(t, duplicatingCodec{}) },
+			wantErr: func(t *testing.T, err error) {
+				require.ErrorContains(t, err, "received 2 payloads from codec, expected 1")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.visit(t)
+			tt.wantErr(t, err)
+			require.False(t, errors.As(err, new(*ExternalStorageError)), "got %v", err)
 		})
 	}
 }
