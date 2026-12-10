@@ -3304,12 +3304,19 @@ func (wc *workflowEnvironmentInterceptor) prepareNexusOperationParams(ctx Contex
 	// - For ordinary nexus operations, the serialization context is used to
 	//   encode the top-level payload - the input to the nexus operation.
 	var sc converter.SerializationContext
+	var storageTarget *converter.StorageDriverWorkflowInfo
 	if endpoint == systemNexusEndpoint {
 		if info, ok := systemNexusRegistry[SystemNexusRegistryKey{
 			Service:   service,
 			Operation: operationName,
 		}]; ok {
-			sc = info.SerializationContext(input.Input)
+			if info.SerializationContext != nil {
+				sc = info.SerializationContext(input.Input)
+			}
+			if info.StorageTarget != nil {
+				target := info.StorageTarget(input.Input)
+				storageTarget = &target
+			}
 		}
 	} else {
 		sc = converter.NexusSerializationContext{
@@ -3331,7 +3338,6 @@ func (wc *workflowEnvironmentInterceptor) prepareNexusOperationParams(ctx Contex
 	if err != nil {
 		return ExecuteNexusOperationParams{}, err
 	}
-
 	if input.Options.CancellationType == NexusOperationCancellationTypeUnspecified {
 		input.Options.CancellationType = NexusOperationCancellationTypeWaitCompleted
 	}
@@ -3344,6 +3350,7 @@ func (wc *workflowEnvironmentInterceptor) prepareNexusOperationParams(ctx Contex
 		nexusHeader:      input.NexusHeader,
 		dataConverter:    dc,
 		failureConverter: fc,
+		storageTarget:    storageTarget,
 	}, nil
 }
 
