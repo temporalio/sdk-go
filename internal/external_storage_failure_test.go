@@ -25,7 +25,54 @@ import (
 	"go.temporal.io/sdk/internal/extstore"
 )
 
-var errStorageUnavailable = errors.New("storage unavailable")
+var (
+	errStorageUnavailable = errors.New("storage unavailable")
+	errCodecUnavailable   = errors.New("codec unavailable")
+)
+
+// unavailableCodec fails every encode and decode.
+type unavailableCodec struct{}
+
+func (unavailableCodec) Encode([]*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return nil, errCodecUnavailable
+}
+
+func (unavailableCodec) Decode([]*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return nil, errCodecUnavailable
+}
+
+func unavailableReferenceCodec(context.Context) extstore.ReferenceCodec { return unavailableCodec{} }
+
+// failingHistory returns an iterator whose first page holds an encoded reference
+// that dc decodes and storage retrieves.
+func failingHistory(t *testing.T, dc converter.DataConverter) *retrievingHistoryIterator {
+	t.Helper()
+	page := &historypb.History{Events: []*historypb.HistoryEvent{{
+		EventId:   1,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+			WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t, passThroughCodec{})}},
+			},
+		},
+	}}}
+	return &retrievingHistoryIterator{
+		inner: MockHistoryIterator{
+			ResetImpl:       func() {},
+			GetNextPageImpl: func() (*historypb.History, error) { return page, nil },
+		},
+		inboundVisitor: newInboundPayloadVisitor(dc, unavailableStorageParams(t)),
+		storageParams:  unavailableStorageParams(t),
+		dataConverter:  dc,
+	}
+}
+
+func plainReference(t *testing.T) *commonpb.Payload {
+	t.Helper()
+	reference := encodedReference(t, passThroughCodec{})
+	delete(reference.Metadata, "__temporal_external_storage_reference")
+	return reference
+}
 
 // unavailableStorageDriver fails every store and retrieve.
 type unavailableStorageDriver struct{}
@@ -63,7 +110,10 @@ func externalStorageFailure(t *testing.T) error {
 func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 	tests := []struct {
 		name string
-		run  func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse)
+		// codecFailure is set when the codec fails on a reference, which fails the
+		// task like a codec failing on any other payload.
+		codecFailure bool
+		run          func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse)
 	}{
 		{
 			name: "task retrieve",
@@ -86,11 +136,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 				task.History = &historypb.History{Events: []*historypb.HistoryEvent{
 					{EventId: 5, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
 				}}
-				storageErr := externalStorageFailure(t)
-				history := MockHistoryIterator{
-					ResetImpl:       func() {},
-					GetNextPageImpl: func() (*historypb.History, error) { return nil, storageErr },
-				}
+				history := failingHistory(t, converter.GetDefaultDataConverter())
 				require.NoError(t, poller.processWorkflowTask(&workflowTask{task: task, historyIterator: history}))
 			},
 		},
@@ -116,6 +162,42 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 						WorkflowType:      WorkflowType{Name: "workflow-type"},
 					})
 				require.NoError(t, err)
+			},
+		},
+		{
+			name:         "completion reference encode",
+			codecFailure: true,
+			run: func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse) {
+				poller.outboundPayloadVisitor = extstore.NewReferenceEncodingVisitor(unavailableReferenceCodec)
+				completion := &workflowTaskCompletion{rawRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken: task.TaskToken,
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+						Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+							CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+								Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{plainReference(t)}},
+							},
+						},
+					}},
+				}}
+				_, err := poller.RespondTaskCompletedWithMetrics(completion, nil, task, time.Now(),
+					&workflowTaskStorageMetrics{}, &WorkflowInfo{
+						Namespace:         "test-namespace",
+						WorkflowExecution: WorkflowExecution{ID: "workflow-id", RunID: "run-id"},
+						WorkflowType:      WorkflowType{Name: "workflow-type"},
+					})
+				require.NoError(t, err)
+			},
+		},
+		{
+			name:         "sticky cache miss history reference decode",
+			codecFailure: true,
+			run: func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse) {
+				task.History = &historypb.History{Events: []*historypb.HistoryEvent{
+					{EventId: 5, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
+				}}
+				history := failingHistory(t, converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), unavailableCodec{}))
+				require.NoError(t, poller.processWorkflowTask(&workflowTask{task: task, historyIterator: history}))
 			},
 		},
 	}
@@ -147,14 +229,22 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 
 			tc.run(t, poller, task)
 
+			wantCause := enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+			wantReason := metrics.FailureReasonExternalStorageError
+			wantErr := errStorageUnavailable
+			if tc.codecFailure {
+				wantCause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE
+				wantReason = metrics.FailureReasonWorkflowError
+				wantErr = errCodecUnavailable
+			}
 			require.NotNil(t, sent)
-			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, sent.Cause)
-			require.Equal(t, "ExternalStorageError", sent.Failure.GetApplicationFailureInfo().GetType())
-			require.Contains(t, sent.Failure.GetMessage(), errStorageUnavailable.Error())
+			require.Equal(t, wantCause, sent.Cause)
+			require.Equal(t, !tc.codecFailure, sent.Failure.GetApplicationFailureInfo().GetType() == "ExternalStorageError")
+			require.Contains(t, sent.Failure.GetMessage(), wantErr.Error())
 			var failures int64
 			for _, counter := range metricsHandler.Counters() {
 				if counter.Name == metrics.WorkflowTaskExecutionFailureCounter {
-					require.Equal(t, metrics.FailureReasonExternalStorageError, counter.Tags[metrics.FailureReasonTagName])
+					require.Equal(t, wantReason, counter.Tags[metrics.FailureReasonTagName])
 					failures += counter.Value()
 				}
 			}
@@ -171,9 +261,10 @@ func (t *TaskHandlersTestSuite) TestActivityStorageFailuresAreReportedAsStorageF
 	)
 
 	tests := []struct {
-		name      string
-		configure func(*workerExecutionParameters)
-		input     *commonpb.Payloads
+		name         string
+		codecFailure bool
+		configure    func(*workerExecutionParameters)
+		input        *commonpb.Payloads
 	}{
 		{
 			name:      "input retrieve",
@@ -185,6 +276,15 @@ func (t *TaskHandlersTestSuite) TestActivityStorageFailuresAreReportedAsStorageF
 			configure: func(wep *workerExecutionParameters) {
 				wep.outboundPayloadVisitor = extstore.NewExternalStorageVisitor(unavailableStorageParams(t.T()))
 			},
+		},
+		{
+			name:         "input reference decode",
+			codecFailure: true,
+			configure: func(wep *workerExecutionParameters) {
+				wep.DataConverter = converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), unavailableCodec{})
+				wep.storageParams = unavailableStorageParams(t.T())
+			},
+			input: &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t.T(), passThroughCodec{})}},
 		},
 	}
 	for _, tc := range tests {
@@ -211,9 +311,16 @@ func (t *TaskHandlersTestSuite) TestActivityStorageFailuresAreReportedAsStorageF
 			})
 
 			t.NoError(err)
-			t.ErrorAs(res.failureErr, new(*extstore.ExternalStorageError))
 			failed, ok := res.response.(*workflowservice.RespondActivityTaskFailedRequest)
 			t.Require().True(ok, "got %T", res.response)
+			if tc.codecFailure {
+				t.ErrorIs(res.failureErr, errCodecUnavailable)
+				t.False(errors.As(res.failureErr, new(*extstore.ExternalStorageError)))
+				t.Equal(enumspb.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED, failed.Cause)
+				t.NotEqual("ExternalStorageError", failed.Failure.GetApplicationFailureInfo().GetType())
+				return
+			}
+			t.ErrorAs(res.failureErr, new(*extstore.ExternalStorageError))
 			t.Equal(enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, failed.Cause)
 			t.Equal("ExternalStorageError", failed.Failure.GetApplicationFailureInfo().GetType())
 		})
@@ -249,4 +356,34 @@ func TestHeartbeatStorageFailureIsReportedAndCounted(t *testing.T) {
 		}
 	}
 	require.Equal(t, int64(1), failures)
+}
+
+// Later pages and stale cached contexts fail the task through the task's
+// completion, which names the failure after the error it reports.
+func (t *TaskHandlersTestSuite) TestHistoryPayloadErrorsAreUnwrappedInsideTheTask() {
+	dc := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), unavailableCodec{})
+
+	t.Run("later page", func() {
+		eh := &history{workflowTask: &workflowTask{historyIterator: failingHistory(t.T(), dc)}}
+		_, err := eh.getMoreEvents()
+		t.Require().Error(err)
+		t.ErrorIs(err, errCodecUnavailable)
+		t.False(errors.As(err, new(*historyPayloadError)))
+	})
+
+	t.Run("stale cached context", func() {
+		wth := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, t.registry).(*workflowTaskHandlerImpl)
+		w := &workflowExecutionContextImpl{
+			wth:                    wth,
+			workflowInfo:           &WorkflowInfo{WorkflowType: WorkflowType{Name: "workflow-type"}},
+			previousStartedEventID: 3,
+		}
+		task := &workflowservice.PollWorkflowTaskQueueResponse{History: &historypb.History{Events: []*historypb.HistoryEvent{
+			{EventId: 9, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
+		}}}
+		err := w.ResetIfStale(task, failingHistory(t.T(), dc))
+		t.Require().Error(err)
+		t.ErrorIs(err, errCodecUnavailable)
+		t.False(errors.As(err, new(*historyPayloadError)))
+	})
 }
