@@ -55,12 +55,6 @@ func newHeartbeatManager(client *WorkflowClient, interval time.Duration, logger 
 	}
 }
 
-func (m *heartbeatManager) sharedNamespaceWorkerFor(namespace string) *sharedNamespaceWorker {
-	m.workersMutex.Lock()
-	defer m.workersMutex.Unlock()
-	return m.sharedNamespaceWorkerForLocked(namespace)
-}
-
 func (m *heartbeatManager) sharedNamespaceWorkerForLocked(namespace string) *sharedNamespaceWorker {
 	hw := m.workers[namespace]
 	if hw != nil {
@@ -81,7 +75,7 @@ func (m *heartbeatManager) sharedNamespaceWorkerForLocked(namespace string) *sha
 		workerCtxCancel:               workerCtxCancel,
 		callbacks:                     make(map[string]func() *workerpb.WorkerHeartbeat),
 		heartbeatSuccessCallbacks:     make(map[string]func()),
-		activityCancellationCallbacks: newActivityCancellationCallbacks(),
+		activityCancellationCallbacks: make(map[string]*activityCancellationCallbacks),
 		workerControlTaskQueue:        controlTaskQueue,
 		workerInstanceKey:             uuid.NewString(),
 		metricsHandler:                metricsHandler,
@@ -119,6 +113,9 @@ func (m *heartbeatManager) registerWorker(
 	hw.callbacksMutex.Lock()
 	hw.callbacks[worker.workerInstanceKey] = worker.heartbeatCallback
 	hw.heartbeatSuccessCallbacks[worker.workerInstanceKey] = worker.heartbeatSuccess
+	if cancellations := worker.executionParams.activityCancellationCallbacks; cancellations != nil {
+		hw.activityCancellationCallbacks[worker.workerInstanceKey] = cancellations
+	}
 	hw.callbacksMutex.Unlock()
 
 	if hw.started.CompareAndSwap(false, true) {
@@ -130,28 +127,46 @@ func (m *heartbeatManager) registerWorker(
 	return nil
 }
 
-// unregisterWorker removes a worker's heartbeat callback. If no callbacks remain for the namespace,
+// unregisterWorker removes a worker's callbacks. If no callbacks remain for the namespace,
 // the shared heartbeat worker is stopped.
 func (m *heartbeatManager) unregisterWorker(worker *AggregatedWorker) {
 	m.workersMutex.Lock()
-	defer m.workersMutex.Unlock()
-
 	namespace := worker.executionParams.Namespace
 	hw, ok := m.workers[namespace]
 	if !ok {
+		m.workersMutex.Unlock()
 		return
 	}
 
 	hw.callbacksMutex.Lock()
 	delete(hw.callbacks, worker.workerInstanceKey)
 	delete(hw.heartbeatSuccessCallbacks, worker.workerInstanceKey)
+	delete(hw.activityCancellationCallbacks, worker.workerInstanceKey)
 	remaining := len(hw.callbacks)
 	hw.callbacksMutex.Unlock()
 
 	if remaining == 0 {
-		hw.stop()
 		delete(m.workers, namespace)
 	}
+	m.workersMutex.Unlock()
+
+	// Stopping can wait on the ShutdownWorker RPC, so keep it outside workersMutex
+	// to avoid blocking pollers that look up the control task queue.
+	if remaining == 0 {
+		hw.stop()
+	}
+}
+
+// controlTaskQueue returns the worker control task queue that polls and task completions
+// on the namespace should advertise, or "" if no command poller is running.
+func (m *heartbeatManager) controlTaskQueue(namespace string) string {
+	if m == nil {
+		return ""
+	}
+	m.workersMutex.Lock()
+	hw := m.workers[namespace]
+	m.workersMutex.Unlock()
+	return hw.controlTaskQueue()
 }
 
 // sharedNamespaceWorker handles heartbeating for all workers in a specific namespace for a specific client.
@@ -172,7 +187,9 @@ type sharedNamespaceWorker struct {
 	// included the corresponding worker. Guarded by callbacksMutex.
 	heartbeatSuccessCallbacks map[string]func() // workerInstanceKey -> callback
 
-	activityCancellationCallbacks *activityCancellationCallbacks
+	// activityCancellationCallbacks holds each registered worker's running activities.
+	// Guarded by callbacksMutex.
+	activityCancellationCallbacks map[string]*activityCancellationCallbacks // workerInstanceKey -> registry
 	workerCommandsSupported       bool
 	workerPollCompleteOnShutdown  bool
 	workerCommandsRunning         atomic.Bool
@@ -416,8 +433,8 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	for _, command := range execReq.GetCommands() {
 		switch cmd := command.GetType().(type) {
 		case *workerpb.WorkerCommand_CancelActivity:
-			if cmd.CancelActivity != nil && hw.activityCancellationCallbacks != nil {
-				hw.activityCancellationCallbacks.cancel(cmd.CancelActivity.GetTaskToken())
+			if cmd.CancelActivity != nil {
+				hw.cancelActivity(cmd.CancelActivity.GetTaskToken())
 			}
 			results = append(results, &workerpb.WorkerCommandResult{
 				Type: &workerpb.WorkerCommandResult_CancelActivity{
@@ -463,6 +480,16 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 		return fmt.Errorf("complete worker command nexus task: %w", err)
 	}
 	return nil
+}
+
+func (hw *sharedNamespaceWorker) cancelActivity(taskToken []byte) {
+	hw.callbacksMutex.RLock()
+	defer hw.callbacksMutex.RUnlock()
+	for _, cancellations := range hw.activityCancellationCallbacks {
+		if cancellations.cancel(taskToken) {
+			return
+		}
+	}
 }
 
 func (hw *sharedNamespaceWorker) tryCompleteWorkerCommandPolls(workerCommandsDone <-chan struct{}) {

@@ -125,20 +125,93 @@ func TestWorkerControlTaskQueueLifecycle(t *testing.T) {
 
 				client := NewServiceClient(service, nil, ClientOptions{Namespace: "test-ns"})
 				worker := NewAggregatedWorker(client, "worker-queue", WorkerOptions{})
-				hw := worker.executionParams.namespaceWorker
-				require.Empty(t, hw.controlTaskQueue())
+				controlTaskQueue := func() string {
+					return worker.executionParams.heartbeatManager.controlTaskQueue("test-ns")
+				}
+				require.Empty(t, controlTaskQueue())
 				require.NoError(t, client.heartbeatManager.registerWorker(worker))
 				synctest.Wait()
 				if tc.heartbeats && tc.commands && !tc.heartbeatRejected {
-					require.Equal(t, workerControlTaskQueue("test-ns", client.workerGroupingKey), hw.controlTaskQueue())
+					require.Equal(t, workerControlTaskQueue("test-ns", client.workerGroupingKey), controlTaskQueue())
 				} else {
-					require.Empty(t, hw.controlTaskQueue())
+					require.Empty(t, controlTaskQueue())
 				}
 				client.heartbeatManager.unregisterWorker(worker)
-				require.Empty(t, hw.controlTaskQueue())
+				require.Empty(t, controlTaskQueue())
 			})
 		})
 	}
+}
+
+// A worker constructed while another worker is running on the same client and
+// namespace must receive pushed activity cancellations when it starts after that
+// worker stops.
+func TestWorkerCommandCancelActivityAfterSharedWorkerRestart(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		service := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+		service.EXPECT().DescribeNamespace(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.DescribeNamespaceResponse{
+				NamespaceInfo: &namespacepb.NamespaceInfo{Capabilities: &namespacepb.NamespaceInfo_Capabilities{
+					WorkerHeartbeats: true,
+					WorkerCommands:   true,
+				}},
+			}, nil).AnyTimes()
+		service.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+		service.EXPECT().RecordWorkerHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.RecordWorkerHeartbeatResponse{}, nil).AnyTimes()
+		service.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
+			Return(&workflowservice.RespondNexusTaskCompletedResponse{}, nil).AnyTimes()
+		commandTasks := make(chan *workflowservice.PollNexusTaskQueueResponse)
+		service.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, _ *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
+				select {
+				case task := <-commandTasks:
+					return task, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}).AnyTimes()
+
+		client := NewServiceClient(service, nil, ClientOptions{Namespace: "test-ns"})
+		workerA := newHeartbeatTestWorker(t, client)
+		workerB := newHeartbeatTestWorker(t, client)
+
+		require.NoError(t, workerA.registerHeartbeatWorker())
+		synctest.Wait()
+		workerA.unregisterHeartbeatWorker()
+		require.NoError(t, workerB.registerHeartbeatWorker())
+		defer workerB.unregisterHeartbeatWorker()
+		synctest.Wait()
+		require.Equal(t,
+			workerControlTaskQueue("test-ns", client.workerGroupingKey),
+			workerB.executionParams.heartbeatManager.controlTaskQueue("test-ns"))
+
+		activityTaskToken := []byte{1, 2, 3, 4}
+		activityCtx, activityCancel := context.WithCancelCause(t.Context())
+		defer activityCancel(nil)
+		unregisterActivity := workerB.executionParams.activityCancellationCallbacks.register(activityTaskToken, activityCancel)
+		defer unregisterActivity()
+
+		execReqBytes, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{
+			Commands: []*workerpb.WorkerCommand{{
+				Type: &workerpb.WorkerCommand_CancelActivity{
+					CancelActivity: &workerpb.CancelActivityCommand{TaskToken: activityTaskToken},
+				},
+			}},
+		})
+		require.NoError(t, err)
+		commandTasks <- &workflowservice.PollNexusTaskQueueResponse{
+			TaskToken: []byte{9, 9, 9},
+			Request: &nexuspb.Request{Variant: &nexuspb.Request_StartOperation{
+				StartOperation: &nexuspb.StartOperationRequest{Payload: &commonpb.Payload{Data: execReqBytes}},
+			}},
+		}
+		synctest.Wait()
+		require.True(t, IsCanceledError(context.Cause(activityCtx)), "activity context cause = %v", context.Cause(activityCtx))
+	})
 }
 
 func TestWorkerCommandPollShutdown(t *testing.T) {
@@ -311,7 +384,7 @@ func TestWorkerCommandFirstPollUsesDescribeNamespacePollerGroups(t *testing.T) {
 		})
 
 	client := NewServiceClient(mockService, nil, ClientOptions{Namespace: namespace})
-	hw := client.heartbeatManager.sharedNamespaceWorkerFor(namespace)
+	hw := client.heartbeatManager.sharedNamespaceWorkerForLocked(namespace)
 	defer hw.workerCtxCancel()
 	hw.started.Store(true)
 	worker := NewAggregatedWorker(client, "worker-queue", WorkerOptions{})
@@ -664,19 +737,21 @@ func TestWorkerCommandCancelActivity(t *testing.T) {
 			return &workflowservice.RespondNexusTaskCompletedResponse{}, nil
 		})
 
-	activityCancellationCallbacks := newActivityCancellationCallbacks()
+	cancellations := newActivityCancellationCallbacks()
 	activityCtx, activityCancel := context.WithCancelCause(t.Context())
 	defer activityCancel(nil)
-	unregisterActivity := activityCancellationCallbacks.register(activityTaskToken, activityCancel)
+	unregisterActivity := cancellations.register(activityTaskToken, activityCancel)
 	defer unregisterActivity()
 	hw := &sharedNamespaceWorker{
 		client: &WorkflowClient{
 			workflowService: mockService,
 			identity:        "worker-identity",
 		},
-		namespace:                     "test-ns",
-		metricsHandler:                metrics.NopHandler,
-		activityCancellationCallbacks: activityCancellationCallbacks,
+		namespace:      "test-ns",
+		metricsHandler: metrics.NopHandler,
+		activityCancellationCallbacks: map[string]*activityCancellationCallbacks{
+			"worker1": cancellations,
+		},
 	}
 
 	err = hw.handleWorkerCommandTask(&workflowservice.PollNexusTaskQueueResponse{
