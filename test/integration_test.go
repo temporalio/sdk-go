@@ -5980,6 +5980,76 @@ func (ts *IntegrationTestSuite) testWorkerFatalError(useWorkerRun bool) {
 	}
 }
 
+func (ts *IntegrationTestSuite) TestActivityReplayAfterReorder() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	const workflowName = "activity-replay-after-reorder"
+	const activityA, activityB = "activity-A", "activity-B"
+	workflowWithOrder := func(first, second string) func(workflow.Context) (string, error) {
+		return func(ctx workflow.Context) (string, error) {
+			ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+			results := make(map[string]string, 2)
+			for _, name := range []string{first, second} {
+				var result string
+				if err := workflow.ExecuteActivity(ctx, name).Get(ctx, &result); err != nil {
+					return "", err
+				}
+				results[name] = result
+			}
+			return results[activityA] + results[activityB], nil
+		}
+	}
+
+	options := ts.startWorkflowOptions(workflowName)
+	options.TaskQueue += "-reorder"
+	options.EnableEagerStart = false
+	options.WorkflowExecutionTimeout = time.Minute
+	w := worker.New(ts.client, options.TaskQueue, worker.Options{StickyScheduleToStartTimeout: time.Second})
+	w.RegisterWorkflowWithOptions(workflowWithOrder(activityA, activityB), workflow.RegisterOptions{Name: workflowName})
+	w.RegisterActivityWithOptions(func() (string, error) { return "A", nil }, activity.RegisterOptions{Name: activityA})
+	tokens := make(chan []byte, 1)
+	w.RegisterActivityWithOptions(func(ctx context.Context) (string, error) {
+		tokens <- activity.GetInfo(ctx).TaskToken
+		return "", activity.ErrResultPending
+	}, activity.RegisterOptions{Name: activityB})
+	ts.NoError(w.Start())
+	stopped := false
+	defer func() {
+		if !stopped {
+			w.Stop()
+		}
+	}()
+	run, err := ts.client.ExecuteWorkflow(ctx, options, workflowName)
+	ts.NoError(err)
+	defer func() { _ = ts.client.TerminateWorkflow(ctx, run.GetID(), run.GetRunID(), "test cleanup", nil) }()
+	var token []byte
+	select {
+	case token = <-tokens:
+	case <-ctx.Done():
+		ts.FailNow("timed out waiting for the second activity to start")
+	}
+	w.Stop()
+	stopped = true
+
+	replacement := worker.New(ts.client, options.TaskQueue, worker.Options{})
+	replacement.RegisterWorkflowWithOptions(workflowWithOrder(activityB, activityA), workflow.RegisterOptions{Name: workflowName})
+	ts.NoError(replacement.Start())
+	defer replacement.Stop()
+	ts.NoError(ts.client.CompleteActivity(ctx, token, "B", nil))
+
+	ts.waitForHistoryEvent(run.GetID(), run.GetRunID(), enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED, 10*time.Second)
+	history, err := ts.getHistory(run.GetID(), run.GetRunID())
+	ts.NoError(err)
+	for _, event := range history.Events {
+		if attrs := event.GetWorkflowTaskFailedEventAttributes(); attrs != nil {
+			ts.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, attrs.GetCause())
+			ts.Contains(attrs.GetFailure().GetMessage(), "[TMPRL1100] activity type mismatch")
+			return
+		}
+	}
+	ts.Fail("missing workflow task failure")
+}
+
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseBadStateMachine() {
 	ts.testNonDeterminismFailureCause(false)
 }

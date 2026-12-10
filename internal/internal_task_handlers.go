@@ -1716,6 +1716,10 @@ func lastPartOfName(name string) string {
 	return name[lastDotIdx+1:]
 }
 
+func activityTypesMatch(recordedType, replayedType string) bool {
+	return lastPartOfName(recordedType) == lastPartOfName(replayedType)
+}
+
 func isCommandMatchEvent(d *commandpb.Command, e *historypb.HistoryEvent, obes []outboxEntry) bool {
 	switch d.GetCommandType() {
 	case enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE:
@@ -1735,7 +1739,7 @@ func isCommandMatchEvent(d *commandpb.Command, e *historypb.HistoryEvent, obes [
 		commandAttributes := d.GetScheduleActivityTaskCommandAttributes()
 
 		if eventAttributes.GetActivityId() != commandAttributes.GetActivityId() ||
-			lastPartOfName(eventAttributes.ActivityType.GetName()) != lastPartOfName(commandAttributes.ActivityType.GetName()) {
+			!activityTypesMatch(eventAttributes.GetActivityType().GetName(), commandAttributes.GetActivityType().GetName()) {
 			return false
 		}
 
