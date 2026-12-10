@@ -85,7 +85,7 @@ func storeEverythingParams(t *testing.T) extstore.StorageParameters {
 		PayloadSizeThreshold: 1,
 	})
 	require.NoError(t, err)
-	return params.WithEncodedReferenceWrites()
+	return params
 }
 
 func mustPayloads(t *testing.T, dc converter.DataConverter, values ...any) *commonpb.Payloads {
@@ -246,10 +246,12 @@ func TestWorkflowTaskCompletion_LocalActivityMarkerWithoutReferenceSkipsCodec(t 
 	}
 
 	// Nothing is stored, so no reference needs the activity type from the marker data.
-	params, err := extstore.ExternalStorageToParams(extstore.ExternalStorage{})
+	params, err := extstore.ExternalStorageToParams(extstore.ExternalStorage{
+		Drivers: []extstore.StorageDriver{newCountingStorageDriver()},
+	})
 	require.NoError(t, err)
 	visitor := &commandAwarePayloadVisitor{
-		innerVisitor: newOutboundStorageVisitor(dc, params.WithEncodedReferenceWrites()),
+		innerVisitor: newOutboundStorageVisitor(dc, params),
 		workflowInfo: workflowInfo,
 		references:   &workflowTaskOutboundReferenceContexts{workflowInfo: workflowInfo, dataConverter: dc},
 	}

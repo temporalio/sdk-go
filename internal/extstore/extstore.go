@@ -243,6 +243,13 @@ type ExternalStorageConcurrency struct {
 // substituted in the history event. The references are resolved back to the
 // original payloads before they reach the data converter or application code.
 //
+// Each reference is encoded with the payload codecs, like the payload it
+// replaces, and marked with __temporal_external_storage_reference metadata so it
+// can be recognized after encoding. A codec therefore sees references too, and
+// must accept that metadata and ExternalPayloads on the references it decodes. A
+// custom DataConverter must implement converter.PayloadCodecProvider for its codecs to apply
+// to references.
+//
 // NOTE: Experimental
 type ExternalStorage struct {
 	// Drivers is the list of available storage drivers. At least one driver
