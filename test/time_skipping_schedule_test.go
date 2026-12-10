@@ -541,3 +541,72 @@ func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleRejectsAReplacedF
 	s.Equal(replacementID, tsi.FastForwardInfo.ID,
 		"the replacement should be the schedule's current fast-forward")
 }
+
+// createScheduleEndingAt makes a schedule ending at endAt whose spec defines no
+// firing times at all, so NextActionTimes stays empty. A schedule with an
+// action pending before endAt would read as still acting, which is the state
+// these tests must not be in.
+func (s *TimeSkippingScheduleTestSuite) createScheduleEndingAt(
+	ctx context.Context, tq string, endAt time.Time,
+) client.ScheduleHandle {
+	handle, err := s.server.Client().ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "sched-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{EndAt: endAt},
+		Action: &client.ScheduleWorkflowAction{
+			Workflow:                 ScheduleTargetWorkflow,
+			ID:                       "swf-" + uuid.NewString(),
+			TaskQueue:                tq,
+			WorkflowExecutionTimeout: 24 * time.Hour,
+			WorkflowTaskTimeout:      time.Second,
+		},
+	})
+	s.NoError(err)
+	return handle
+}
+
+func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleCompletesWhenEndAtIsAfterTarget() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	tq := "tq-" + uuid.NewString()
+
+	handle := s.createScheduleEndingAt(ctx, tq, time.Now().UTC().Add(30*time.Minute))
+	defer func() { s.NoError(handle.Delete(ctx)) }()
+
+	before, err := timeskipping.GetScheduleCurrentTime(ctx, handle)
+	s.NoError(err)
+
+	ok, err := timeskipping.FastForwardSchedule(ctx, handle,
+		timeskipping.ScheduleFastForwardOptions{Duration: time.Minute})
+	s.NoError(err, "EndAt is after the target, so the fast-forward was not interrupted")
+	s.True(ok)
+
+	after, err := timeskipping.GetScheduleCurrentTime(ctx, handle)
+	s.NoError(err)
+	s.GreaterOrEqual(after.Sub(before), time.Minute,
+		"the virtual clock must have advanced; time skipping did not engage")
+}
+
+func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleIsInterruptedWhenEndAtIsBeforeTarget() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	tq := "tq-" + uuid.NewString()
+
+	handle := s.createScheduleEndingAt(ctx, tq, time.Now().UTC().Add(time.Minute))
+	defer func() { s.NoError(handle.Delete(ctx)) }()
+
+	before, err := timeskipping.GetScheduleCurrentTime(ctx, handle)
+	s.NoError(err)
+
+	_, err = timeskipping.FastForwardSchedule(ctx, handle,
+		timeskipping.ScheduleFastForwardOptions{Duration: time.Hour})
+	var interrupted *timeskipping.FastForwardInterruptedError
+	s.Require().ErrorAs(err, &interrupted,
+		"expected an interruption when EndAt precedes the target, got %v", err)
+	s.Equal(handle.GetID(), interrupted.TargetID)
+	s.Contains(interrupted.Reason, "EndAt")
+
+	after, err := timeskipping.GetScheduleCurrentTime(ctx, handle)
+	s.NoError(err)
+	s.GreaterOrEqual(after.Sub(before), time.Hour,
+		"the virtual clock must have advanced; time skipping did not engage")
+}

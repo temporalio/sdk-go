@@ -74,6 +74,7 @@ type (
 		service           string
 		operation         string
 		failureConverter  converter.FailureConverter
+		storageTarget     *converter.StorageDriverWorkflowInfo
 	}
 
 	scheduledChildWorkflow struct {
@@ -698,6 +699,7 @@ func (wc *workflowEnvironmentImpl) ExecuteNexusOperation(params ExecuteNexusOper
 		service:           params.client.Service(),
 		operation:         params.operation,
 		failureConverter:  failureConverter,
+		storageTarget:     params.storageTarget,
 	})
 
 	wc.logger.Debug("ScheduleNexusOperation",

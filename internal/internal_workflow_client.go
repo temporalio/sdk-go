@@ -187,11 +187,10 @@ type (
 		// iterFn returns an iterator over the close event of runID. onSerializationContext is called
 		// while fetching history whenever the server returns the run's propagated Nexus serialization
 		// context, which only Nexus-started workflows have. GetWithOptions uses it to decode the close event.
-		iterFn                func(ctx context.Context, runID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator
-		dataConverter         converter.DataConverter
-		failureConverter      converter.FailureConverter
-		registry              *registry
-		inboundPayloadVisitor PayloadVisitor
+		iterFn           func(ctx context.Context, runID string, onSerializationContext func(converter.NexusSerializationContext)) HistoryEventIterator
+		dataConverter    converter.DataConverter
+		failureConverter converter.FailureConverter
+		registry         *registry
 	}
 
 	// HistoryEventIterator represents the interface for
@@ -304,16 +303,16 @@ func (wc *WorkflowClient) getWorkflow(ctx context.Context, workflowID string, ru
 		Namespace:  wc.namespace,
 		WorkflowID: workflowID,
 	}
+	dataConverter := converter.WithDataConverterSerializationContext(wc.dataConverter, gwCtx)
 	return &workflowRunImpl{
-		workflowID:            workflowID,
-		currentRunID:          currentRunID,
-		resultRunID:           runID,
-		client:                wc,
-		iterFn:                iterFn,
-		dataConverter:         converter.WithDataConverterSerializationContext(wc.dataConverter, gwCtx),
-		failureConverter:      converter.WithFailureConverterSerializationContext(wc.failureConverter, gwCtx),
-		registry:              wc.registry,
-		inboundPayloadVisitor: wc.newInboundPayloadVisitor(),
+		workflowID:       workflowID,
+		currentRunID:     currentRunID,
+		resultRunID:      runID,
+		client:           wc,
+		iterFn:           iterFn,
+		dataConverter:    dataConverter,
+		failureConverter: converter.WithFailureConverterSerializationContext(wc.failureConverter, gwCtx),
+		registry:         wc.registry,
 	}
 }
 
@@ -601,7 +600,7 @@ func (wc *WorkflowClient) CompleteActivityWithOptions(ctx context.Context, opts 
 				WorkflowType: opts.WorkflowType,
 			})
 		}
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -663,7 +662,7 @@ func (wc *WorkflowClient) CompleteActivityByIDWithOptions(ctx context.Context, o
 			RunID:        opts.RunID,
 			WorkflowType: opts.WorkflowType,
 		})
-		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -726,7 +725,7 @@ func (wc *WorkflowClient) CompleteActivityByActivityIDWithOptions(ctx context.Co
 		if opts.NexusSerializationContext != nil {
 			target = nexusStorageTarget(*opts.NexusSerializationContext)
 		}
-		if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, target), wc.newOutboundPayloadVisitor(), msg, 0); err != nil {
+		if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, target), wc.newOutboundPayloadVisitor(dataConverter), msg, 0); err != nil {
 			return err
 		}
 	}
@@ -781,7 +780,7 @@ func (wc *WorkflowClient) RecordActivityHeartbeatWithOptions(ctx context.Context
 			WorkflowType: opts.WorkflowType,
 		})
 	}
-	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(), request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, wc.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeat(ctx, wc.workflowService, wc.metricsHandler, request, wc.rpcTimeout)
@@ -842,7 +841,7 @@ func (wc *WorkflowClient) RecordActivityHeartbeatByIDWithOptions(ctx context.Con
 			ActivityType: opts.ActivityType,
 		}
 	}
-	if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, storageTarget), wc.newOutboundPayloadVisitor(), byIDRequest, 0); err != nil {
+	if err := visitProtoPayloads(extstore.WithStorageTarget(ctx, storageTarget), wc.newOutboundPayloadVisitor(dataConverter), byIDRequest, 0); err != nil {
 		return err
 	}
 	return recordActivityHeartbeatByID(ctx, wc.workflowService, wc.metricsHandler, byIDRequest, wc.rpcTimeout)
@@ -1886,16 +1885,22 @@ func (wc *WorkflowClient) Close() {
 	}
 }
 
-func (wc *WorkflowClient) newInboundPayloadVisitor() PayloadVisitor {
-	return extstore.NewExternalRetrievalVisitor(wc.storageParams.WithLogger(wc.logger))
+// newInboundPayloadVisitor's dc must already be bound to the serialization
+// context of the payloads it visits.
+func (wc *WorkflowClient) newInboundPayloadVisitor(dc converter.DataConverter) PayloadVisitor {
+	return newInboundPayloadVisitor(dc, wc.storageParams.WithLogger(wc.logger))
 }
 
-func (wc *WorkflowClient) newOutboundPayloadVisitor() PayloadVisitor {
-	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(), wc.newPayloadLimitsCheckVisitor())
+// newOutboundPayloadVisitor's dc must already be bound to the serialization
+// context of the payloads it visits, which the references that replace them are
+// encoded with.
+func (wc *WorkflowClient) newOutboundPayloadVisitor(dc converter.DataConverter) PayloadVisitor {
+	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(dc), wc.newPayloadLimitsCheckVisitor())
 }
 
-func (wc *WorkflowClient) newStoragePayloadVisitor() PayloadVisitor {
-	return extstore.NewExternalStorageVisitor(wc.storageParams.WithLogger(wc.logger))
+// newStoragePayloadVisitor's dc must be bound as for newOutboundPayloadVisitor.
+func (wc *WorkflowClient) newStoragePayloadVisitor(dc converter.DataConverter) PayloadVisitor {
+	return newOutboundStorageVisitor(dc, wc.storageParams.WithLogger(wc.logger))
 }
 
 func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
@@ -2070,14 +2075,14 @@ func (workflowRun *workflowRunImpl) getResult(
 		return nil, err
 	}
 
-	if err := visitProtoPayloads(ctx, workflowRun.inboundPayloadVisitor, closeEvent, 0); err != nil {
-		return nil, err
-	}
 	dataConverter := workflowRun.dataConverter
 	failureConverter := workflowRun.failureConverter
 	if propagatedContext != nil {
 		dataConverter = converter.WithDataConverterSerializationContext(dataConverter, *propagatedContext)
 		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, *propagatedContext)
+	}
+	if err := visitProtoPayloads(ctx, workflowRun.client.newInboundPayloadVisitor(dataConverter), closeEvent, 0); err != nil {
+		return nil, err
 	}
 
 	switch closeEvent.GetEventType() {
@@ -2202,9 +2207,7 @@ func GetWorkflowMemo(input map[string]any, dc converter.DataConverter, useUserDC
 }
 
 type workflowClientInterceptor struct {
-	client                 *WorkflowClient
-	inboundPayloadVisitor  PayloadVisitor
-	outboundPayloadVisitor PayloadVisitor
+	client *WorkflowClient
 }
 
 func createStartWorkflowInput(
@@ -2341,7 +2344,10 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 		WorkflowID:   startRequest.WorkflowId,
 		WorkflowType: in.WorkflowType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, startRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: startRequest.WorkflowId,
+	})), startRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2386,18 +2392,18 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 		Namespace:  w.client.namespace,
 		WorkflowID: workflowID,
 	}, startRequest.GetPropagatedNexusSerializationContext())
+	dataConverter := converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext)
 	return &workflowRunImpl{
-		workflowType:          in.WorkflowType,
-		workflowID:            workflowID,
-		firstExecutionRunID:   firstExecutionRunID,
-		currentRunID:          func() string { return runID },
-		resultRunID:           runID,
-		client:                w.client,
-		iterFn:                iterFn,
-		dataConverter:         converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext),
-		failureConverter:      converter.WithFailureConverterSerializationContext(w.client.failureConverter, serializationContext),
-		registry:              w.client.registry,
-		inboundPayloadVisitor: w.inboundPayloadVisitor,
+		workflowType:        in.WorkflowType,
+		workflowID:          workflowID,
+		firstExecutionRunID: firstExecutionRunID,
+		currentRunID:        func() string { return runID },
+		resultRunID:         runID,
+		client:              w.client,
+		iterFn:              iterFn,
+		dataConverter:       dataConverter,
+		failureConverter:    converter.WithFailureConverterSerializationContext(w.client.failureConverter, serializationContext),
+		registry:            w.client.registry,
 	}, nil
 }
 
@@ -2520,7 +2526,10 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 		WorkflowID:   startRequest.WorkflowId,
 		WorkflowType: startRequest.WorkflowType.GetName(),
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, &multiRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: startRequest.WorkflowId,
+	})), &multiRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2622,7 +2631,14 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 			break
 		}
 	}
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, updateResp, 0); err != nil {
+	wfCtx := converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: startRequest.WorkflowId,
+	}
+	// The outcome is decoded with the propagated Nexus context, if any; see updateHandleFromResponse.
+	updateContext := serializationContextFor(wfCtx, updateResp.GetPropagatedNexusSerializationContext())
+	updateDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, updateContext)
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(updateDC), updateResp, 0); err != nil {
 		if ctx.Err() != nil {
 			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
 		}
@@ -2674,7 +2690,7 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return err
 	}
 
@@ -2788,7 +2804,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		WorkflowID:   in.Options.ID,
 		WorkflowType: in.WorkflowType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, signalWithStartRequest, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), signalWithStartRequest, 0); err != nil {
 		return nil, err
 	}
 
@@ -2823,18 +2839,18 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		WorkflowID: in.Options.ID,
 	}
 	runID := response.GetRunId()
+	runDataConverter := converter.WithDataConverterSerializationContext(w.client.dataConverter, swsCtx)
 	return &workflowRunImpl{
-		workflowType:          in.WorkflowType,
-		workflowID:            in.Options.ID,
-		firstExecutionRunID:   response.GetFirstExecutionRunId(),
-		currentRunID:          func() string { return runID },
-		resultRunID:           runID,
-		client:                w.client,
-		iterFn:                iterFn,
-		dataConverter:         converter.WithDataConverterSerializationContext(w.client.dataConverter, swsCtx),
-		failureConverter:      converter.WithFailureConverterSerializationContext(w.client.failureConverter, swsCtx),
-		registry:              w.client.registry,
-		inboundPayloadVisitor: w.inboundPayloadVisitor,
+		workflowType:        in.WorkflowType,
+		workflowID:          in.Options.ID,
+		firstExecutionRunID: response.GetFirstExecutionRunId(),
+		currentRunID:        func() string { return runID },
+		resultRunID:         runID,
+		client:              w.client,
+		iterFn:              iterFn,
+		dataConverter:       runDataConverter,
+		failureConverter:    converter.WithFailureConverterSerializationContext(w.client.failureConverter, swsCtx),
+		registry:            w.client.registry,
 	}, nil
 }
 
@@ -2902,7 +2918,7 @@ func (w *workflowClientInterceptor) TerminateWorkflow(ctx context.Context, in *C
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dc), request, 0); err != nil {
 		return err
 	}
 
@@ -2980,16 +2996,18 @@ func (w *workflowClientInterceptor) DescribeWorkflow(
 		WorkflowCloseTime:       closeTime,
 		HistoryLength:           int(info.GetHistoryLength()),
 	}
+	wfCtx := converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: in.WorkflowID,
+	}
+	dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, wfCtx)
 	o := &WorkflowExecutionDescription{
 		WorkflowExecutionMetadata: m,
 		RawResponse:               resp,
-		dc: converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
-			Namespace:  w.client.namespace,
-			WorkflowID: in.WorkflowID,
-		}),
-		inboundPayloadVisitor: w.inboundPayloadVisitor,
-		staticSummaryPayload:  resp.GetExecutionConfig().GetUserMetadata().GetSummary(),
-		staticDetailsPayload:  resp.GetExecutionConfig().GetUserMetadata().GetDetails(),
+		dc:                        dc,
+		inboundPayloadVisitor:     w.client.newInboundPayloadVisitor(dc),
+		staticSummaryPayload:      resp.GetExecutionConfig().GetUserMetadata().GetSummary(),
+		staticDetailsPayload:      resp.GetExecutionConfig().GetUserMetadata().GetDetails(),
 	}
 
 	return &ClientDescribeWorkflowOutput{
@@ -3001,10 +3019,11 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 	ctx context.Context,
 	in *ClientQueryWorkflowInput,
 ) (converter.EncodedValue, error) {
-	dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+	wfCtx := converter.WorkflowSerializationContext{
 		Namespace:  w.client.namespace,
 		WorkflowID: in.WorkflowID,
-	})
+	}
+	dc := converter.WithDataConverterSerializationContext(w.client.dataConverter, wfCtx)
 
 	// get workflow headers from the context
 	header, err := headerPropagated(ctx, w.client.contextPropagators, w.client.workflowHeaderCodec(in.WorkflowID))
@@ -3038,7 +3057,7 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, req, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dc), req, 0); err != nil {
 		return nil, err
 	}
 
@@ -3050,7 +3069,7 @@ func (w *workflowClientInterceptor) QueryWorkflow(
 		return nil, err
 	}
 
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(dc), resp, 0); err != nil {
 		return nil, err
 	}
 
@@ -3080,7 +3099,10 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		WorkflowID: in.WorkflowID,
 		RunID:      in.RunID,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, req, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(converter.WithDataConverterSerializationContext(w.client.dataConverter, converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: in.WorkflowID,
+	})), req, 0); err != nil {
 		return nil, err
 	}
 
@@ -3106,7 +3128,14 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		}
 	}
 
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+	wfCtx := converter.WorkflowSerializationContext{
+		Namespace:  w.client.namespace,
+		WorkflowID: in.WorkflowID,
+	}
+	// The outcome is decoded with the propagated Nexus context, if any; see updateHandleFromResponse.
+	updateContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
+	updateDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, updateContext)
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(updateDC), resp, 0); err != nil {
 		if ctx.Err() != nil {
 			return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
 		}
@@ -3255,14 +3284,15 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 			return nil, err
 		}
 
-		if err := visitProtoPayloads(parentCtx, w.inboundPayloadVisitor, resp, 0); err != nil {
+		serializationContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
+		pollDC := converter.WithDataConverterSerializationContext(w.client.dataConverter, serializationContext)
+		if err := visitProtoPayloads(parentCtx, w.client.newInboundPayloadVisitor(pollDC), resp, 0); err != nil {
 			if parentCtx.Err() != nil {
 				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
 			}
 			return nil, err
 		}
 
-		serializationContext := serializationContextFor(wfCtx, resp.GetPropagatedNexusSerializationContext())
 		switch v := resp.GetOutcome().GetValue().(type) {
 		case *updatepb.Outcome_Failure:
 			fc := converter.WithFailureConverterSerializationContext(w.client.failureConverter, serializationContext)
