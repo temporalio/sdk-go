@@ -2413,25 +2413,8 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 	if v.references != nil {
 		ctx = v.references.contextHook(ctx, msg)
 	}
-	switch m := msg.(type) {
-	case *commandpb.Command:
-		// The target is set on the command rather than on its attributes so that it
-		// also covers the command's user metadata.
-		if target := v.commandStorageTarget(m); target != nil {
-			ctx = extstore.WithStorageTarget(ctx, target)
-		}
-	case *commandpb.ScheduleNexusOperationCommandAttributes:
-		if target, ok := v.nexusStorageTargets[m]; ok {
-			ctx = extstore.WithStorageTarget(ctx, target)
-		}
-	case *updatepb.Response:
-		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetMeta().GetUpdateId()]; ok {
-			ctx = extstore.WithStorageTarget(ctx, target)
-		}
-	case *updatepb.Rejection:
-		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetRejectedRequest().GetMeta().GetUpdateId()]; ok {
-			ctx = extstore.WithStorageTarget(ctx, target)
-		}
+	if target := v.storageTarget(msg); target != nil {
+		ctx = extstore.WithStorageTarget(ctx, target)
 	}
 
 	if innerVisitorWithHook, ok := v.innerVisitor.(PayloadVisitorWithContextHook); ok {
@@ -2441,29 +2424,32 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 	return ctx, nil
 }
 
-// commandStorageTarget returns the storage target for a command's payloads, or
-// nil when they keep the current workflow's target.
-func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command) converter.StorageDriverTargetInfo {
-	switch a := cmd.GetAttributes().(type) {
-	case *commandpb.Command_StartChildWorkflowExecutionCommandAttributes:
-		attrs := a.StartChildWorkflowExecutionCommandAttributes
-		return converter.StorageDriverWorkflowInfo{
-			Namespace:    v.workflowInfo.Namespace,
-			WorkflowType: attrs.GetWorkflowType().GetName(),
-			WorkflowID:   attrs.GetWorkflowId(),
+// storageTarget returns the storage target for the payloads in msg, or nil when
+// they keep the target already in the context.
+func (v *commandAwarePayloadVisitor) storageTarget(msg proto.Message) converter.StorageDriverTargetInfo {
+	switch m := msg.(type) {
+	case *commandpb.Command:
+		// The server copies a child's user metadata into the child. Every other
+		// command's user metadata stays only in this workflow's history, so only
+		// its attributes get a target of their own.
+		if attrs := m.GetStartChildWorkflowExecutionCommandAttributes(); attrs != nil {
+			return converter.StorageDriverWorkflowInfo{
+				Namespace:    v.workflowInfo.Namespace,
+				WorkflowType: attrs.GetWorkflowType().GetName(),
+				WorkflowID:   attrs.GetWorkflowId(),
+			}
 		}
-	case *commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes:
-		attrs := a.SignalExternalWorkflowExecutionCommandAttributes
+	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
 		return converter.StorageDriverWorkflowInfo{
 			Namespace:  v.workflowInfo.Namespace,
-			WorkflowID: attrs.GetExecution().GetWorkflowId(),
-			RunID:      attrs.GetExecution().GetRunId(),
+			WorkflowID: m.GetExecution().GetWorkflowId(),
+			RunID:      m.GetExecution().GetRunId(),
 		}
-	case *commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes:
+	case *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes:
 		// The new run keeps the same workflow ID. WorkflowType comes from the
 		// command if specified (type change), otherwise falls back to the current
 		// type already in context. RunID is omitted — the new run hasn't started.
-		wfType := a.ContinueAsNewWorkflowExecutionCommandAttributes.GetWorkflowType().GetName()
+		wfType := m.GetWorkflowType().GetName()
 		if wfType == "" {
 			wfType = v.workflowInfo.WorkflowType.Name
 		}
@@ -2472,7 +2458,7 @@ func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command
 			WorkflowID:   v.workflowInfo.WorkflowExecution.ID,
 			WorkflowType: wfType,
 		}
-	case *commandpb.Command_CompleteWorkflowExecutionCommandAttributes:
+	case *commandpb.CompleteWorkflowExecutionCommandAttributes:
 		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
 			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
 		}
@@ -2488,16 +2474,31 @@ func (v *commandAwarePayloadVisitor) commandStorageTarget(cmd *commandpb.Command
 				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
 			}
 		}
-	case *commandpb.Command_FailWorkflowExecutionCommandAttributes:
+	case *commandpb.FailWorkflowExecutionCommandAttributes:
 		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
 			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
 		}
-	case *commandpb.Command_ScheduleNexusOperationCommandAttributes:
-		attrs := a.ScheduleNexusOperationCommandAttributes
+	case *commandpb.ScheduleNexusOperationCommandAttributes:
+		if target, ok := v.nexusStorageTargets[m]; ok {
+			return target
+		}
+		// No registered endpoint stands behind a System Nexus operation, and one
+		// without a declared target acts on no execution that could hold its payloads.
+		if m.GetEndpoint() == systemNexusEndpoint {
+			return nil
+		}
 		return converter.StorageDriverNexusInfo{
-			Endpoint:  attrs.GetEndpoint(),
-			Service:   attrs.GetService(),
-			Operation: attrs.GetOperation(),
+			Endpoint:  m.GetEndpoint(),
+			Service:   m.GetService(),
+			Operation: m.GetOperation(),
+		}
+	case *updatepb.Response:
+		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetMeta().GetUpdateId()]; ok {
+			return target
+		}
+	case *updatepb.Rejection:
+		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetRejectedRequest().GetMeta().GetUpdateId()]; ok {
+			return target
 		}
 	}
 	return nil

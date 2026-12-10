@@ -204,7 +204,8 @@ func TestNexusExternalStorageOperationInput(t *testing.T) {
 }
 
 // TestNexusExternalStorageOperationSummary verifies that the caller stores an
-// operation's summary against the operation, not the calling workflow.
+// operation's summary against the calling workflow, which is the only execution
+// that keeps it.
 func TestNexusExternalStorageOperationSummary(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -219,11 +220,15 @@ func TestNexusExternalStorageOperationSummary(t *testing.T) {
 	run := startNexusExtStoreCaller(t, ctx, c, taskQueue, extStoreNexusSummaryCaller, endpoint)
 	require.NoError(t, run.Get(ctx, nil))
 
-	requireNexusStoreTargets(t, driver, converter.StorageDriverNexusInfo{
-		Endpoint:  endpoint,
-		Service:   extStoreNexusServiceName,
-		Operation: extStoreNexusSizeOp.Name(),
-	})
+	ctxs := driver.getStoreContexts()
+	require.NotEmpty(t, ctxs)
+	for _, storeCtx := range ctxs {
+		target, ok := storeCtx.Target.(converter.StorageDriverWorkflowInfo)
+		require.True(t, ok, "summary target should be the calling workflow, got %#v", storeCtx.Target)
+		require.Equal(t, run.GetID(), target.WorkflowID)
+		require.Equal(t, run.GetRunID(), target.RunID)
+		require.Equal(t, "extStoreNexusSummaryCaller", target.WorkflowType)
+	}
 }
 
 // TestNexusExternalStorageStandaloneOperation verifies that a standalone Nexus
