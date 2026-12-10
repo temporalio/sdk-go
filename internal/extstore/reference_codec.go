@@ -2,7 +2,6 @@ package extstore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -35,6 +34,8 @@ func NewReferenceEncodingVisitor(codecFor ReferenceCodecProvider) PayloadVisitor
 	return &referenceEncodingVisitor{codecFor: codecFor}
 }
 
+// Visit returns codec failures as they are, because a codec failing on a
+// reference fails like a codec failing on any other payload.
 func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	var indices []int
 	var references []*commonpb.Payload
@@ -89,6 +90,9 @@ func NewReferenceOnlyDecodingVisitor(codecFor ReferenceCodecProvider) PayloadVis
 	return &referenceDecodingVisitor{codecFor: codecFor}
 }
 
+// Visit returns codec failures as they are, like the encoding visitor. Finding no
+// storage configured, or a marked payload that does not decode to a reference, is
+// a storage error.
 func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	var indices []int
 	var encoded []*commonpb.Payload
@@ -102,7 +106,7 @@ func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 		return payloads, nil
 	}
 	if v.failWithoutStorage {
-		return nil, errStorageNotConfigured
+		return nil, &ExternalStorageError{err: errStorageNotConfigured}
 	}
 
 	// The marker and ExternalPayloads stay on the payload the codec decodes. A
@@ -117,8 +121,7 @@ func (v *referenceDecodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 	for j, i := range indices {
 		d := decoded[j]
 		if !IsStorageReference(d) {
-			return nil, errors.New("[TMPRL1106] Encountered an encoded external storage reference that could not be decoded. " +
-				"Check that the payload codec used to write it is configured")
+			return nil, &ExternalStorageError{err: errReferenceNotDecoded}
 		}
 		if len(d.ExternalPayloads) == 0 {
 			d.ExternalPayloads = payloads[i].ExternalPayloads

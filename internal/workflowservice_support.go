@@ -20,6 +20,7 @@ func WorkflowNamespace(ctx Context) string {
 type SignalWithStartWorkflowModelRequest interface {
 	GetNamespace() string
 	GetID() string
+	GetWorkflow() string
 }
 
 func SignalWithStartWorkflowSerializationContext(request SignalWithStartWorkflowModelRequest) converter.WorkflowSerializationContext {
@@ -31,8 +32,9 @@ func SignalWithStartWorkflowSerializationContext(request SignalWithStartWorkflow
 
 func SignalWithStartWorkflowStorageTarget(request SignalWithStartWorkflowModelRequest) converter.StorageDriverWorkflowInfo {
 	return converter.StorageDriverWorkflowInfo{
-		Namespace:  request.GetNamespace(),
-		WorkflowID: request.GetID(),
+		Namespace:    request.GetNamespace(),
+		WorkflowID:   request.GetID(),
+		WorkflowType: request.GetWorkflow(),
 	}
 }
 

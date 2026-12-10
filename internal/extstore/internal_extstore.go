@@ -284,7 +284,11 @@ const metadataEncodingProtoJSON = "json/protobuf"
 // SDK versions. Retained solely for backward-compatible reads.
 const metadataEncodingStorageRefLegacy = "json/external-storage-reference"
 
-var errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+var (
+	errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+	errReferenceNotDecoded  = errors.New("[TMPRL1106] Encountered an encoded external storage reference that could not be decoded. " +
+		"Check that the payload codec used to write it is configured")
+)
 
 // metadataReferenceMarker marks every storage reference payload, so a reference
 // can be recognized even after a codec has encoded it.
@@ -367,7 +371,12 @@ func (v *externalRetrievalVisitor) WithMessageLimit(ctx context.Context) context
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	// Identify which payloads are storage references and group them by driver.
@@ -488,7 +497,12 @@ func (v *externalStorageVisitor) WithMessageLimit(ctx context.Context) context.C
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	if v.params.driverSelector == nil {

@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/stretchr/testify v1.10.0
 	github.com/uber-go/tally/v4 v4.1.1
-	go.temporal.io/sdk v1.12.0
+	go.temporal.io/sdk v1.51.0
 )
 
 require (

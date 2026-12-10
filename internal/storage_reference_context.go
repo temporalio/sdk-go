@@ -273,6 +273,10 @@ func (r signalWithStartProtoRequest) GetID() string {
 	return r.GetWorkflowId()
 }
 
+func (r signalWithStartProtoRequest) GetWorkflow() string {
+	return r.GetWorkflowType().GetName()
+}
+
 // workflowTaskOutboundReferenceContexts gives each reference in a workflow task
 // completion the serialization context that its reader decodes it with, mirroring
 // workflowReferenceContexts.eventContext for the events the commands become.
