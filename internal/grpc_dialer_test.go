@@ -783,6 +783,30 @@ func TestTemporalHeaderInterceptor(t *testing.T) {
 		[]string{"workflow:test-workflow-id"},
 		metadata.ValueFromIncomingContext(srv.lastSignalWorkflowExecutionContext, "temporal-resource-id"),
 	)
+
+	// A space is printable ASCII and must still be sent as the routing key.
+	require.NoError(t, client.SignalWorkflow(t.Context(), "order 1", "runid", "signalname", nil))
+	require.Equal(
+		t,
+		[]string{"workflow:order 1"},
+		metadata.ValueFromIncomingContext(srv.lastSignalWorkflowExecutionContext, "temporal-resource-id"),
+	)
+
+	// Bytes outside 0x20-0x7E cannot ride in a gRPC header. The call still
+	// reaches the server, with the namespace and without temporal-resource-id.
+	before := srv.signalWorkflowInvokeCount()
+	require.NoError(t, client.SignalWorkflow(t.Context(), "order-Bestätigung", "runid", "signalname", nil))
+	require.Equal(t, before+1, srv.signalWorkflowInvokeCount())
+	require.Equal(
+		t,
+		[]string{"test-namespace"},
+		metadata.ValueFromIncomingContext(srv.lastSignalWorkflowExecutionContext, temporalNamespaceHeaderKey),
+	)
+	require.Equal(
+		t,
+		[]string(nil),
+		metadata.ValueFromIncomingContext(srv.lastSignalWorkflowExecutionContext, "temporal-resource-id"),
+	)
 }
 
 func TestCredentialsMTLS(t *testing.T) {

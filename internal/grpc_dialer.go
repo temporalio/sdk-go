@@ -220,7 +220,28 @@ func temporalHeaderInterceptor() grpc.UnaryClientInterceptor {
 			if headers, err := proxy.ExtractTemporalRequestHeaders(ctx, extractOpts); err != nil {
 				return err
 			} else if len(headers) > 0 {
-				ctx = metadata.AppendToOutgoingContext(ctx, headers...)
+				// temporal-resource-id is the literal routing key "prefix:id" (#2226).
+				// routingIDFromResourceID on the server uses strings.Cut and does not
+				// decode, so percent-encoding would send a different id. The id stays on
+				// the protobuf request, as it did before v1.50.0. grpc-go rejects bytes
+				// outside printable ASCII (0x20-0x7E), so drop those values instead of
+				// failing the RPC.
+				kept := make([]string, 0, len(headers))
+				for i := 0; i+1 < len(headers); i += 2 {
+					printable := true
+					for j := 0; j < len(headers[i+1]); j++ {
+						if b := headers[i+1][j]; b < 0x20 || b > 0x7E {
+							printable = false
+							break
+						}
+					}
+					if printable {
+						kept = append(kept, headers[i], headers[i+1])
+					}
+				}
+				if len(kept) > 0 {
+					ctx = metadata.AppendToOutgoingContext(ctx, kept...)
+				}
 			}
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)
