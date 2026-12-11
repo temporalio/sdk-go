@@ -1607,6 +1607,7 @@ func (wtp *workflowTaskPoller) getPollRequestForKind(queueKind enumspb.TaskQueue
 		taskQueue.NormalName = wtp.taskQueueName
 	}
 
+	controlTaskQueue := wtp.namespaceWorker.controlTaskQueue()
 	builtRequest := &workflowservice.PollWorkflowTaskQueueRequest{
 		Namespace: wtp.namespace,
 		TaskQueue: taskQueue,
@@ -1624,8 +1625,10 @@ func (wtp *workflowTaskPoller) getPollRequestForKind(queueKind enumspb.TaskQueue
 			wtp.workerDeploymentVersion,
 		),
 		WorkerInstanceKey:      wtp.workerInstanceKey,
-		WorkerControlTaskQueue: wtp.namespaceWorker.controlTaskQueue(),
+		WorkerControlTaskQueue: controlTaskQueue,
 		PollerPoolInfo:         wtp.getPollerPoolInfo(),
+		// This SDK supports WHN whenever the shared command poller is running.
+		Capabilities: &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: controlTaskQueue != ""},
 	}
 	if wtp.getCapabilities().BuildIdBasedVersioning {
 		//lint:ignore SA1019 ignore deprecated versioning APIs

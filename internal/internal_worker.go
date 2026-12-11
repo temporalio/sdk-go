@@ -277,7 +277,8 @@ type (
 
 		storageParams extstore.StorageParameters
 
-		setErrorLimits func(*payloadLimits)
+		setErrorLimits                 func(*payloadLimits)
+		workflowHeartbeatNotifications *workflowHeartbeatNotificationRegistry
 	}
 
 	// HistoryJSONOptions are options for HistoryFromJSON.
@@ -407,6 +408,7 @@ func newWorkflowTaskWorkerInternal(
 			taskQueue:     params.TaskQueue,
 			taskQueueKind: enumspb.TASK_QUEUE_KIND_UNSPECIFIED,
 		},
+		namespaceWorker: params.namespaceWorker,
 	}
 
 	worker := newBaseWorker(bwo)
@@ -2507,10 +2509,12 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 	// should take a pointer to this struct and wait for it to be populated when the worker is run.
 	var capabilities workflowservice.GetSystemInfoResponse_Capabilities
 	var activityCancellationCallbacks *activityCancellationCallbacks
+	var workflowHeartbeatNotifications *workflowHeartbeatNotificationRegistry
 	var namespaceWorker *sharedNamespaceWorker
 	if client.heartbeatManager != nil {
 		namespaceWorker = client.heartbeatManager.sharedNamespaceWorkerFor(client.namespace)
 		activityCancellationCallbacks = namespaceWorker.activityCancellationCallbacks
+		workflowHeartbeatNotifications = namespaceWorker.workflowHeartbeatNotifications
 	}
 
 	baseMetricsHandler := client.metricsHandler.WithTags(metrics.TaskQueueTags(taskQueue))
@@ -2616,6 +2620,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 				setErrorLimits(limits)
 			}
 		},
+		workflowHeartbeatNotifications: workflowHeartbeatNotifications,
 	}
 
 	if options.MaxConcurrentWorkflowTaskPollers != 0 {
