@@ -223,7 +223,8 @@ func (d *s3StorageDriver) Retrieve(
 	return payloads, nil
 }
 
-// objectKey uses namespace only when target carries no namespace of its own.
+// objectKey scopes a key by the target's namespace or by a Nexus target's
+// endpoint. Without either, it uses namespace.
 func objectKey(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
 	switch t := target.(type) {
@@ -241,9 +242,17 @@ func objectKey(target converter.StorageDriverTargetInfo, namespace, hexDigest st
 			"/ai/" + percentEncode(t.ActivityID) +
 			"/ri/" + percentEncode(t.RunID) +
 			digestSegment
-	default:
-		return keyVersion + "/ns/" + percentEncode(namespace) + digestSegment
+	case converter.StorageDriverNexusInfo:
+		// Without an endpoint there is no authorization scope to key by.
+		if t.Endpoint != "" {
+			return keyVersion +
+				"/ep/" + percentEncode(t.Endpoint) +
+				"/sv/" + percentEncode(t.Service) +
+				"/op/" + percentEncode(t.Operation) +
+				digestSegment
+		}
 	}
+	return keyVersion + "/ns/" + percentEncode(namespace) + digestSegment
 }
 
 // describeClient returns ", k=v, k=v" diagnostic info from the client's

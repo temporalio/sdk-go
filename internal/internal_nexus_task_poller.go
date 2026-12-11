@@ -202,7 +202,12 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// Offload any large result or failure payloads to external storage before the failure count below. A storage
 	// failure replaces the task outcome, so the task counts as failed only once.
 	if err == nil {
-		outboundCtx := withReferenceSerializationContext(ntp.backgroundContext, nctx.nexusSerializationContext)
+		storeCtx := extstore.WithStorageTarget(ntp.backgroundContext, converter.StorageDriverNexusInfo{
+			Endpoint:  nctx.nexusSerializationContext.Endpoint,
+			Service:   nctx.nexusSerializationContext.Service,
+			Operation: nctx.nexusSerializationContext.Operation,
+		})
+		outboundCtx := withReferenceSerializationContext(storeCtx, nctx.nexusSerializationContext)
 		if res != nil {
 			if visitErr := visitProtoPayloads(outboundCtx, ntp.outboundPayloadVisitor, res, 0); visitErr != nil {
 				return ntp.reportExternalStorageFailure(response, nctx, "store Nexus operation result in external storage", visitErr)

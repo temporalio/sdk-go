@@ -400,11 +400,11 @@ func updateReferenceContexts(protocols *protocol.Registry) map[string]converter.
 		if !ok {
 			return
 		}
-		if propagated := up.initialRequest.GetPropagatedNexusSerializationContext(); propagated != nil {
+		if up.nexusContext != nil {
 			if contexts == nil {
 				contexts = map[string]converter.SerializationContext{}
 			}
-			contexts[instID] = nexusSerializationContextFromProto(propagated)
+			contexts[instID] = *up.nexusContext
 		}
 	})
 	return contexts

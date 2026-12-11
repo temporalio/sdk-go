@@ -477,6 +477,24 @@ func TestObjectKey_NoTargetWithNamespace(t *testing.T) {
 	assert.Equal(t, "v0/ns/my%2Fns/d/sha256/abc123", objectKey(nil, "my/ns", "abc123"))
 }
 
+func TestObjectKey_NexusInfo(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Endpoint: "my/endpoint", Service: "my-service", Operation: "my-op"}
+	assert.Equal(t,
+		"v0/ep/my%2Fendpoint/sv/my-service/op/my-op/d/sha256/abc123",
+		objectKey(target, "ambient-ns", "abc123"),
+	)
+}
+
+func TestObjectKey_NexusInfo_EmptyFields(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Endpoint: "my-endpoint"}
+	assert.Equal(t, "v0/ep/my-endpoint/sv/null/op/null/d/sha256/abc123", objectKey(target, "ambient-ns", "abc123"))
+}
+
+func TestObjectKey_NexusInfoWithoutEndpointUsesAmbientNamespace(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Service: "my-service", Operation: "my-op"}
+	assert.Equal(t, "v0/ns/my%2Fns/d/sha256/abc123", objectKey(target, "my/ns", "abc123"))
+}
+
 func TestObjectKey_TargetNamespaceOverridesAmbient(t *testing.T) {
 	workflowTarget := converter.StorageDriverWorkflowInfo{
 		Namespace:    "target-ns",

@@ -11,19 +11,24 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/proxy"
 	querypb "go.temporal.io/api/query/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/api/workflowservicemock/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
+	"go.temporal.io/sdk/internal/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1872,4 +1877,182 @@ func TestFixedSizeNexusPollRequestsReportConfiguredPollerCount(t *testing.T) {
 	_, err := ntp.poll(t.Context(), pollerGroupLease{})
 	require.NoError(t, err)
 	require.Equal(t, int32(maximumPollers), reported.GetTargetPollers())
+}
+
+type storageTargetRecordingVisitor struct {
+	targets map[string]converter.StorageDriverTargetInfo
+}
+
+func (v *storageTargetRecordingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	for _, p := range payloads {
+		var label string
+		if err := converter.GetDefaultDataConverter().FromPayload(p, &label); err != nil {
+			return nil, err
+		}
+		v.targets[label] = extstore.StorageTargetFromContext(ctx)
+	}
+	return payloads, nil
+}
+
+func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
+	dc := converter.GetDefaultDataConverter()
+	payload := func(label string) *commonpb.Payload {
+		p, err := dc.ToPayload(label)
+		require.NoError(t, err)
+		return p
+	}
+	summary := func(label string) *sdkpb.UserMetadata {
+		return &sdkpb.UserMetadata{Summary: payload(label)}
+	}
+	systemNexus := &commandpb.ScheduleNexusOperationCommandAttributes{
+		Endpoint: systemNexusEndpoint, Service: "system-service", Operation: "system-operation",
+		Input: payload("system nexus input"),
+	}
+	outcome := func(updateID, label string) *protocolpb.Message {
+		return &protocolpb.Message{
+			ProtocolInstanceId: updateID,
+			Body: protocol.MustMarshalAny(&update.Response{
+				Meta: &update.Meta{UpdateId: updateID},
+				Outcome: &update.Outcome{Value: &update.Outcome_Success{
+					Success: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload(label)}},
+				}},
+			}),
+		}
+	}
+	rejection := &protocolpb.Message{
+		ProtocolInstanceId: "nexus-rejected",
+		Body: protocol.MustMarshalAny(&update.Rejection{
+			RejectedRequest: &update.Request{
+				Meta:  &update.Meta{UpdateId: "nexus-rejected"},
+				Input: &update.Input{Args: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("nexus rejected input")}}},
+			},
+		}),
+	}
+	request := &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Messages: []*protocolpb.Message{
+			outcome("nexus-update", "nexus update outcome"),
+			rejection,
+			outcome("plain-update", "plain update outcome"),
+		},
+		Commands: []*commandpb.Command{
+			{
+				UserMetadata: summary("child summary"),
+				Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
+					StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
+						WorkflowId: "child", WorkflowType: &commonpb.WorkflowType{Name: "ChildType"},
+						Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("child input")}},
+					},
+				},
+			},
+			{
+				UserMetadata: summary("signal summary"),
+				Attributes: &commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes{
+					SignalExternalWorkflowExecutionCommandAttributes: &commandpb.SignalExternalWorkflowExecutionCommandAttributes{
+						Execution: &commonpb.WorkflowExecution{WorkflowId: "signaled"},
+						Input:     &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("signal input")}},
+					},
+				},
+			},
+			{
+				UserMetadata: summary("nexus summary"),
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+						Endpoint: "endpoint", Service: "service", Operation: "operation",
+						Input: payload("nexus input"),
+					},
+				},
+			},
+			{
+				UserMetadata: summary("system nexus summary"),
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: systemNexus,
+				},
+			},
+			{
+				UserMetadata: summary("undeclared system nexus summary"),
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+						Endpoint: systemNexusEndpoint, Service: "system-service", Operation: "undeclared-operation",
+						Input: payload("undeclared system nexus input"),
+					},
+				},
+			},
+			{
+				UserMetadata: summary("continue-as-new summary"),
+				Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+					ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+						Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("continue-as-new input")}},
+					},
+				},
+			},
+			{
+				UserMetadata: summary("complete summary"),
+				Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+					CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{
+						Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("complete result")}},
+					},
+				},
+			},
+		},
+	}
+	current := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", RunID: "run", WorkflowType: "WorkflowType"}
+	destination := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "destination"}
+	recorder := &storageTargetRecordingVisitor{targets: map[string]converter.StorageDriverTargetInfo{}}
+	workflowInfo := &WorkflowInfo{
+		Namespace:               "ns",
+		WorkflowExecution:       WorkflowExecution{ID: "wf", RunID: "run"},
+		WorkflowType:            WorkflowType{Name: "WorkflowType"},
+		ParentWorkflowExecution: &WorkflowExecution{ID: "parent", RunID: "parent-run"},
+	}
+	nexusContext := converter.NexusSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"}
+	visitor := &commandAwarePayloadVisitor{
+		innerVisitor: recorder,
+		workflowInfo: workflowInfo,
+		references: &workflowTaskOutboundReferenceContexts{
+			workflowInfo:  workflowInfo,
+			dataConverter: dc,
+			updateContexts: map[string]converter.SerializationContext{
+				"nexus-update":   nexusContext,
+				"nexus-rejected": nexusContext,
+			},
+		},
+		nexusStorageTargets: map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo{
+			systemNexus: destination,
+		},
+	}
+	require.NoError(t, visitProtoPayloads(extstore.WithStorageTarget(t.Context(), current), visitor, request, 0))
+
+	require.Equal(t, map[string]converter.StorageDriverTargetInfo{
+		"child summary":                   converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "child", WorkflowType: "ChildType"},
+		"child input":                     converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "child", WorkflowType: "ChildType"},
+		"signal summary":                  current,
+		"signal input":                    converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "signaled"},
+		"nexus summary":                   current,
+		"nexus input":                     converter.StorageDriverNexusInfo{Endpoint: "endpoint", Service: "service", Operation: "operation"},
+		"system nexus summary":            current,
+		"system nexus input":              destination,
+		"undeclared system nexus summary": current,
+		"undeclared system nexus input":   current,
+		"continue-as-new summary":         current,
+		"continue-as-new input":           converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", WorkflowType: "WorkflowType"},
+		"complete summary":                current,
+		"complete result":                 converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "parent", RunID: "parent-run"},
+		"nexus update outcome":            nexusStorageTarget(nexusContext),
+		"nexus rejected input":            nexusStorageTarget(nexusContext),
+		"plain update outcome":            current,
+	}, recorder.targets)
+}
+
+func TestCommandStorageTargetClassifiesEveryCommand(t *testing.T) {
+	visitor := &commandAwarePayloadVisitor{workflowInfo: &WorkflowInfo{Namespace: "ns"}}
+	current := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", RunID: "run"}
+	attributes := (&commandpb.Command{}).ProtoReflect().Descriptor().Oneofs().ByName("attributes")
+	require.NotNil(t, attributes)
+	for i := 0; i < attributes.Fields().Len(); i++ {
+		field := attributes.Fields().Get(i)
+		command := (&commandpb.Command{}).ProtoReflect()
+		command.Set(field, command.NewField(field))
+		target := visitor.commandStorageTarget(current, command.Interface().(*commandpb.Command))
+		require.NotNil(t, target, "commandStorageTarget does not list %s; decide where its payloads are stored", field.Name())
+	}
 }
