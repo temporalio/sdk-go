@@ -1209,7 +1209,7 @@ func (s *coroutineState) call(timeout time.Duration) error {
 		msg := fmt.Sprintf("[TMPRL1101] Potential deadlock detected: "+
 			"workflow goroutine %q didn't yield for over %s", s.name, timeout)
 		s.closed.Store(true)
-		return newWorkflowPanicError(msg, st)
+		return &workflowPanicError{value: msg, stackTrace: st, deadlock: true}
 	}
 }
 
