@@ -150,11 +150,6 @@ func (up *updateProtocol) HandleMessage(msg *protocolpb.Message) error {
 		up.nexusContext = &nexusContext
 		up.outcomeDataConverter = converter.WithDataConverterSerializationContext(up.env.GetRootDataConverter(), nexusContext)
 		up.outcomeFailureConverter = converter.WithFailureConverterSerializationContext(up.env.GetRootFailureConverter(), nexusContext)
-		if recorder, ok := up.env.(interface {
-			recordNexusUpdateStorageTarget(updateID string, target converter.StorageDriverNexusInfo)
-		}); ok {
-			recorder.recordNexusUpdateStorageTarget(up.protoInstanceID, nexusStorageTarget(nexusContext))
-		}
 	}
 	up.requireState("update request", updateStateNew)
 	up.requestMsgID = msg.GetId()

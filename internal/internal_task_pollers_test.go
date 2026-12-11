@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
+	"go.temporal.io/sdk/internal/protocol"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -1907,7 +1908,32 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 		Endpoint: systemNexusEndpoint, Service: "system-service", Operation: "system-operation",
 		Input: payload("system nexus input"),
 	}
+	outcome := func(updateID, label string) *protocolpb.Message {
+		return &protocolpb.Message{
+			ProtocolInstanceId: updateID,
+			Body: protocol.MustMarshalAny(&update.Response{
+				Meta: &update.Meta{UpdateId: updateID},
+				Outcome: &update.Outcome{Value: &update.Outcome_Success{
+					Success: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload(label)}},
+				}},
+			}),
+		}
+	}
+	rejection := &protocolpb.Message{
+		ProtocolInstanceId: "nexus-rejected",
+		Body: protocol.MustMarshalAny(&update.Rejection{
+			RejectedRequest: &update.Request{
+				Meta:  &update.Meta{UpdateId: "nexus-rejected"},
+				Input: &update.Input{Args: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload("nexus rejected input")}}},
+			},
+		}),
+	}
 	request := &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Messages: []*protocolpb.Message{
+			outcome("nexus-update", "nexus update outcome"),
+			rejection,
+			outcome("plain-update", "plain update outcome"),
+		},
 		Commands: []*commandpb.Command{
 			{
 				UserMetadata: summary("child summary"),
@@ -1972,13 +1998,23 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 	current := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", RunID: "run", WorkflowType: "WorkflowType"}
 	destination := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "destination"}
 	recorder := &storageTargetRecordingVisitor{targets: map[string]converter.StorageDriverTargetInfo{}}
+	workflowInfo := &WorkflowInfo{
+		Namespace:               "ns",
+		WorkflowExecution:       WorkflowExecution{ID: "wf", RunID: "run"},
+		WorkflowType:            WorkflowType{Name: "WorkflowType"},
+		ParentWorkflowExecution: &WorkflowExecution{ID: "parent", RunID: "parent-run"},
+	}
+	nexusContext := converter.NexusSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"}
 	visitor := &commandAwarePayloadVisitor{
 		innerVisitor: recorder,
-		workflowInfo: &WorkflowInfo{
-			Namespace:               "ns",
-			WorkflowExecution:       WorkflowExecution{ID: "wf", RunID: "run"},
-			WorkflowType:            WorkflowType{Name: "WorkflowType"},
-			ParentWorkflowExecution: &WorkflowExecution{ID: "parent", RunID: "parent-run"},
+		workflowInfo: workflowInfo,
+		references: &workflowTaskOutboundReferenceContexts{
+			workflowInfo:  workflowInfo,
+			dataConverter: dc,
+			updateContexts: map[string]converter.SerializationContext{
+				"nexus-update":   nexusContext,
+				"nexus-rejected": nexusContext,
+			},
 		},
 		nexusStorageTargets: map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo{
 			systemNexus: destination,
@@ -2001,5 +2037,8 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 		"continue-as-new input":           converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", WorkflowType: "WorkflowType"},
 		"complete summary":                current,
 		"complete result":                 converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "parent", RunID: "parent-run"},
+		"nexus update outcome":            nexusStorageTarget(nexusContext),
+		"nexus rejected input":            nexusStorageTarget(nexusContext),
+		"plain update outcome":            current,
 	}, recorder.targets)
 }

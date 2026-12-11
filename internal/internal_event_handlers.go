@@ -414,13 +414,6 @@ func (wc *workflowEnvironmentImpl) WorkflowInfo() *WorkflowInfo {
 	return wc.workflowInfo
 }
 
-func (wc *workflowEnvironmentImpl) recordNexusUpdateStorageTarget(updateID string, target converter.StorageDriverNexusInfo) {
-	if wc.workflowInfo.nexusUpdateStorageTargets == nil {
-		wc.workflowInfo.nexusUpdateStorageTargets = make(map[string]converter.StorageDriverNexusInfo)
-	}
-	wc.workflowInfo.nexusUpdateStorageTargets[updateID] = target
-}
-
 func (wc *workflowEnvironmentImpl) TypedSearchAttributes() SearchAttributes {
 	return convertToTypedSearchAttributes(wc.logger, wc.workflowInfo.SearchAttributes.GetIndexedFields())
 }

@@ -413,17 +413,11 @@ func TestNexusBackedUpdateOutcomeSerializationContext(t *testing.T) {
 		propagated        *nexuspb.PropagatedSerializationContext
 		expectedContext   converter.SerializationContext
 		expectedSignature string
-		expectedTargets   map[string]converter.StorageDriverNexusInfo
 		expectedContexts  map[string]converter.SerializationContext
 	}{
 		// A Nexus handler returns the update's outcome to its caller.
 		{
 			name: "nexus-backed", propagated: nexusSerializationContextToProto(nexusContext), expectedContext: nexusContext, expectedSignature: "endpoint:service:operation",
-			expectedTargets: map[string]converter.StorageDriverNexusInfo{
-				"succeeded": nexusStorageTarget(nexusContext),
-				"failed":    nexusStorageTarget(nexusContext),
-				"rejected":  nexusStorageTarget(nexusContext),
-			},
 			expectedContexts: map[string]converter.SerializationContext{
 				"succeeded": nexusContext,
 				"failed":    nexusContext,
@@ -470,7 +464,6 @@ func TestNexusBackedUpdateOutcomeSerializationContext(t *testing.T) {
 				{context: tc.expectedContext, direction: "encode"},
 				{context: tc.expectedContext, direction: "encode"},
 			}, failureConverter.captured())
-			require.Equal(t, tc.expectedTargets, env.workflowInfo.nexusUpdateStorageTargets)
 
 			protocols := protocol.NewRegistry()
 			for _, up := range []*updateProtocol{succeeded, failed, rejected} {

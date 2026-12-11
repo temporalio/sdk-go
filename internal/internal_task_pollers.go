@@ -2493,13 +2493,22 @@ func (v *commandAwarePayloadVisitor) storageTarget(msg proto.Message) converter.
 			Operation: m.GetOperation(),
 		}
 	case *updatepb.Response:
-		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetMeta().GetUpdateId()]; ok {
-			return target
-		}
+		return v.updateOutcomeStorageTarget(m.GetMeta().GetUpdateId())
 	case *updatepb.Rejection:
-		if target, ok := v.workflowInfo.nexusUpdateStorageTargets[m.GetRejectedRequest().GetMeta().GetUpdateId()]; ok {
-			return target
-		}
+		return v.updateOutcomeStorageTarget(m.GetRejectedRequest().GetMeta().GetUpdateId())
+	}
+	return nil
+}
+
+// updateOutcomeStorageTarget returns the Nexus target for the outcome of an update
+// that a Nexus handler sent, or nil for any other update.
+func (v *commandAwarePayloadVisitor) updateOutcomeStorageTarget(updateID string) converter.StorageDriverTargetInfo {
+	if v.references == nil {
+		return nil
+	}
+	// The server uses the update ID as the update's protocol instance ID.
+	if nexusContext, ok := v.references.updateContexts[updateID].(converter.NexusSerializationContext); ok {
+		return nexusStorageTarget(nexusContext)
 	}
 	return nil
 }
