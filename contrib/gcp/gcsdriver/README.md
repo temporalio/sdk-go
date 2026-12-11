@@ -64,7 +64,7 @@ Characters outside GCS's safe set are percent-encoded per byte of their UTF-8 re
 
 ## Notes
 
-- Nexus Operation payloads are scoped by Endpoint, not Namespace: the caller and the handler of an Operation can run in different Namespaces, and each reads what the other stores. Grant both access to the `v0/ep/<endpoint>/` prefix.
+- Nexus Operation payloads are scoped by Endpoint, not Namespace: the caller and the handler of an Operation can run in different Namespaces, and each reads what the other stores. Grant both access to the `v0/ep/<endpoint>/` prefix. Until both sides run an SDK version with Nexus targets against server 1.30.0 or later, some of an Operation's payloads are written outside `v0/ep/`, scoped by the writing side's Namespace instead: by a handler on an older server or SDK version, and by a caller on an older SDK version. Until then, also grant each side read access to the other side's `v0/ns/<namespace>/` prefix.
 - Any driver used to store payloads must also be configured on the component that retrieves them. If the client stores Workflow inputs using this driver, the worker must include it in its `ExternalStorage.Drivers` list to retrieve them.
 - The target GCS bucket must already exist.
 - Identical serialized bytes within the same Namespace and Workflow (or Standalone Activity) share the same GCS object and the object name is content-addressable within that scope. The same bytes used across different Workflows or Namespaces produce distinct GCS objects because the object name includes the Namespace and Workflow/Standalone Activity identifiers.
