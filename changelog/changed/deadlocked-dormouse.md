@@ -1,0 +1,1 @@
+With `FailWorkflow`, a deadlock timeout (TMPRL1101) now fails the workflow without sending other commands or protocol messages from that task. Queries on the task fail without running their handlers, because the workflow goroutine may still be changing state.

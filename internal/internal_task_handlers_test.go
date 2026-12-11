@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -726,6 +727,76 @@ func (t *TaskHandlersTestSuite) TestReplayFlagAfterDeadlock() {
 		require.ErrorContains(st, err, "TMPRL1101")
 		<-done
 	})
+}
+
+func (t *TaskHandlersTestSuite) TestFailWorkflowTaskOutput() {
+	for _, tc := range []struct {
+		name     string
+		deadlock bool
+	}{{"Deadlock", true}, {"OrdinaryPanic", false}} {
+		t.Run(tc.name, func() {
+			done := make(chan struct{})
+			queryRan := false
+			registry := newRegistry()
+			registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+				defer close(done)
+				if err := SetQueryHandler(ctx, "state", func() (int, error) {
+					queryRan = true
+					return 1, nil
+				}); err != nil {
+					return err
+				}
+				NewTimer(ctx, time.Hour)
+				if !tc.deadlock {
+					panic("[TMPRL1101] user panic, not a detector timeout")
+				}
+				state := getCoroutineState(ctx)
+				SideEffect(ctx, func(Context) any {
+					// Finish producing the marker while the worker builds its response.
+					for !state.closed.Load() {
+						runtime.Gosched()
+					}
+					return 1
+				})
+				return nil
+			}, RegisterWorkflowOptions{Name: tc.name})
+
+			params := t.getTestWorkerExecutionParams()
+			params.WorkflowPanicPolicy = FailWorkflow
+			params.DeadlockDetectionTimeout = 50 * time.Millisecond
+			handler := newWorkflowTaskHandler(params, nil, registry)
+			task := workflowTask{task: createWorkflowTaskWithQueries([]*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+					TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+				}),
+			}, 0, tc.name, map[string]*querypb.WorkflowQuery{"q": {QueryType: "state"}}, true)}
+			wfctx := t.mustWorkflowContextImpl(&task, handler)
+			wfctx.newMessages = []*protocolpb.Message{{Id: "queued"}}
+			completion, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+			<-done
+			wfctx.Unlock(err)
+			t.Require().NoError(err)
+			resp := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			if tc.deadlock {
+				t.Require().Len(resp.Commands, 1)
+				t.Empty(resp.Messages)
+				t.Nil(resp.MeteringMetadata)
+				t.Nil(resp.SdkMetadata)
+				t.False(queryRan)
+				t.Equal(enumspb.QUERY_RESULT_TYPE_FAILED, resp.QueryResults["q"].GetResultType())
+				t.Contains(resp.QueryResults["q"].GetErrorMessage(), "TMPRL1101")
+			} else {
+				t.Require().Len(resp.Commands, 2)
+				t.Equal(enumspb.COMMAND_TYPE_START_TIMER, resp.Commands[0].GetCommandType())
+				t.Len(resp.Messages, 1)
+				t.True(queryRan)
+				t.Equal(enumspb.QUERY_RESULT_TYPE_ANSWERED, resp.QueryResults["q"].GetResultType())
+			}
+			last := resp.Commands[len(resp.Commands)-1]
+			t.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, last.GetCommandType())
+			t.Contains(last.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
+		})
+	}
 }
 
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ReleasedCacheRunsUncached() {
