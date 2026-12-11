@@ -118,6 +118,7 @@ type (
 	// It may never transition to the started state if the operation completes synchronously.
 	// Valid transitions:
 	// commandStateCreated -> commandStateCommandSent
+	// commandStateCreated -> commandStateCanceledBeforeSent
 	// commandStateCommandSent - (NexusOperationScheduled) -> commandStateInitiated
 	// commandStateInitiated - (NexusOperationStarted) -> commandStateStarted
 	// commandStateInitiated - (NexusOperation(Completed|Failed|Canceled|TimedOut)) -> commandStateCompleted
@@ -126,6 +127,9 @@ type (
 		*commandStateMachineBase
 		// Unique sequence number for identifying this machine SDK side.
 		seq int64
+		// Predicted event ID before the schedule command is sent. Used to
+		// reindex later commands if this operation is canceled before send.
+		predictedEventID int64
 		// Event ID of the NexusOperationScheduled event for correlating progress events with this machine.
 		scheduledEventID int64
 		attributes       *commandpb.ScheduleNexusOperationCommandAttributes
@@ -983,7 +987,11 @@ func (sm *nexusOperationStateMachine) handleCompletionEvent() {
 
 func (sm *nexusOperationStateMachine) cancel() {
 	// Already canceled or already completed.
-	if sm.cancelation != nil || sm.state == commandStateCompleted {
+	if sm.cancelation != nil || sm.state == commandStateCompleted || sm.state == commandStateCanceledBeforeSent {
+		return
+	}
+	if sm.state == commandStateCreated {
+		sm.commandStateMachineBase.cancel()
 		return
 	}
 
@@ -994,11 +1002,6 @@ func (sm *nexusOperationStateMachine) cancel() {
 	cancelCmd.eventGroupMarkers = sm.eventGroupMarkers
 	sm.cancelation = cancelCmd
 	sm.helper.addCommand(cancelCmd)
-
-	// No need to actually send the cancelation, mark the state machine as completed.
-	if sm.state == commandStateCreated {
-		cancelCmd.handleCompletionEvent()
-	}
 }
 
 func (d *requestCancelNexusOperationStateMachine) getCommand() *commandpb.Command {
@@ -1231,6 +1234,7 @@ func (h *commandsHelper) scheduleNexusOperation(
 	eventGroupMarkers []*sdk.EventGroupMarker,
 ) *nexusOperationStateMachine {
 	command := h.newNexusOperationStateMachine(seq, attributes, startMetadata)
+	command.predictedEventID = h.getNextID()
 	command.eventGroupMarkers = eventGroupMarkers
 	h.addCommand(command)
 	return command
@@ -1298,6 +1302,9 @@ func (h *commandsHelper) handleNexusOperationCancelRequestDelivered(scheduledEve
 
 func (h *commandsHelper) requestCancelNexusOperation(seq int64) commandStateMachine {
 	command := h.getNexusOperationCommand(seq)
+	if command.getState() == commandStateCanceledBeforeSent {
+		return command
+	}
 	command.cancel()
 	// If we haven't sent the command yet, ensure that it doesn't get mapped to the wrong scheduledEventID.
 	if command.getState() != commandStateCanceledBeforeSent {
@@ -1310,6 +1317,34 @@ func (h *commandsHelper) requestCancelNexusOperation(seq int64) commandStateMach
 			break
 		}
 	}
+	if elem, ok := h.commands[command.getID()]; ok {
+		// Commands queued after the Nexus operation now occupy earlier history
+		// event IDs. Activities retain their predicted schedule ID for later
+		// event correlation and cancellation commands, so update those too.
+		for next := elem.Next(); next != nil; next = next.Next() {
+			switch sm := next.Value.(commandStateMachine).(type) {
+			case *nexusOperationStateMachine:
+				sm.predictedEventID--
+			case *activityCommandStateMachine:
+				delete(h.scheduledEventIDToActivityID, sm.scheduleID)
+				sm.scheduleID--
+				h.scheduledEventIDToActivityID[sm.scheduleID] = sm.attributes.GetActivityId()
+			case *cancelActivityStateMachine:
+				if sm.attributes.ScheduledEventId <= command.(*nexusOperationStateMachine).predictedEventID {
+					continue
+				}
+				delete(h.commands, sm.getID())
+				sm.attributes.ScheduledEventId--
+				sm.id = makeCommandID(commandTypeRequestCancelActivityTask, strconv.FormatInt(sm.attributes.ScheduledEventId, 10))
+				h.commands[sm.getID()] = next
+			}
+		}
+		h.orderedCommands.Remove(elem)
+		delete(h.commands, command.getID())
+	}
+	// Neither the schedule nor a cancel command is sent, so the predicted history
+	// event ID for the next command must not include this operation.
+	h.nextCommandEventID--
 	return command
 }
 
