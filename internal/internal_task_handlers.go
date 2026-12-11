@@ -716,7 +716,7 @@ func (w *workflowExecutionContextImpl) clearState() {
 	eventHandler := w.getEventHandler()
 	if eventHandler != nil {
 		// Set isReplay to true to prevent user code in defer guarded by !isReplaying() from running
-		eventHandler.isReplay = true
+		eventHandler.isReplay.Store(true)
 		eventHandler.Close()
 		w.eventHandler = nil
 	}
