@@ -38,8 +38,9 @@ func (c *FastForwardConfig) toProto() *commonpb.FastForwardConfig {
 		return nil
 	}
 	return &commonpb.FastForwardConfig{
-		Id:       c.ID,
-		Duration: durationpb.New(c.Duration),
+		Id:                           c.ID,
+		Duration:                     durationpb.New(c.Duration),
+		EnableFastForwardPropagation: c.EnableFastForwardPropagation,
 	}
 }
 
@@ -60,8 +61,9 @@ func fastForwardConfigFromProto(p *commonpb.FastForwardConfig) *FastForwardConfi
 		return nil
 	}
 	return &FastForwardConfig{
-		ID:       p.GetId(),
-		Duration: p.GetDuration().AsDuration(),
+		ID:                           p.GetId(),
+		Duration:                     p.GetDuration().AsDuration(),
+		EnableFastForwardPropagation: p.GetEnableFastForwardPropagation(),
 	}
 }
 
@@ -120,9 +122,14 @@ func FastForwardWorkflow(
 			options.Duration)
 	}
 	if options.Duration == 0 {
+		if options.EnableFastForwardPropagation {
+			return false, errors.New(
+				"FastForwardWorkflow needs a non-zero Duration to set EnableFastForwardPropagation")
+		}
 		return enableUnboundedAndWait(ctx, wc, run)
 	}
-	return doBoundedFastForward(ctx, wc, run, options.Duration)
+	return doBoundedFastForward(
+		ctx, wc, run, options.Duration, options.EnableFastForwardPropagation)
 }
 
 // GetWorkflowTimeSkippingInfo fetches the workflow's [TimeSkippingInfo] via
@@ -202,6 +209,7 @@ const applyTimeSkippingConfigAttempts = 5
 // has been superseded fails with NotFound, and is retried.
 func applyTimeSkippingConfig(
 	ctx context.Context, c Client, run WorkflowRun, firstExecutionRunID, ffID string, d *time.Duration,
+	enablePropagation bool,
 ) error {
 	workflowID := run.GetID()
 	for attempt := 0; attempt < applyTimeSkippingConfigAttempts; attempt++ {
@@ -227,7 +235,11 @@ func applyTimeSkippingConfig(
 			carryOverFrom(live.info.EffectiveConfig, &tsc)
 		}
 		if d != nil {
-			tsc.FastForwardConfig = &FastForwardConfig{ID: ffID, Duration: *d}
+			tsc.FastForwardConfig = &FastForwardConfig{
+				ID:                           ffID,
+				Duration:                     *d,
+				EnableFastForwardPropagation: enablePropagation,
+			}
 		}
 
 		err = updateTimeSkippingConfig(ctx, c, workflowID, live.runID, tsc)
@@ -382,13 +394,16 @@ func verifyPollOutcome(
 
 func doBoundedFastForward(
 	ctx context.Context, wc *WorkflowClient, run WorkflowRun, d time.Duration,
+	enablePropagation bool,
 ) (bool, error) {
 	firstExecutionRunID, err := executionChainOf(ctx, wc, run)
 	if err != nil {
 		return false, err
 	}
 	ffID := uuid.NewString()
-	if err := applyTimeSkippingConfig(ctx, wc, run, firstExecutionRunID, ffID, &d); err != nil {
+	if err := applyTimeSkippingConfig(
+		ctx, wc, run, firstExecutionRunID, ffID, &d, enablePropagation,
+	); err != nil {
 		return false, err
 	}
 	res, err := wc.pollWorkflowTimeSkipping(ctx, run.GetID(), ffID)
@@ -415,7 +430,9 @@ func enableUnboundedAndWait(
 	if err != nil {
 		return false, err
 	}
-	if err := applyTimeSkippingConfig(ctx, wc, run, firstExecutionRunID, "", nil); err != nil {
+	if err := applyTimeSkippingConfig(
+		ctx, wc, run, firstExecutionRunID, "", nil, false,
+	); err != nil {
 		return false, err
 	}
 	// Watch history until the full execution chain ends.
@@ -518,8 +535,12 @@ func FastForwardSchedule(
 
 	ffID := uuid.NewString()
 	tsc := TimeSkippingConfig{
-		Enabled:           true,
-		FastForwardConfig: &FastForwardConfig{ID: ffID, Duration: options.Duration},
+		Enabled: true,
+		FastForwardConfig: &FastForwardConfig{
+			ID:                           ffID,
+			Duration:                     options.Duration,
+			EnableFastForwardPropagation: options.EnableFastForwardPropagation,
+		},
 	}
 	cur, err := GetScheduleTimeSkippingInfo(ctx, handle)
 	if err != nil {
