@@ -235,6 +235,9 @@ func TestNexusExternalStorageOperationSummary(t *testing.T) {
 // client stores the operation's input and summary against the operation.
 func TestNexusExternalStorageStandaloneOperation(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
+		t.SkipNow()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -395,6 +398,9 @@ func runNexusBackedOperation(
 // stores its result, which goes back to the Nexus caller, against the operation.
 func TestNexusExternalStorageWorkflowBackedResult(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_NEXUS_SERIALIZATION_CONTEXT_TESTS") != "" {
+		t.Skip("server does not support propagated Nexus serialization context")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -422,6 +428,9 @@ func TestNexusExternalStorageWorkflowBackedResult(t *testing.T) {
 // stores its failure against the operation.
 func TestNexusExternalStorageWorkflowBackedFailure(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_NEXUS_SERIALIZATION_CONTEXT_TESTS") != "" {
+		t.Skip("server does not support propagated Nexus serialization context")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -449,6 +458,9 @@ func TestNexusExternalStorageWorkflowBackedFailure(t *testing.T) {
 // Nexus handler stores its result against the operation.
 func TestNexusExternalStorageActivityBackedResult(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_NEXUS_SERIALIZATION_CONTEXT_TESTS") != "" {
+		t.Skip("server does not support propagated Nexus serialization context")
+	}
 	if os.Getenv("DISABLE_STANDALONE_ACTIVITY_TESTS") != "" {
 		t.SkipNow()
 	}
@@ -485,6 +497,9 @@ func TestNexusExternalStorageActivityBackedResult(t *testing.T) {
 // sent is stored against the operation, not the updated workflow.
 func TestNexusExternalStorageUpdateBackedResult(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "Nexus external-storage tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_NEXUS_SERIALIZATION_CONTEXT_TESTS") != "" {
+		t.Skip("server does not support propagated Nexus serialization context")
+	}
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		t.SkipNow()
 	}
