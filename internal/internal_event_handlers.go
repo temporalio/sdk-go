@@ -709,7 +709,7 @@ func (wc *workflowEnvironmentImpl) RequestCancelNexusOperation(seq int64) {
 	data := command.getData().(*scheduledNexusOperation)
 
 	// Make sure to unblock the futures.
-	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent {
+	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent || command.getState() == commandStateCanceledBeforeSent {
 		if data.startedCallback != nil {
 			data.startedCallback("", ErrCanceled)
 			data.startedCallback = nil

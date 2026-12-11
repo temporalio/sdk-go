@@ -6,12 +6,63 @@ import (
 
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 
 	"go.temporal.io/sdk/converter"
 )
+
+func Test_NexusStateMachine_CancelBeforeSentDoesNotConsumeEventIDs(t *testing.T) {
+	h := newCommandsHelper()
+	h.setCurrentWorkflowTaskStartedEventID(1)
+	first := h.scheduleNexusOperation(1, &commandpb.ScheduleNexusOperationCommandAttributes{}, nil, nil)
+	require.Equal(t, int64(4), h.getNextID())
+
+	h.requestCancelNexusOperation(1)
+	require.Equal(t, commandStateCanceledBeforeSent, first.getState())
+	require.NotContains(t, h.commands, first.getID())
+	require.Empty(t, h.getCommands(true))
+	require.Equal(t, int64(3), h.getNextID())
+
+	h.scheduleNexusOperation(2, &commandpb.ScheduleNexusOperationCommandAttributes{}, nil, nil)
+	commands := h.getCommands(true)
+	require.Len(t, commands, 1)
+	require.Equal(t, enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, commands[0].GetCommandType())
+	h.handleNexusOperationScheduled(&historypb.HistoryEvent{EventId: 3})
+	require.Equal(t, int64(2), h.scheduledEventIDToNexusSeq[3])
+}
+
+func Test_NexusStateMachine_CancelBeforeSentReindexesLaterActivity(t *testing.T) {
+	h := newCommandsHelper()
+	h.setCurrentWorkflowTaskStartedEventID(1)
+	h.scheduleNexusOperation(1, &commandpb.ScheduleNexusOperationCommandAttributes{}, nil, nil)
+	activity := h.scheduleActivityTask(h.getNextID(), &commandpb.ScheduleActivityTaskCommandAttributes{ActivityId: "control"}, nil, nil)
+	h.requestCancelActivityTask("control")
+	h.requestCancelNexusOperation(1)
+
+	require.Equal(t, int64(3), activity.(*activityCommandStateMachine).scheduleID)
+	require.Equal(t, "control", h.scheduledEventIDToActivityID[3])
+	require.NotContains(t, h.scheduledEventIDToActivityID, int64(4))
+	commands := h.getCommands(true)
+	require.Len(t, commands, 2)
+	require.Equal(t, int64(3), commands[1].GetRequestCancelActivityTaskCommandAttributes().GetScheduledEventId())
+	require.Contains(t, h.commands, makeCommandID(commandTypeRequestCancelActivityTask, "3"))
+}
+
+func Test_NexusStateMachine_CancelBeforeSentPreservesEarlierActivityCancel(t *testing.T) {
+	h := newCommandsHelper()
+	h.setCurrentWorkflowTaskStartedEventID(1)
+	h.scheduleActivityTask(h.getNextID(), &commandpb.ScheduleActivityTaskCommandAttributes{ActivityId: "control"}, nil, nil)
+	h.scheduleNexusOperation(1, &commandpb.ScheduleNexusOperationCommandAttributes{}, nil, nil)
+	h.requestCancelActivityTask("control")
+	h.requestCancelNexusOperation(1)
+
+	commands := h.getCommands(true)
+	require.Len(t, commands, 2)
+	require.Equal(t, int64(3), commands[1].GetRequestCancelActivityTaskCommandAttributes().GetScheduledEventId())
+}
 
 func Test_TimerStateMachine_CancelBeforeSent(t *testing.T) {
 	t.Parallel()
