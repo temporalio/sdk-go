@@ -56,6 +56,16 @@ func (c rejectNexusSystemEnvelopeCodec) Decode(payloads []*commonpb.Payload) ([]
 	return c.PayloadCodec.Decode(payloads)
 }
 
+// decodeOnlyCodec lets a caller send a wire-ready payload while still decoding
+// the handler's encoded storage references.
+type decodeOnlyCodec struct {
+	converter.PayloadCodec
+}
+
+func (decodeOnlyCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
 func TestNexusWorkerSystemPayload(t *testing.T) {
 	skipOnCloud(t, cloudRequiresProvisioning, "creates a Nexus endpoint through Operator Service")
 	for _, externalStorage := range []bool{false, true} {
@@ -74,7 +84,11 @@ func TestNexusWorkerSystemPayload(t *testing.T) {
 				}
 			}
 			callerClient, err := client.NewClientFromExisting(tc.client, client.Options{
-				Namespace:       tc.testConfig.Namespace,
+				Namespace: tc.testConfig.Namespace,
+				DataConverter: converter.NewCodecDataConverter(
+					converter.GetDefaultDataConverter(),
+					decodeOnlyCodec{converter.NewZlibCodec(converter.ZlibCodecOptions{})},
+				),
 				ExternalStorage: storage,
 			})
 			require.NoError(t, err)
@@ -91,7 +105,7 @@ func TestNexusWorkerSystemPayload(t *testing.T) {
 			require.NoError(t, err)
 			defer handlerClient.Close()
 
-			// Send a wire-ready envelope from a caller with no codec; only the nested value is encoded.
+			// Send a wire-ready envelope from a caller that never encodes; only the nested value is encoded.
 			nested, err := dc.ToPayloads("workflow-input")
 			require.NoError(t, err)
 			payload, err := converter.NewProtoPayloadConverter().ToPayload(
