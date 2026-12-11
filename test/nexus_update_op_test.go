@@ -71,6 +71,8 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowOperation() {
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
 	defer cancel()
 
@@ -282,6 +284,9 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowDelayedOperation() {
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
 	defer cancel()
 
@@ -374,6 +379,9 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWithStartWorkflowOperation() {
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
 	defer cancel()
 
