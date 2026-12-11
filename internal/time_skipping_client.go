@@ -23,8 +23,9 @@ type (
 		FastForwardConfig *FastForwardConfig
 
 		// DisablePropagation stops the enabled flag from propagating to executions started
-		// by this one — a child workflow, or a workflow started by a schedule. Virtual
-		// start time still propagates.
+		// by this one — a child workflow, or a workflow started by a schedule. It also
+		// stops EnableFastForwardPropagation, which has no effect once propagation is
+		// off. Virtual start time still propagates.
 		DisablePropagation bool
 
 		// MaxSessionSkipCount caps the number of skips within one time skipping session,
@@ -68,8 +69,8 @@ type (
 
 		// EnableFastForwardPropagation applies this fast-forward's target time to
 		// executions started by this one — a parent's child workflows, or a
-		// schedule's actions.
-		//
+		// schedule's actions. DisablePropagation overrides it: with propagation
+		// off, the target reaches nothing.
 		EnableFastForwardPropagation bool
 	}
 
@@ -133,7 +134,8 @@ type (
 		Duration time.Duration
 
 		// EnableFastForwardPropagation applies the fast-forward's target time to
-		// this workflow's children too. Needs a non-zero Duration.
+		// this workflow's children too. Needs a non-zero Duration, and has no
+		// effect if the workflow's config sets DisablePropagation.
 		EnableFastForwardPropagation bool
 	}
 
@@ -151,7 +153,8 @@ type (
 		Duration time.Duration
 
 		// EnableFastForwardPropagation applies the fast-forward's target time to the
-		// workflows this schedule starts.
+		// workflows this schedule starts. It has no effect if the schedule's config
+		// sets DisablePropagation.
 		EnableFastForwardPropagation bool
 	}
 

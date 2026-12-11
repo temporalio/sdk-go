@@ -14,14 +14,13 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/internal/temporalcli"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/timeskipping"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
-
-const devServerVersion = "v1.10.3-sessions"
 
 type TimeSkippingV2TestSuite struct {
 	*require.Assertions
@@ -46,7 +45,7 @@ func (s *TimeSkippingV2TestSuite) SetupSuite() {
 	// Start our own server because the timeskipping server CHASM flags will not
 	// work for the entire suite.
 	srv, err := timeskipping.StartDevServer(context.Background(), testsuite.DevServerOptions{
-		CachedDownload: testsuite.CachedDownload{Version: devServerVersion},
+		CachedDownload: testsuite.CachedDownload{Version: temporalcli.IntegrationServerVersion},
 		ClientOptions:  &client.Options{Namespace: "default"},
 		LogLevel:       "warn",
 	})

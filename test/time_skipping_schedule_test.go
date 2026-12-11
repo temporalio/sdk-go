@@ -11,9 +11,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/internal/temporalcli"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/timeskipping"
 	"go.temporal.io/sdk/worker"
@@ -41,7 +43,7 @@ func (s *TimeSkippingScheduleTestSuite) SetupSuite() {
 	s.Assertions = require.New(s.T())
 
 	srv, err := timeskipping.StartDevServer(context.Background(), testsuite.DevServerOptions{
-		CachedDownload: testsuite.CachedDownload{Version: devServerVersion},
+		CachedDownload: testsuite.CachedDownload{Version: temporalcli.IntegrationServerVersion},
 		ClientOptions:  &client.Options{Namespace: "default"},
 		LogLevel:       "warn",
 	})
@@ -116,6 +118,65 @@ func (s *TimeSkippingScheduleTestSuite) waitForScheduleActions(
 // workflow actually started, which is what the propagation tests go on to read.
 func hasStartedAction(d *client.ScheduleDescription) bool {
 	return len(d.Info.RecentActions) > 0 && d.Info.RecentActions[0].StartWorkflowResult != nil
+}
+
+// actionStatePropagation fast-forwards a fresh schedule with the given options
+// and returns the time-skipping state its first action inherited.
+func (s *TimeSkippingScheduleTestSuite) actionStatePropagation(
+	ctx context.Context, opts timeskipping.ScheduleFastForwardOptions,
+) *commonpb.TimeSkippingStatePropagation {
+	tq := "tq-" + uuid.NewString()
+	w := s.startScheduleWorker(tq)
+	defer w.Stop()
+
+	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	defer func() { _ = handle.Delete(ctx) }()
+
+	ok, err := timeskipping.FastForwardSchedule(ctx, handle, opts)
+	s.NoError(err)
+	s.True(ok)
+
+	s.waitForScheduleActions(ctx, handle,
+		"expected the schedule to have started a workflow", hasStartedAction)
+	desc, err := handle.Describe(ctx)
+	s.NoError(err)
+	started := desc.Info.RecentActions[0].StartWorkflowResult
+	s.NotNil(started)
+
+	run := s.server.Client().GetWorkflow(ctx, started.WorkflowID, started.FirstExecutionRunID)
+	e, err := findHistoryEvent(ctx, s.server.Client(), run, func(e *historypb.HistoryEvent) bool {
+		return e.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED
+	})
+	s.NoError(err)
+	s.NotNil(e)
+	return e.GetWorkflowExecutionStartedEventAttributes().GetTimeSkippingStatePropagation()
+}
+
+func (s *TimeSkippingScheduleTestSuite) TestFastForwardSchedulePropagatesTargetToActions() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	prop := s.actionStatePropagation(ctx, timeskipping.ScheduleFastForwardOptions{
+		Duration:                     2 * time.Hour,
+		EnableFastForwardPropagation: true,
+	})
+	s.NotNil(prop)
+	s.NotNilf(prop.GetFastForwardTargetTime(),
+		"the schedule's action carries no fast_forward_target_time: %v", prop)
+}
+
+func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleDoesNotPropagateTargetByDefault() {
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	prop := s.actionStatePropagation(ctx, timeskipping.ScheduleFastForwardOptions{
+		Duration: 2 * time.Hour,
+	})
+	s.NotNil(prop)
+	s.Nilf(prop.GetFastForwardTargetTime(),
+		"the action inherited a fast-forward target without EnableFastForwardPropagation: %v", prop)
+	s.Positivef(prop.GetInitialSkippedDuration().AsDuration(),
+		"the action should still inherit the schedule's skipped duration: %v", prop)
 }
 
 func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleRequiresPositiveDuration() {
@@ -377,8 +438,12 @@ func (s *TimeSkippingScheduleTestSuite) TestScheduleWithPropagationDisabled() {
 	s.NoError(timeskipping.SetScheduleTimeSkippingConfig(ctx, handle, timeskipping.ScheduleSetTimeSkippingConfigOptions{
 		Config: &client.TimeSkippingConfig{DisablePropagation: true},
 	}))
+	// Ask for propagation anyway: DisablePropagation has to win.
 	ok, err := timeskipping.FastForwardSchedule(ctx, handle,
-		timeskipping.ScheduleFastForwardOptions{Duration: 2 * time.Hour})
+		timeskipping.ScheduleFastForwardOptions{
+			Duration:                     2 * time.Hour,
+			EnableFastForwardPropagation: true,
+		})
 	s.NoError(err)
 	s.True(ok, "the schedule's own clock should still fast-forward")
 
