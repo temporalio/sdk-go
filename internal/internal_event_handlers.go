@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	commandpb "go.temporal.io/api/command/v1"
@@ -160,8 +161,8 @@ type (
 		cancellationReason    string
 
 		logger                log.Logger
-		isReplay              bool // flag to indicate if workflow is in replay mode
-		enableLoggingInReplay bool // flag to indicate if workflow should enable logging in replay mode
+		isReplay              atomic.Bool // flag to indicate if workflow is in replay mode
+		enableLoggingInReplay bool        // flag to indicate if workflow should enable logging in replay mode
 
 		metricsHandler           metrics.Handler
 		registry                 *registry
@@ -377,7 +378,7 @@ func (wc *workflowEnvironmentImpl) Send(msg *protocolpb.Message, opts ...msgSend
 	for _, opt := range opts {
 		opt(&sendCfg)
 	}
-	canSendCmd := wc.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !wc.isReplay)
+	canSendCmd := wc.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !wc.isReplay.Load())
 	if canSendCmd && sendCfg.addCmd {
 		wc.commandsHelper.addProtocolMessage(msg.Id)
 	}
@@ -583,7 +584,7 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 	}
 	memo, err := GetWorkflowMemo(params.Memo, wc.dataConverter, wc.TryUse(SDKFlagMemoUserDCEncode))
 	if err != nil {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay.Load()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, err)
@@ -591,7 +592,7 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 	}
 	searchAttr, err := SerializeSearchAttributes(params.SearchAttributes, params.TypedSearchAttributes)
 	if err != nil {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay.Load()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, err)
@@ -632,7 +633,7 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 
 	command, err := wc.commandsHelper.startChildWorkflowExecution(attributes, startMetadata, params.EventGroupMarkers)
 	if _, ok := err.(*childWorkflowExistsWithId); ok {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay.Load()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, &ChildWorkflowExecutionAlreadyStartedError{})
@@ -787,7 +788,7 @@ func (wc *workflowEnvironmentImpl) GetContextPropagators() []ContextPropagator {
 }
 
 func (wc *workflowEnvironmentImpl) IsReplaying() bool {
-	return wc.isReplay
+	return wc.isReplay.Load()
 }
 
 func (wc *workflowEnvironmentImpl) GenerateSequenceID() string {
@@ -982,7 +983,7 @@ func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, max
 	}
 
 	var version Version
-	if wc.isReplay {
+	if wc.isReplay.Load() {
 		// GetVersion for changeID is called first time in replay mode, use DefaultVersion
 		version = DefaultVersion
 	} else {
@@ -1002,7 +1003,7 @@ func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, max
 			// Server has a limit for the max size of a single search attribute value. If we exceed the default limit
 			// do not try to upsert as it will cause the workflow to fail.
 			updateSearchAttribute := true
-			if wc.sdkFlags.tryUse(SDKFlagLimitChangeVersionSASize, !wc.isReplay) && len(attr.IndexedFields[TemporalChangeVersion].GetData()) >= changeVersionSearchAttrSizeLimit {
+			if wc.sdkFlags.tryUse(SDKFlagLimitChangeVersionSASize, !wc.isReplay.Load()) && len(attr.IndexedFields[TemporalChangeVersion].GetData()) >= changeVersionSearchAttrSizeLimit {
 				wc.logger.Warn(fmt.Sprintf("Serialized size of %s search attribute update would "+
 					"exceed the maximum value size. Skipping this upsert. Be aware that your "+
 					"visibility records will not include the following patch: %s", TemporalChangeVersion, getChangeVersion(changeID, version)),
@@ -1074,7 +1075,7 @@ func getChangeVersion(changeID string, version Version) string {
 func (wc *workflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, error), callback ResultHandler, summary string, eventGroupMarkers []*sdk.EventGroupMarker) {
 	sideEffectID := wc.getNextSideEffectID()
 	var result *commonpb.Payloads
-	if wc.isReplay {
+	if wc.isReplay.Load() {
 		var ok bool
 		result, ok = wc.sideEffectResult[sideEffectID]
 		if !ok {
@@ -1112,7 +1113,7 @@ func (wc *workflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, erro
 }
 
 func (wc *workflowEnvironmentImpl) TryUse(flag sdkFlag) bool {
-	return wc.sdkFlags.tryUse(flag, !wc.isReplay)
+	return wc.sdkFlags.tryUse(flag, !wc.isReplay.Load())
 }
 
 func (wc *workflowEnvironmentImpl) QueueUpdate(name string, f func()) {
@@ -1179,7 +1180,7 @@ func (wc *workflowEnvironmentImpl) MutableSideEffect(id string, f func() any, eq
 
 	if result := wc.lookupMutableSideEffect(id); result != nil {
 		encodedResult := newEncodedValue(result, wc.GetDataConverter())
-		if wc.isReplay {
+		if wc.isReplay.Load() {
 			// During replay, we only generate a command if there was a known marker
 			// recorded on the next task. We have to append the current command
 			// counter to the user-provided ID to avoid duplicates.
@@ -1197,7 +1198,7 @@ func (wc *workflowEnvironmentImpl) MutableSideEffect(id string, f func() any, eq
 		return wc.recordMutableSideEffect(id, callCount, wc.encodeValue(newValue), summary, eventGroupMarkers)
 	}
 
-	if wc.isReplay {
+	if wc.isReplay.Load() {
 		// This should not happen
 		panicIllegalState(fmt.Sprintf("[TMPRL1100] Non deterministic workflow code change detected. MutableSideEffect API call doesn't have a correspondent event in the workflow history. MutableSideEffect ID: %s", id))
 	}
@@ -1330,7 +1331,7 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 		}
 	}()
 
-	weh.isReplay = isReplay
+	weh.isReplay.Store(isReplay)
 	traceLog(func() {
 		weh.logger.Debug("ProcessEvent",
 			tagEventID, event.GetEventId(),
@@ -1606,7 +1607,7 @@ func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionStarted(
 	// WFT results in inconsistent values for SDKFlags during replay (i.e.
 	// replay sees the _final_ value of applied flags, not intermediate values
 	// as the value varies by WFT)
-	weh.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !weh.isReplay)
+	weh.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !weh.isReplay.Load())
 
 	// Invoke the workflow.
 	weh.workflowDefinition.Execute(weh, attributes.Header, attributes.Input)

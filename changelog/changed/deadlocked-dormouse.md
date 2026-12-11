@@ -1,0 +1,1 @@
+With the `FailWorkflow` panic policy, a workflow failed by the deadlock detector (TMPRL1101) now completes its workflow task with only the fail command. Commands, update messages and local activity results from that task are dropped, and queries in it fail, because the workflow goroutine that didn't yield may still be changing them.

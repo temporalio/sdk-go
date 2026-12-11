@@ -2,14 +2,23 @@ package internal
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/common/metrics"
+	ilog "go.temporal.io/sdk/internal/log"
 )
 
 const (
@@ -168,4 +177,167 @@ func TestDataConverterWithoutDeadlockDetectionContext(t *testing.T) {
 		require.Equal(t, `"t?st"`, result)
 	})
 
+}
+
+func runawayActivity(ctx context.Context) error      { return nil }
+func runawayLocalActivity(ctx context.Context) error { return nil }
+func runawayChildWorkflow(ctx Context) error         { return nil }
+
+func newRunawayNexusService(t *testing.T) *nexus.Service {
+	operation := nexus.NewSyncOperation("operation",
+		func(ctx context.Context, input string, options nexus.StartOperationOptions) (string, error) {
+			return input, nil
+		})
+	service := nexus.NewService("service")
+	require.NoError(t, service.Register(operation))
+	return service
+}
+
+// runawaySDKCalls lists non-blocking SDK calls for a workflow goroutine to keep making after the
+// deadlock detector has given up on it.
+var runawaySDKCalls = []struct {
+	name string
+	call func(ctx Context)
+}{
+	{name: "Go", call: func(ctx Context) { Go(ctx, func(ctx Context) {}) }},
+	{name: "NewChannel", call: func(ctx Context) { NewChannel(ctx) }},
+	{name: "NewSelector", call: func(ctx Context) { NewSelector(ctx) }},
+	{name: "SendAsync", call: func(ctx Context) { NewBufferedChannel(ctx, 1).SendAsync(1) }},
+	{name: "NewTimer", call: func(ctx Context) { NewTimer(ctx, time.Hour) }},
+	{name: "ExecuteActivity", call: func(ctx Context) {
+		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
+		ExecuteActivity(ctx, runawayActivity)
+	}},
+	{name: "CancelActivity", call: func(ctx Context) {
+		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute})
+		ctx, cancel := WithCancel(ctx)
+		ExecuteActivity(ctx, runawayActivity)
+		cancel()
+	}},
+	{name: "ExecuteLocalActivity", call: func(ctx Context) {
+		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Minute})
+		ExecuteLocalActivity(ctx, runawayLocalActivity)
+	}},
+	{name: "ExecuteChildWorkflow", call: func(ctx Context) { ExecuteChildWorkflow(ctx, runawayChildWorkflow) }},
+	{name: "SignalExternalWorkflow", call: func(ctx Context) { SignalExternalWorkflow(ctx, "other-workflow", "", "signal", nil) }},
+	{name: "RequestCancelExternalWorkflow", call: func(ctx Context) { RequestCancelExternalWorkflow(ctx, "other-workflow", "") }},
+	{name: "ExecuteNexusOperation", call: func(ctx Context) {
+		NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "operation", "input", NexusOperationOptions{})
+	}},
+	{name: "SideEffect", call: func(ctx Context) { SideEffect(ctx, func(ctx Context) any { return 1 }) }},
+	{name: "MutableSideEffect", call: func(ctx Context) {
+		MutableSideEffect(ctx, "id", func(ctx Context) any { return 1 }, func(a, b any) bool { return a == b })
+	}},
+	{name: "GetVersion", call: func(ctx Context) { GetVersion(ctx, "change", DefaultVersion, 1) }},
+	{name: "UpsertMemo", call: func(ctx Context) { _ = UpsertMemo(ctx, map[string]any{"k": "v"}) }},
+	{name: "UpsertTypedSearchAttributes", call: func(ctx Context) {
+		_ = UpsertTypedSearchAttributes(ctx, NewSearchAttributeKeyKeyword("key").ValueSet("value"))
+	}},
+	{name: "NewContinueAsNewError", call: func(ctx Context) { _ = NewContinueAsNewError(ctx, "RunawayWorkflow") }},
+	{name: "Logger", call: func(ctx Context) { GetLogger(ctx).Info("runaway") }},
+	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }},
+}
+
+// runawayWorkflow never yields: it makes call in a loop until the call panics because the
+// dispatcher has stopped executing. done is closed when it finishes.
+func runawayWorkflow(call func(ctx Context), done chan<- struct{}) func(ctx Context) error {
+	return func(ctx Context) error {
+		defer close(done)
+		for range 2000 {
+			for start := time.Now(); time.Since(start) < 10*time.Microsecond; {
+			}
+			call(ctx)
+		}
+		return nil
+	}
+}
+
+func waitForRunaway(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		buf := make([]byte, 1<<20)
+		t.Fatalf("runaway workflow goroutine didn't finish\n%s", buf[:runtime.Stack(buf, true)])
+	}
+}
+
+// runRunawayWorkflowTask runs the first workflow task of a runaway workflow through the workflow
+// task handler a real worker uses.
+func runRunawayWorkflowTask(t *testing.T, call func(ctx Context), policy WorkflowPanicPolicy) (*workflowTaskCompletion, error) {
+	done := make(chan struct{})
+	registry := newRegistry()
+	registry.RegisterWorkflowWithOptions(runawayWorkflow(call, done), RegisterWorkflowOptions{Name: "RunawayWorkflow"})
+	registry.RegisterWorkflow(runawayChildWorkflow)
+	registry.RegisterActivity(runawayActivity)
+	registry.RegisterActivity(runawayLocalActivity)
+	params := workerExecutionParameters{
+		TaskQueue:                testWorkflowTaskTaskqueue,
+		Namespace:                testNamespace,
+		Identity:                 "test-id-1",
+		MetricsHandler:           metrics.NopHandler,
+		Logger:                   ilog.NewNopLogger(),
+		FailureConverter:         GetDefaultFailureConverter(),
+		cache:                    newTestWorkerCache(t),
+		capabilities:             &workflowservice.GetSystemInfoResponse_Capabilities{SdkMetadata: true, UpsertMemo: true},
+		DeadlockDetectionTimeout: time.Millisecond,
+		WorkflowPanicPolicy:      policy,
+	}
+	taskHandler := newWorkflowTaskHandler(params, nil, registry)
+	task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+	}, 0, "RunawayWorkflow")}
+	wfctx, err := taskHandler.GetOrCreateWorkflowContext(task.task, task.historyIterator)
+	require.NoError(t, err)
+	completion, err := taskHandler.ProcessWorkflowTask(&task, wfctx, nil)
+	wfctx.Unlock(err)
+	waitForRunaway(t, done)
+	return completion, err
+}
+
+// A workflow goroutine that the deadlock detector gives up on keeps running, and may keep calling
+// the SDK while the rest of the SDK finishes the workflow task. Run with -race to detect
+// unsynchronized access. Each case runs through the test workflow environment and through the
+// workflow task handler a real worker uses, with each workflow panic policy.
+func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
+	for _, tc := range runawaySDKCalls {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("TestWorkflowEnvironment", func(t *testing.T) {
+				done := make(chan struct{})
+				workflowFn := runawayWorkflow(tc.call, done)
+				var suite WorkflowTestSuite
+				env := suite.NewTestWorkflowEnvironment()
+				env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: time.Millisecond})
+				env.RegisterWorkflowWithOptions(workflowFn, RegisterWorkflowOptions{Name: "RunawayWorkflow"})
+				env.RegisterWorkflow(runawayChildWorkflow)
+				env.RegisterActivity(runawayActivity)
+				env.RegisterActivity(runawayLocalActivity)
+				env.RegisterNexusService(newRunawayNexusService(t))
+				env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+				env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+				env.ExecuteWorkflow(workflowFn)
+				require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+				waitForRunaway(t, done)
+			})
+
+			t.Run("BlockWorkflow", func(t *testing.T) {
+				_, err := runRunawayWorkflowTask(t, tc.call, BlockWorkflow)
+				require.ErrorContains(t, err, "TMPRL1101")
+			})
+
+			t.Run("FailWorkflow", func(t *testing.T) {
+				completion, err := runRunawayWorkflowTask(t, tc.call, FailWorkflow)
+				require.NoError(t, err)
+				// Commands from the deadlocked task are dropped, as the runaway goroutine may still be
+				// changing them.
+				commands := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest).GetCommands()
+				require.Len(t, commands, 1)
+				failCommand := commands[0]
+				require.Equal(t, enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, failCommand.GetCommandType())
+				require.Contains(t, failCommand.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
+			})
+		})
+	}
 }

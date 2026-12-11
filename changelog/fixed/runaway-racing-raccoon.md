@@ -1,0 +1,1 @@
+Fixed data races when a workflow goroutine kept running after the deadlock detector (TMPRL1101) gave up on it: on the workflow dispatcher's coroutine list, the replay flag read by SDK calls, the workflow logger and metrics handler, and in `TestWorkflowEnvironment`.

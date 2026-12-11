@@ -265,7 +265,9 @@ const (
 	// without any additional manual intervention.
 	BlockWorkflow = internal.BlockWorkflow
 	// FailWorkflow WorkflowPanicPolicy immediately fails workflow execution if workflow code throws panic or
-	// detects non-determinism. This feature is convenient during development.
+	// detects non-determinism. This feature is convenient during development. If the deadlock detector fails the
+	// workflow, commands from that workflow task are not sent, because the workflow goroutine that didn't yield may
+	// still be changing them.
 	// WARNING: enabling this in production can cause all open workflows to fail on a single bug or bad deployment.
 	FailWorkflow = internal.FailWorkflow
 )
