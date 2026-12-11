@@ -96,6 +96,9 @@ type (
 		// returns the outcome to its caller. See serializationContextFor.
 		outcomeDataConverter    converter.DataConverter
 		outcomeFailureConverter converter.FailureConverter
+		// nexusContext is set when a Nexus handler sent the update. It outlives initialRequest,
+		// which Accept releases before the outcome is sent.
+		nexusContext *converter.NexusSerializationContext
 	}
 
 	// updateHandler is the underlying type that is registered into a workflow
@@ -144,6 +147,7 @@ func (up *updateProtocol) HandleMessage(msg *protocolpb.Message) error {
 	up.initialRequest = &request
 	if propagated := request.GetPropagatedNexusSerializationContext(); propagated != nil {
 		nexusContext := nexusSerializationContextFromProto(propagated)
+		up.nexusContext = &nexusContext
 		up.outcomeDataConverter = converter.WithDataConverterSerializationContext(up.env.GetRootDataConverter(), nexusContext)
 		up.outcomeFailureConverter = converter.WithFailureConverterSerializationContext(up.env.GetRootFailureConverter(), nexusContext)
 		if recorder, ok := up.env.(interface {
