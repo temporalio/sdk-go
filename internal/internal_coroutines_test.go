@@ -96,6 +96,46 @@ func TestDispatcherDeadlockedDefer(t *testing.T) {
 	require.Equal(t, false, value.Load())
 }
 
+type delayedSpawnInterceptor struct {
+	WorkflowOutboundInterceptor
+}
+
+func (i delayedSpawnInterceptor) Go(ctx Context, name string, f func(Context)) Context {
+	// Model descheduling after workflow.Go's checks. Resume once the detector
+	// abandons this coroutine, without synchronizing with the subsequent queue cleanup.
+	state := getCoroutineState(ctx)
+	ResumeDeadlockDetector(ctx)
+	for !state.closed.Load() {
+		runtime.Gosched()
+	}
+	return i.WorkflowOutboundInterceptor.Go(ctx, name, f)
+}
+
+func TestDispatcherSpawnAcrossDeadlock(t *testing.T) {
+	done := make(chan struct{})
+	interceptor, ctx := createRootTestContext()
+	d, _ := newDispatcher(ctx, interceptor, func(ctx Context) {
+		defer close(done)
+		Go(ctx, func(Context) { t.Error("late child ran after timeout") })
+	}, func() bool { return false })
+	d.interceptor = delayedSpawnInterceptor{interceptor}
+	d.deadlockDetector.pause() // start the timeout inside the intercepted workflow.Go
+	defer d.Close()
+
+	require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Millisecond), "TMPRL1101")
+	<-done
+	require.True(t, d.IsDone(), "late workflow.Go registered a child after timeout")
+}
+
+func TestDispatcherClosesPendingEagerChild(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		interceptor, ctx := createRootTestContext()
+		d, _ := newDispatcher(ctx, interceptor, func(Context) {}, func() bool { return false })
+		d.NewCoroutine(ctx, "eager", true, func(Context) { t.Error("child ran during shutdown") })
+		d.Close() // synctest fails if the eager child remains parked at its initial yield
+	})
+}
+
 func TestDispatcherDeferCloseRace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var value atomic.Int32
