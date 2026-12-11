@@ -70,11 +70,10 @@ func init() {
 }
 
 const (
-	ctxTimeout                    = 30 * time.Second
-	namespaceCacheRefreshInterval = 20 * time.Second
-	testContextKey1               = "test-context-key1"
-	testContextKey2               = "test-context-key2"
-	testContextKey3               = "test-context-key3"
+	ctxTimeout      = 30 * time.Second
+	testContextKey1 = "test-context-key1"
+	testContextKey2 = "test-context-key2"
+	testContextKey3 = "test-context-key3"
 )
 
 type IntegrationTestSuite struct {
