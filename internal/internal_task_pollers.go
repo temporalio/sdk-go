@@ -98,8 +98,8 @@ type (
 		pollTimeTracker *pollTimeTracker
 		// Unique identifier for worker
 		workerInstanceKey string
-		// Shared worker receiving commands from the server.
-		namespaceWorker *sharedNamespaceWorker
+		// Resolves the worker control task queue advertised on polls.
+		heartbeatManager *heartbeatManager
 		// Shared snapshot for this worker's task queue.
 		pollerGroupSnapshotStore *pollerGroupSnapshotStore
 		// Server cancels polls on shutdown
@@ -486,7 +486,7 @@ func newWorkflowTaskProcessor(
 			capabilities:                 params.capabilities,
 			pollTimeTracker:              params.pollTimeTracker,
 			workerInstanceKey:            params.workerInstanceKey,
-			namespaceWorker:              params.namespaceWorker,
+			heartbeatManager:             params.heartbeatManager,
 			pollerGroupSnapshotStore:     params.pollerGroupSnapshotStore,
 			workerPollCompleteOnShutdown: params.workerPollCompleteOnShutdown,
 		},
@@ -1624,7 +1624,7 @@ func (wtp *workflowTaskPoller) getPollRequestForKind(queueKind enumspb.TaskQueue
 			wtp.workerDeploymentVersion,
 		),
 		WorkerInstanceKey:      wtp.workerInstanceKey,
-		WorkerControlTaskQueue: wtp.namespaceWorker.controlTaskQueue(),
+		WorkerControlTaskQueue: wtp.heartbeatManager.controlTaskQueue(wtp.namespace),
 		PollerPoolInfo:         wtp.getPollerPoolInfo(),
 	}
 	if wtp.getCapabilities().BuildIdBasedVersioning {
@@ -1924,7 +1924,7 @@ func newActivityTaskPoller(
 			capabilities:                 params.capabilities,
 			pollTimeTracker:              params.pollTimeTracker,
 			workerInstanceKey:            params.workerInstanceKey,
-			namespaceWorker:              params.namespaceWorker,
+			heartbeatManager:             params.heartbeatManager,
 			pollerGroupSnapshotStore:     params.pollerGroupSnapshotStore,
 			workerPollCompleteOnShutdown: params.workerPollCompleteOnShutdown,
 		},
@@ -1977,7 +1977,7 @@ func (atp *activityTaskPoller) poll(
 			atp.workerDeploymentVersion,
 		),
 		WorkerInstanceKey:      atp.workerInstanceKey,
-		WorkerControlTaskQueue: atp.namespaceWorker.controlTaskQueue(),
+		WorkerControlTaskQueue: atp.heartbeatManager.controlTaskQueue(atp.namespace),
 		PollerPoolInfo:         atp.getPollerPoolInfo(),
 	}
 
