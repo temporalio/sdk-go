@@ -2413,7 +2413,7 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 	if v.references != nil {
 		ctx = v.references.contextHook(ctx, msg)
 	}
-	if target := v.storageTarget(msg); target != nil {
+	if target := v.storageTarget(ctx, msg); target != nil {
 		ctx = extstore.WithStorageTarget(ctx, target)
 	}
 
@@ -2426,19 +2426,10 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 
 // storageTarget returns the storage target for the payloads in msg, or nil when
 // they keep the target already in the context.
-func (v *commandAwarePayloadVisitor) storageTarget(msg proto.Message) converter.StorageDriverTargetInfo {
+func (v *commandAwarePayloadVisitor) storageTarget(ctx context.Context, msg proto.Message) converter.StorageDriverTargetInfo {
 	switch m := msg.(type) {
 	case *commandpb.Command:
-		// The server copies a child's user metadata into the child. Every other
-		// command's user metadata stays only in this workflow's history, so only
-		// its attributes get a target of their own.
-		if attrs := m.GetStartChildWorkflowExecutionCommandAttributes(); attrs != nil {
-			return converter.StorageDriverWorkflowInfo{
-				Namespace:    v.workflowInfo.Namespace,
-				WorkflowType: attrs.GetWorkflowType().GetName(),
-				WorkflowID:   attrs.GetWorkflowId(),
-			}
-		}
+		return v.commandStorageTarget(extstore.StorageTargetFromContext(ctx), m)
 	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
 		return converter.StorageDriverWorkflowInfo{
 			Namespace:  v.workflowInfo.Namespace,
@@ -2496,6 +2487,44 @@ func (v *commandAwarePayloadVisitor) storageTarget(msg proto.Message) converter.
 		return v.updateOutcomeStorageTarget(m.GetMeta().GetUpdateId())
 	case *updatepb.Rejection:
 		return v.updateOutcomeStorageTarget(m.GetRejectedRequest().GetMeta().GetUpdateId())
+	}
+	return nil
+}
+
+// commandStorageTarget returns the storage target of a command's user metadata,
+// which its attributes start from. It returns nil only for a command kind it does
+// not list: a test requires every kind to be listed, so that a new kind gets a
+// decision instead of silently inheriting the current target.
+func (v *commandAwarePayloadVisitor) commandStorageTarget(current converter.StorageDriverTargetInfo, command *commandpb.Command) converter.StorageDriverTargetInfo {
+	// The server copies a child's user metadata into the child. Every other
+	// command's user metadata stays only in this workflow's history, so only
+	// its attributes get a target of their own.
+	switch command.GetAttributes().(type) {
+	case *commandpb.Command_StartChildWorkflowExecutionCommandAttributes:
+		child := command.GetStartChildWorkflowExecutionCommandAttributes()
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    v.workflowInfo.Namespace,
+			WorkflowType: child.GetWorkflowType().GetName(),
+			WorkflowID:   child.GetWorkflowId(),
+		}
+	case nil,
+		*commandpb.Command_ScheduleActivityTaskCommandAttributes,
+		*commandpb.Command_StartTimerCommandAttributes,
+		*commandpb.Command_CompleteWorkflowExecutionCommandAttributes,
+		*commandpb.Command_FailWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RequestCancelActivityTaskCommandAttributes,
+		*commandpb.Command_CancelTimerCommandAttributes,
+		*commandpb.Command_CancelWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RequestCancelExternalWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RecordMarkerCommandAttributes,
+		*commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes,
+		*commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes,
+		*commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes,
+		*commandpb.Command_ProtocolMessageCommandAttributes,
+		*commandpb.Command_ModifyWorkflowPropertiesCommandAttributes,
+		*commandpb.Command_ScheduleNexusOperationCommandAttributes,
+		*commandpb.Command_RequestCancelNexusOperationCommandAttributes:
+		return current
 	}
 	return nil
 }

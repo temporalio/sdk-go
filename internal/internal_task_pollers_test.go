@@ -2042,3 +2042,17 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 		"plain update outcome":            current,
 	}, recorder.targets)
 }
+
+func TestCommandStorageTargetClassifiesEveryCommand(t *testing.T) {
+	visitor := &commandAwarePayloadVisitor{workflowInfo: &WorkflowInfo{Namespace: "ns"}}
+	current := converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "wf", RunID: "run"}
+	attributes := (&commandpb.Command{}).ProtoReflect().Descriptor().Oneofs().ByName("attributes")
+	require.NotNil(t, attributes)
+	for i := 0; i < attributes.Fields().Len(); i++ {
+		field := attributes.Fields().Get(i)
+		command := (&commandpb.Command{}).ProtoReflect()
+		command.Set(field, command.NewField(field))
+		target := visitor.commandStorageTarget(current, command.Interface().(*commandpb.Command))
+		require.NotNil(t, target, "commandStorageTarget does not list %s; decide where its payloads are stored", field.Name())
+	}
+}
