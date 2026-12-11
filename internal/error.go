@@ -189,6 +189,7 @@ type (
 	workflowPanicError struct {
 		value      any
 		stackTrace string
+		deadlock   bool // the detector stopped waiting; the workflow goroutine may still be running
 	}
 
 	// ContinueAsNewError contains information about how to continue the workflow as new.

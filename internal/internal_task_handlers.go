@@ -1416,11 +1416,18 @@ func (w *workflowExecutionContextImpl) applyWorkflowPanicPolicy(workflowTask *wo
 		}
 	}
 
-	return w.completeWorkflowTaskOrCodecFailure(workflowTask)
+	return w.completeWorkflowTaskOrCodecFailure(workflowTask, workflowError)
 }
 
-func (w *workflowExecutionContextImpl) completeWorkflowTaskOrCodecFailure(workflowTask *workflowTask) (completion *workflowTaskCompletion, err error) {
+func (w *workflowExecutionContextImpl) completeWorkflowTaskOrCodecFailure(workflowTask *workflowTask, workflowError error) (completion *workflowTaskCompletion, err error) {
 	defer recoverCodecWorkflowTaskFailure(&err)
+	if p, ok := workflowError.(*workflowPanicError); ok && p.deadlock {
+		// BlockWorkflow already returned the task error. For FailWorkflow, send the failure
+		// without collecting commands, messages or local activities from a live goroutine.
+		request := w.wth.completeWorkflow(nil, w.currentWorkflowTask, w, nil, nil, false)
+		w.clearCurrentTask()
+		return &request, nil
+	}
 	return w.CompleteWorkflowTask(workflowTask, true), nil
 }
 
@@ -1939,6 +1946,15 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	messages []*protocolpb.Message,
 	forceNewWorkflowTask bool,
 ) workflowTaskCompletion {
+	// A nil handler means the workflow timed out without yielding. Its mutable state
+	// is off limits, including query handlers and per-task metadata.
+	processQuery := func(query *querypb.WorkflowQuery) (*commonpb.Payloads, error) {
+		if eventHandler == nil {
+			return nil, workflowContext.err
+		}
+		return eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+	}
+	wfInfo := workflowContext.workflowInfo
 	// for query task
 	if task.Query != nil {
 		queryCompletedRequest := &workflowservice.RespondQueryTaskCompletedRequest{
@@ -1953,13 +1969,13 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			return workflowTaskCompletion{rawRequest: queryCompletedRequest}
 		}
 
-		result, err := eventHandler.ProcessQuery(task.Query.GetQueryType(), task.Query.QueryArgs, task.Query.Header)
+		result, err := processQuery(task.Query)
 		if err != nil {
 			queryCompletedRequest.CompletedType = enumspb.QUERY_RESULT_TYPE_FAILED
 			queryCompletedRequest.ErrorMessage = err.Error()
 			wfCtx := converter.WorkflowSerializationContext{
-				Namespace:  eventHandler.workflowInfo.Namespace,
-				WorkflowID: eventHandler.workflowInfo.WorkflowExecution.ID,
+				Namespace:  wfInfo.Namespace,
+				WorkflowID: wfInfo.WorkflowExecution.ID,
 			}
 			fc := converter.WithFailureConverterSerializationContext(wth.failureConverter, wfCtx)
 			queryCompletedRequest.Failure = fc.ErrorToFailure(err)
@@ -2023,7 +2039,6 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			metricCounterToIncrement = metrics.WorkflowFailedCounter
 		}
 		closeCommand = createNewCommand(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION)
-		wfInfo := eventHandler.workflowInfo
 		serializationContext := serializationContextFor(converter.WorkflowSerializationContext{
 			Namespace:  wfInfo.Namespace,
 			WorkflowID: wfInfo.WorkflowExecution.ID,
@@ -2051,7 +2066,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	if len(task.Queries) != 0 {
 		queryResults = make(map[string]*querypb.WorkflowQueryResult)
 		for queryID, query := range task.Queries {
-			result, err := eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+			result, err := processQuery(query)
 			if err != nil {
 				queryResults[queryID] = &querypb.WorkflowQueryResult{
 					ResultType:   enumspb.QUERY_RESULT_TYPE_FAILED,
@@ -2066,14 +2081,6 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		}
 	}
 
-	nonfirstLAAttempts := eventHandler.GatherLAAttemptsThisWFT()
-
-	sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
-	langUsedFlags := make([]uint32, 0, len(sdkFlags))
-	for _, flag := range sdkFlags {
-		langUsedFlags = append(langUsedFlags, uint32(flag))
-	}
-
 	seriesName := ""
 	if (wth.workerDeploymentVersion != WorkerDeploymentVersion{}) {
 		seriesName = wth.workerDeploymentVersion.DeploymentName
@@ -2086,16 +2093,10 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		ReturnNewWorkflowTask:      true,
 		ForceCreateNewWorkflowTask: forceNewWorkflowTask,
 		//lint:ignore SA1019 support servers without build-ID versioning
-		BinaryChecksum:   wth.workerBuildID,
-		QueryResults:     queryResults,
-		Namespace:        wth.namespace,
-		ResourceId:       getWorkflowResourceId(task.WorkflowExecution.GetWorkflowId()),
-		MeteringMetadata: &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: nonfirstLAAttempts},
-		SdkMetadata: &sdk.WorkflowTaskCompletedMetadata{
-			LangUsedFlags: langUsedFlags,
-			SdkName:       eventHandler.getNewSdkNameAndReset(),
-			SdkVersion:    eventHandler.getNewSdkVersionAndReset(),
-		},
+		BinaryChecksum: wth.workerBuildID,
+		QueryResults:   queryResults,
+		Namespace:      wth.namespace,
+		ResourceId:     getWorkflowResourceId(task.WorkflowExecution.GetWorkflowId()),
 		//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
 		WorkerVersionStamp: &commonpb.WorkerVersionStamp{
 			BuildId:       wth.workerBuildID,
@@ -2115,6 +2116,19 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 		),
 		WorkerControlTaskQueue: wth.namespaceWorker.controlTaskQueue(),
 	}
+	if eventHandler != nil {
+		builtRequest.MeteringMetadata = &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: eventHandler.GatherLAAttemptsThisWFT()}
+		sdkFlags := eventHandler.sdkFlags.gatherNewSDKFlags()
+		langUsedFlags := make([]uint32, 0, len(sdkFlags))
+		for _, flag := range sdkFlags {
+			langUsedFlags = append(langUsedFlags, uint32(flag))
+		}
+		builtRequest.SdkMetadata = &sdk.WorkflowTaskCompletedMetadata{
+			LangUsedFlags: langUsedFlags,
+			SdkName:       eventHandler.getNewSdkNameAndReset(),
+			SdkVersion:    eventHandler.getNewSdkVersionAndReset(),
+		}
+	}
 	if wth.capabilities != nil && wth.capabilities.BuildIdBasedVersioning {
 		//lint:ignore SA1019 ignore deprecated versioning APIs
 		builtRequest.BinaryChecksum = ""
@@ -2129,8 +2143,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	}
 
 	// Return request and a function that will update certain metrics
-	metricsHandler := wth.metricsHandler.WithTags(metrics.WorkflowTags(
-		eventHandler.workflowEnvironmentImpl.workflowInfo.WorkflowType.Name))
+	metricsHandler := wth.metricsHandler.WithTags(metrics.WorkflowTags(wfInfo.WorkflowType.Name))
 	return workflowTaskCompletion{
 		rawRequest: builtRequest,
 		applyCompletionMetrics: func() {
