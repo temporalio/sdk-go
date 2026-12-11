@@ -76,6 +76,7 @@ type (
 		nexusHeader       map[string]string
 		dataConverter     converter.DataConverter
 		failureConverter  converter.FailureConverter
+		storageTarget     *converter.StorageDriverWorkflowInfo
 		eventGroupMarkers []*sdk.EventGroupMarker
 	}
 )

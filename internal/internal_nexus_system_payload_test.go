@@ -201,7 +201,8 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 					PayloadSizeThreshold: 1,
 				})
 				require.NoError(t, err)
-				ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params), &commonpb.Payload{Data: []byte("stored")})
+				// A plain reference goes straight to retrieval without the codec.
+				ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params.WithoutEncodedReferenceWrites()), &commonpb.Payload{Data: []byte("stored")})
 				require.NoError(t, err)
 				poller.storageParams = params
 				test.data = mustMarshalSignalWithStartInput(t, ref)

@@ -243,6 +243,8 @@ type (
 		// updateReferenceContexts is the context of each update outcome in rawRequest
 		// that is not encoded with the workflow's context, by protocol instance ID.
 		updateReferenceContexts map[string]converter.SerializationContext
+		// Command identity keeps storage routing out of the protobuf sent to the server.
+		nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 	}
 )
 
@@ -1543,6 +1545,15 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 
 	completeRequest := w.wth.completeWorkflow(eventHandler, w.currentWorkflowTask, w, w.newCommands, w.newMessages, !waitLocalActivities)
 	completeRequest.updateReferenceContexts = updateContexts
+	for element := eventHandler.commandsHelper.nexusOperationsWithoutScheduledID.Front(); element != nil; element = element.Next() {
+		command := element.Value.(*nexusOperationStateMachine)
+		if operation, ok := command.getData().(*scheduledNexusOperation); ok && operation.storageTarget != nil {
+			if completeRequest.nexusStorageTargets == nil {
+				completeRequest.nexusStorageTargets = make(map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo)
+			}
+			completeRequest.nexusStorageTargets[command.attributes] = *operation.storageTarget
+		}
+	}
 	w.clearCurrentTask()
 
 	return &completeRequest

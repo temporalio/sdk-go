@@ -39,16 +39,17 @@ type StorageParameters struct {
 	namespace string
 
 	// writeEncodedReferences controls whether new storage references are marked and
-	// encoded with the payload codecs. Reading marked references ships first, so every
-	// worker can read them before any worker writes them. Enable by default once that
-	// release has had time to roll out.
+	// encoded with the payload codecs. It is on whenever a storage driver is
+	// configured, so a client or worker without external storage keeps its outbound
+	// payloads exactly as before.
 	writeEncodedReferences bool
 }
 
-// WithEncodedReferenceWrites returns a copy of p that marks new storage references
-// and encodes them with the payload codecs.
-func (p StorageParameters) WithEncodedReferenceWrites() StorageParameters {
-	p.writeEncodedReferences = true
+// WithoutEncodedReferenceWrites returns a copy of p that writes plain, unmarked
+// storage references, like the ones in histories written before references were
+// encoded.
+func (p StorageParameters) WithoutEncodedReferenceWrites() StorageParameters {
+	p.writeEncodedReferences = false
 	return p
 }
 
@@ -217,6 +218,7 @@ func ExternalStorageToParams(options ExternalStorage) (StorageParameters, error)
 		maxOperationsPerMessage:  maxOperationsPerMessage,
 		maxDriverOperations:      maxDriverOperations,
 		driverOperationSemaphore: semaphore.NewWeighted(int64(maxDriverOperations)),
+		writeEncodedReferences:   len(driverMap) > 0,
 	}, nil
 }
 

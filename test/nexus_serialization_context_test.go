@@ -69,6 +69,12 @@ func (ts *IntegrationTestSuite) TestNexusSerializationContextPropagation() {
 		ts.T().Skip("server does not support propagated Nexus serialization context")
 	}
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Nexus serialization context test creates an endpoint through Operator Service")
+
+	ts.startClient(func(opts *client.Options) {
+		opts.DataConverter = converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &nexusContextSigningCodec{})
+	})
+	ts.startWorker()
+
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 

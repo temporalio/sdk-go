@@ -738,8 +738,9 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		WorkflowType: task.WorkflowType.GetName(),
 	})
 	outboundPayloadVisitor := &commandAwarePayloadVisitor{
-		innerVisitor: wtp.outboundPayloadVisitor,
-		workflowInfo: workflowInfo,
+		innerVisitor:        wtp.outboundPayloadVisitor,
+		workflowInfo:        workflowInfo,
+		nexusStorageTargets: taskCompletion.nexusStorageTargets,
 	}
 	if workflowInfo != nil {
 		outboundPayloadVisitor.references = &workflowTaskOutboundReferenceContexts{
@@ -2389,9 +2390,10 @@ func (nt *nexusTask) scaleDecision() (pollerScaleDecision, bool) {
 
 // commandAwarePayloadVisitor is a wrapper around a PayloadVisitor that adds command-specific context information
 type commandAwarePayloadVisitor struct {
-	innerVisitor PayloadVisitor
-	workflowInfo *WorkflowInfo
-	references   *workflowTaskOutboundReferenceContexts
+	innerVisitor        PayloadVisitor
+	workflowInfo        *WorkflowInfo
+	references          *workflowTaskOutboundReferenceContexts
+	nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 }
 
 var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
@@ -2411,6 +2413,10 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 		ctx = v.references.contextHook(ctx, msg)
 	}
 	switch attrs := msg.(type) {
+	case *commandpb.ScheduleNexusOperationCommandAttributes:
+		if target, ok := v.nexusStorageTargets[attrs]; ok {
+			ctx = extstore.WithStorageTarget(ctx, target)
+		}
 	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
 		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
 			Namespace:    v.workflowInfo.Namespace,

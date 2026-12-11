@@ -114,6 +114,15 @@ func TestWorkflowReferenceContexts_EventContexts(t *testing.T) {
 		},
 	}))
 
+	require.Equal(t, converter.WorkflowSerializationContext{Namespace: "child-ns", WorkflowID: "child"}, contexts.eventContext(&historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{
+			ChildWorkflowExecutionStartedEventAttributes: &historypb.ChildWorkflowExecutionStartedEventAttributes{
+				Namespace:         "child-ns",
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "child"},
+			},
+		},
+	}))
 	require.Equal(t, converter.WorkflowSerializationContext{Namespace: "ns", WorkflowID: "child"}, contexts.eventContext(&historypb.HistoryEvent{
 		EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
 		Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{
