@@ -47,6 +47,9 @@ func (ts *IntegrationTestSuite) TestNexusQueryWorkflowOperation() {
 	if os.Getenv("DISABLE_NEXUS_SDK_ERGONOMICS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusQueryTestTimeout)
 	defer cancel()
 
