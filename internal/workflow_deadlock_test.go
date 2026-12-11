@@ -79,13 +79,13 @@ func TestWorkflowEnvironmentChildRegistrationAfterDeadlock(t *testing.T) {
 		registered <- err
 		return nil
 	})
-	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
 	select {
 	case err := <-registered:
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("child registration did not finish")
 	}
+	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
 }
 
 type encodeAfterDeadlock struct {
