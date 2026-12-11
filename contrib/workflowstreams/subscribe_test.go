@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
@@ -264,6 +265,45 @@ func TestSubscribeRetriesWhileDraining(t *testing.T) {
 		require.Equal(t, []string{"after-can"}, got)
 		require.GreaterOrEqual(t, len(fc.recordedPolls()), 2, "the poll is retried after the draining rejection")
 		require.Empty(t, fc.recordedDescribeRuns(), "a draining rejection is retried without describing the workflow")
+	})
+}
+
+func TestSubscribeRetriesOnWorkflowNotReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// When a workflow task is in a failed/retrying state, Temporal Server
+		// rejects UpdateWorkflow with WorkflowNotReady while the workflow is
+		// still RUNNING. Subscribe must back off and retry rather than
+		// permanently terminating the iterator.
+		const cooldown = 25 * time.Millisecond
+		notReady := serviceerror.NewWorkflowNotReady("Unable to perform workflow execution update due to Workflow Task in failed state.")
+		fc := &fakeSubClient{
+			steps: []pollStep{
+				{runID: "R1", updateErr: notReady},
+				{runID: "R1", result: PollResult{Items: []WireItem{wireItem(t, "evt", "recovered", 1)}, NextOffset: 2, MoreReady: true}},
+			},
+			describeByRun: map[string]enumspb.WorkflowExecutionStatus{
+				"":   enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				"R1": enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			},
+		}
+		c := newSubClient(fc)
+
+		start := time.Now()
+		var got []string
+		var gotErr error
+		for item, err := range c.Subscribe(context.Background(), SubscribeOptions{PollCooldown: cooldown}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+			got = append(got, decodeItem(t, item.Data))
+			break
+		}
+
+		require.NoError(t, gotErr, "WorkflowNotReady must not terminate the subscription")
+		require.Equal(t, []string{"recovered"}, got)
+		require.Equal(t, cooldown, time.Since(start), "retry backs off by PollCooldown")
+		require.GreaterOrEqual(t, len(fc.recordedPolls()), 2, "the poll is retried after WorkflowNotReady")
 	})
 }
 
