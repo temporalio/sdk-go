@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -59,6 +60,72 @@ func TestDeadlockDetectorConcurrentLifecycle(t *testing.T) {
 	wg.Wait()
 	require.Empty(t, d.tickers)
 	require.False(t, d.paused)
+}
+
+func TestWorkflowEnvironmentChildRegistrationAfterDeadlock(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: 50 * time.Millisecond})
+	registered := make(chan error, 1)
+	env.ExecuteWorkflow(func(ctx Context) error {
+		state := getState(ctx)
+		for !state.closed.Load() {
+			runtime.Gosched()
+		}
+		// Exercise just the registration step of an in-flight ExecuteChildWorkflow.
+		_, err := env.impl.newTestWorkflowEnvironmentForChild(&ExecuteWorkflowParams{
+			WorkflowOptions: WorkflowOptions{TaskQueueName: defaultTestTaskQueue, WorkflowID: "late"},
+		}, nil, nil)
+		registered <- err
+		return nil
+	})
+	select {
+	case err := <-registered:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("child registration did not finish")
+	}
+	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+}
+
+type encodeAfterDeadlock struct {
+	converter.DataConverter
+	state *coroutineState
+}
+
+func (dc encodeAfterDeadlock) ToPayloads(values ...any) (*commonpb.Payloads, error) {
+	for !dc.state.closed.Load() {
+		runtime.Gosched()
+	}
+	return dc.DataConverter.ToPayloads(values...)
+}
+
+func TestWorkflowEnvironmentActivityRegistrationAfterDeadlock(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: 50 * time.Millisecond})
+	finished := make(chan struct{}, 2)
+	activity := func(context.Context, int) error {
+		finished <- struct{}{}
+		return nil
+	}
+	env.RegisterActivity(activity)
+	env.ExecuteWorkflow(func(ctx Context) error {
+		ctx = WithActivityOptions(ctx, ActivityOptions{ScheduleToCloseTimeout: time.Hour})
+		ExecuteActivity(ctx, activity, 1)
+		// Resume the second schedule after timeout, while the first activity looks up its handle.
+		ctx = WithDataConverter(ctx, encodeAfterDeadlock{converter.GetDefaultDataConverter(), getState(ctx)})
+		ExecuteActivity(ctx, activity, 2)
+		return nil
+	})
+	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+	for range 2 {
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("activity did not finish")
+		}
+	}
 }
 
 func TestDataConverterWithoutDeadlockDetection(t *testing.T) {

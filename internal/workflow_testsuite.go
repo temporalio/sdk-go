@@ -1179,7 +1179,7 @@ func (e *TestWorkflowEnvironment) GetWorkflowResult(valuePtr any) error {
 
 // GetWorkflowResultByID extracts the encoded result from workflow by ID, it returns error if the extraction failed.
 func (e *TestWorkflowEnvironment) GetWorkflowResultByID(workflowID string, valuePtr any) error {
-	if workflowHandle, ok := e.impl.runningWorkflows[workflowID]; ok {
+	if workflowHandle, ok := e.impl.getRunningWorkflow(workflowID); ok {
 		if !workflowHandle.env.isWorkflowCompleted {
 			panic("workflow is not completed")
 		}
@@ -1198,7 +1198,7 @@ func (e *TestWorkflowEnvironment) GetWorkflowError() error {
 
 // GetWorkflowErrorByID return the error from test workflow
 func (e *TestWorkflowEnvironment) GetWorkflowErrorByID(workflowID string) error {
-	if workflowHandle, ok := e.impl.runningWorkflows[workflowID]; ok {
+	if workflowHandle, ok := e.impl.getRunningWorkflow(workflowID); ok {
 		return workflowHandle.env.testError
 	}
 	return serviceerror.NewNotFound(fmt.Sprintf("Workflow %v not exists", workflowID))
