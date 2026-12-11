@@ -695,6 +695,39 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkflowExecutionStarted() {
 	t.testWorkflowTaskWorkflowExecutionStartedHelper(params)
 }
 
+func (t *TaskHandlersTestSuite) TestReplayFlagAfterDeadlock() {
+	synctest.Test(t.T(), func(st *testing.T) {
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		registry := newRegistry()
+		const name = "ReplayFlagAfterDeadlock"
+		registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+			defer close(done)
+			logger := GetLogger(ctx)
+			counter := GetMetricsHandler(ctx).Counter("after_timeout")
+			<-resume
+			logger.Info("after timeout")
+			counter.Inc(1)
+			return nil
+		}, RegisterWorkflowOptions{Name: name})
+
+		params := t.getTestWorkerExecutionParams()
+		params.DeadlockDetectionTimeout = time.Second
+		handler := newWorkflowTaskHandler(params, nil, registry)
+		task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+		}, 0, name)}
+		wfctx := t.mustWorkflowContextImpl(&task, handler)
+		_, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+		close(resume) // let the timed-out workflow use its handles concurrently with cleanup
+		wfctx.Unlock(err)
+		require.ErrorContains(st, err, "TMPRL1101")
+		<-done
+	})
+}
+
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ReleasedCacheRunsUncached() {
 	testEvents := []*historypb.HistoryEvent{
 		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
