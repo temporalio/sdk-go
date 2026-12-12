@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,7 +139,8 @@ type (
 			runID string,
 			signalName string,
 			input *commonpb.Payloads,
-			arg any,
+			argType reflect.Type,
+			argConverter converter.DataConverter,
 			header *commonpb.Header,
 			childWorkflowOnly bool,
 			eventGroupMarkers []*sdk.EventGroupMarker,
