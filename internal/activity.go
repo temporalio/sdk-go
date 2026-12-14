@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/workflowservice/v1"
 
@@ -49,7 +50,9 @@ type (
 		TaskQueue string
 		// Namespace is the namespace of this activity.
 		Namespace string
-		// HeartbeatTimeout is the maximum time between heartbeats. 0 means no heartbeat needed.
+		// HeartbeatTimeout is the maximum time between heartbeats in the current phase.
+		// With handoff options configured, this is the handoff heartbeat timeout.
+		// 0 means no heartbeat needed.
 		HeartbeatTimeout time.Duration
 		// ScheduleToCloseTimeout is the schedule to close timeout set by the activity options.
 		ScheduleToCloseTimeout time.Duration
@@ -71,6 +74,7 @@ type (
 		// Retry policy for the activity. Note that the server may have set a different policy than the one provided
 		// when scheduling the activity. If the value is nil, it means the server didn't send information about
 		// retry policy (e.g. due to old server version), but it may still be defined server-side.
+		// With handoff options configured, this is the handoff retry policy.
 		RetryPolicy *RetryPolicy
 		// NexusSerializationContext is the context of the Nexus operation handler that started this standalone
 		// activity, or nil if it wasn't started by one. The activity's result, failure, and heartbeat details are encoded
@@ -345,8 +349,12 @@ func WithActivityTask(
 	started := task.GetStartedTime().AsTime()
 	scheduleToCloseTimeout := task.GetScheduleToCloseTimeout().AsDuration()
 	startToCloseTimeout := task.GetStartToCloseTimeout().AsDuration()
-	heartbeatTimeout := task.GetHeartbeatTimeout().AsDuration()
-	deadline := calculateActivityDeadline(scheduled, scheduleToCloseTimeout, startToCloseTimeout)
+	heartbeatTimeout := activityTaskHeartbeatTimeout(task)
+	deadline := calculateActivityDeadline(scheduled, started, scheduleToCloseTimeout, startToCloseTimeout, task.HandoffOptions)
+	retryPolicy := task.RetryPolicy
+	if handoff := task.GetHandoffOptions(); handoff != nil {
+		retryPolicy = handoff.RetryPolicy
+	}
 
 	// The result and heartbeat details go back to a Nexus caller (the server includes the last heartbeat
 	// details in timeout failures), so they use the propagated Nexus context. Input stays within the
@@ -382,7 +390,7 @@ func WithActivityTask(
 		priority:                  task.GetPriority(),
 		heartbeatDetails:          task.HeartbeatDetails,
 		namespace:                 task.WorkflowNamespace,
-		retryPolicy:               convertFromPBRetryPolicy(task.RetryPolicy),
+		retryPolicy:               convertFromPBRetryPolicy(retryPolicy),
 		workerStopChannel:         workerStopChannel,
 		contextPropagators:        contextPropagators,
 		client:                    client,
@@ -456,7 +464,7 @@ func WithLocalActivityTask(
 	if scheduleToCloseTimeout == 0 {
 		scheduleToCloseTimeout = startToCloseTimeout
 	}
-	deadline := calculateActivityDeadline(task.scheduledTime, scheduleToCloseTimeout, startToCloseTimeout)
+	deadline := calculateActivityDeadline(task.scheduledTime, startedTime, scheduleToCloseTimeout, startToCloseTimeout, nil)
 	if task.attempt > 1 && !task.expireTime.IsZero() && task.expireTime.Before(deadline) {
 		// this is attempt and expire time is before SCHEDULE_TO_CLOSE timeout
 		deadline = task.expireTime
@@ -512,14 +520,42 @@ func newActivityContext(
 	return ctx, nil
 }
 
-func calculateActivityDeadline(scheduled time.Time, scheduleToCloseTimeout, startToCloseTimeout time.Duration) time.Time {
-	startToCloseDeadline := time.Now().Add(startToCloseTimeout)
-	if scheduleToCloseTimeout > 0 {
-		scheduleToCloseDeadline := scheduled.Add(scheduleToCloseTimeout)
-		// Minimum of the two deadlines.
-		if scheduleToCloseDeadline.Before(startToCloseDeadline) {
-			return scheduleToCloseDeadline
+func activityTaskHeartbeatTimeout(task *workflowservice.PollActivityTaskQueueResponse) time.Duration {
+	if handoff := task.GetHandoffOptions(); handoff != nil {
+		return handoff.GetHeartbeatTimeout().AsDuration()
+	}
+	return task.GetHeartbeatTimeout().AsDuration()
+}
+
+func calculateActivityDeadline(
+	scheduled, started time.Time,
+	scheduleToCloseTimeout, startToCloseTimeout time.Duration,
+	handoff *activitypb.HandoffOptions,
+) time.Time {
+	now := time.Now()
+	var deadline time.Time
+	// Legacy tasks use local initialization for StartToClose. Handoff retries retain
+	// the original start; only StartToHandoff gets a fresh local budget.
+	if handoff == nil {
+		started = now
+		deadline = now.Add(startToCloseTimeout)
+	} else if timeout := handoff.GetStartToHandoffTimeout().AsDuration(); timeout > 0 {
+		deadline = now.Add(timeout)
+	}
+
+	for _, bound := range []struct {
+		start   time.Time
+		timeout time.Duration
+	}{
+		{scheduled, scheduleToCloseTimeout},
+		{started, startToCloseTimeout},
+	} {
+		if bound.timeout > 0 {
+			candidate := bound.start.Add(bound.timeout)
+			if deadline.IsZero() || candidate.Before(deadline) {
+				deadline = candidate
+			}
 		}
 	}
-	return startToCloseDeadline
+	return deadline
 }

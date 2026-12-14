@@ -25,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/proxy"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 
@@ -2070,6 +2071,20 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 	rpcMetricsHandler := atp.metricsHandler.WithTags(metrics.RPCTags(workflowType, activityType, metrics.NoneTagValue))
 	reportErr := reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler, atp.rpcTimeout)
 	if reportErr != nil {
+		if _, handoff := request.(*workflowservice.RespondActivityTaskHandoffRequest); handoff &&
+			errors.As(reportErr, new(*serviceerror.Unimplemented)) {
+			logFunc := atp.logger.Warn
+			if activityTask.task.HandoffOptions != nil {
+				logFunc = atp.logger.Error
+			}
+			logFunc("RespondActivityTaskHandoff is unimplemented; using legacy asynchronous completion, which cannot stop handoff timeouts; upgrade the server before using handoff options",
+				tagNamespace, atp.namespace,
+				tagWorkflowID, activityTask.task.WorkflowExecution.GetWorkflowId(),
+				tagActivityID, activityTask.task.ActivityId,
+				tagError, reportErr,
+			)
+			return nil
+		}
 		traceLog(func() {
 			atp.logger.Debug("reportActivityComplete failed", tagError, reportErr)
 		})
@@ -2098,6 +2113,11 @@ func reportActivityComplete(
 
 	var reportErr error
 	switch rqst := request.(type) {
+	case *workflowservice.RespondActivityTaskHandoffRequest:
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
+			defaultGrpcRetryParameters(ctx))
+		defer cancel()
+		_, reportErr = service.RespondActivityTaskHandoff(grpcCtx, rqst)
 	case *workflowservice.RespondActivityTaskCanceledRequest:
 		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))

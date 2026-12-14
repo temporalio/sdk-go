@@ -26,6 +26,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/temporalproto"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -250,6 +251,9 @@ type (
 		eagerActivityExecutor *eagerActivityExecutor
 
 		capabilities *workflowservice.GetSystemInfoResponse_Capabilities
+
+		// Populated once during aggregate startup, before any activity tasks execute.
+		namespaceCapabilities *namespacepb.NamespaceInfo_Capabilities
 
 		pollTimeTracker *pollTimeTracker
 
@@ -1515,6 +1519,7 @@ func (aw *AggregatedWorker) start() error {
 	if err != nil {
 		return err
 	}
+	proto.Merge(aw.executionParams.namespaceCapabilities, nsData.capabilities)
 	// Seed poller groups before the first poll.
 	aw.executionParams.pollerGroupSnapshotStore.updateGroups(nsData.pollerGroupsInfo)
 	if aw.sessionWorker != nil {
@@ -2595,6 +2600,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 			maxPerTask:     *options.MaxEagerActivityReservationsPerWorkflowTask,
 		}),
 		capabilities:                     &capabilities,
+		namespaceCapabilities:            &namespacepb.NamespaceInfo_Capabilities{},
 		pollTimeTracker:                  &pollTimeTracker{},
 		workerInstanceKey:                workerInstanceKey,
 		namespaceWorker:                  namespaceWorker,
