@@ -205,12 +205,11 @@ func (sc *scheduleClient) List(ctx context.Context, options ScheduleListOptions)
 }
 
 func (iter *scheduleListIteratorImpl) HasNext() bool {
-	if iter.err == nil {
-		if iter.response == nil ||
-			(iter.nextScheduleIndex >= len(iter.response.Schedules) && len(iter.response.NextPageToken) > 0) {
-			iter.response, iter.err = iter.paginate(iter.response.GetNextPageToken())
-			iter.nextScheduleIndex = 0
-		}
+	for iter.err == nil &&
+		(iter.response == nil ||
+			(iter.nextScheduleIndex >= len(iter.response.Schedules) && len(iter.response.NextPageToken) > 0)) {
+		iter.response, iter.err = iter.paginate(iter.response.GetNextPageToken())
+		iter.nextScheduleIndex = 0
 	}
 	return iter.nextScheduleIndex < len(iter.response.GetSchedules()) || iter.err != nil
 }

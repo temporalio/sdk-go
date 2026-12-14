@@ -87,5 +87,9 @@ type StorageDriverSelector = extstore.StorageDriverSelector
 // substituted in the history event. The references are resolved back to the
 // original payloads before they reach the data converter or application code.
 //
+// Those references are encoded with the payload codecs, like any other payload.
+// A custom DataConverter must implement [PayloadCodecProvider] for its codecs to
+// apply to references.
+//
 // NOTE: Experimental
 type ExternalStorage = extstore.ExternalStorage

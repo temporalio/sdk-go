@@ -39,16 +39,17 @@ type StorageParameters struct {
 	namespace string
 
 	// writeEncodedReferences controls whether new storage references are marked and
-	// encoded with the payload codecs. Reading marked references ships first, so every
-	// worker can read them before any worker writes them. Enable by default once that
-	// release has had time to roll out.
+	// encoded with the payload codecs. It is on whenever a storage driver is
+	// configured, so a client or worker without external storage keeps its outbound
+	// payloads exactly as before.
 	writeEncodedReferences bool
 }
 
-// WithEncodedReferenceWrites returns a copy of p that marks new storage references
-// and encodes them with the payload codecs.
-func (p StorageParameters) WithEncodedReferenceWrites() StorageParameters {
-	p.writeEncodedReferences = true
+// WithoutEncodedReferenceWrites returns a copy of p that writes plain, unmarked
+// storage references, like the ones in histories written before references were
+// encoded.
+func (p StorageParameters) WithoutEncodedReferenceWrites() StorageParameters {
+	p.writeEncodedReferences = false
 	return p
 }
 
@@ -217,6 +218,7 @@ func ExternalStorageToParams(options ExternalStorage) (StorageParameters, error)
 		maxOperationsPerMessage:  maxOperationsPerMessage,
 		maxDriverOperations:      maxDriverOperations,
 		driverOperationSemaphore: semaphore.NewWeighted(int64(maxDriverOperations)),
+		writeEncodedReferences:   len(driverMap) > 0,
 	}, nil
 }
 
@@ -284,7 +286,11 @@ const metadataEncodingProtoJSON = "json/protobuf"
 // SDK versions. Retained solely for backward-compatible reads.
 const metadataEncodingStorageRefLegacy = "json/external-storage-reference"
 
-var errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+var (
+	errStorageNotConfigured = errors.New("[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+	errReferenceNotDecoded  = errors.New("[TMPRL1106] Encountered an encoded external storage reference that could not be decoded. " +
+		"Check that the payload codec used to write it is configured")
+)
 
 // metadataReferenceMarker marks every storage reference payload, so a reference
 // can be recognized even after a codec has encoded it.
@@ -367,7 +373,12 @@ func (v *externalRetrievalVisitor) WithMessageLimit(ctx context.Context) context
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalRetrievalVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	// Identify which payloads are storage references and group them by driver.
@@ -488,7 +499,12 @@ func (v *externalStorageVisitor) WithMessageLimit(ctx context.Context) context.C
 	return v.params.WithMessageLimit(ctx)
 }
 
-func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+func (v *externalStorageVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) (_ []*commonpb.Payload, err error) {
+	defer func() {
+		if err != nil {
+			err = &ExternalStorageError{err: err}
+		}
+	}()
 	startTime := time.Now()
 
 	if v.params.driverSelector == nil {

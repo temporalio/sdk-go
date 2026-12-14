@@ -87,7 +87,10 @@ func cancellationCauseParentWorkflow(ctx workflow.Context, childID string) (stri
 }
 
 func (ts *IntegrationTestSuite) TestClientCancellationCause() {
-	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
+	w := ts.newWorker()
+	w.RegisterWorkflow(cancellationCauseWorkflow)
+	ts.startRegisteredWorker(w)
+
 	for _, legacy := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 		defer cancel()
@@ -115,8 +118,11 @@ func (ts *IntegrationTestSuite) TestClientCancellationCause() {
 }
 
 func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCause() {
-	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
-	ts.worker.RegisterWorkflow(requestCancellationCauseWorkflow)
+	w := ts.newWorker()
+	w.RegisterWorkflow(cancellationCauseWorkflow)
+	w.RegisterWorkflow(requestCancellationCauseWorkflow)
+	ts.startRegisteredWorker(w)
+
 	for _, legacy := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 		defer cancel()
@@ -143,8 +149,11 @@ func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCause() {
 }
 
 func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCauseInheritance() {
-	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
-	ts.worker.RegisterWorkflow(forwardCancellationCauseWorkflow)
+	w := ts.newWorker()
+	w.RegisterWorkflow(cancellationCauseWorkflow)
+	w.RegisterWorkflow(forwardCancellationCauseWorkflow)
+	ts.startRegisteredWorker(w)
+
 	for _, testCase := range []struct {
 		reason string
 		legacy bool
@@ -183,8 +192,11 @@ func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCauseInheritance
 }
 
 func (ts *IntegrationTestSuite) TestCancellationCauseForwardedToChild() {
-	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
-	ts.worker.RegisterWorkflow(cancellationCauseParentWorkflow)
+	w := ts.newWorker()
+	w.RegisterWorkflow(cancellationCauseWorkflow)
+	w.RegisterWorkflow(cancellationCauseParentWorkflow)
+	ts.startRegisteredWorker(w)
+
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	childID := "cancellation-cause-child-" + uuid.NewString()

@@ -2,10 +2,12 @@ package test_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,12 +16,14 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -591,7 +595,7 @@ func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {
 
 	// Poll history until the first WorkflowTaskFailed event appears, then
 	// terminate rather than waiting for the execution timeout to expire.
-	var failureMsg string
+	var failed *historypb.WorkflowTaskFailedEventAttributes
 	s.Eventually(func() bool {
 		iter := s.client.GetWorkflowHistory(ctx, wfID, "", false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		for iter.HasNext() {
@@ -600,15 +604,88 @@ func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {
 				return false
 			}
 			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED {
-				failureMsg = event.GetWorkflowTaskFailedEventAttributes().GetFailure().GetMessage()
+				failed = event.GetWorkflowTaskFailedEventAttributes()
 				return true
 			}
 		}
 		return false
 	}, 10*time.Second, 200*time.Millisecond, "expected a WorkflowTaskFailed event")
 
-	s.Contains(failureMsg, "[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
+	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, failed.GetCause())
+	s.Equal("ExternalStorageError", failed.GetFailure().GetApplicationFailureInfo().GetType())
+	s.Contains(failed.GetFailure().GetMessage(), "[TMPRL1105] Externally stored payload encountered but no storage driver is configured")
 	s.NoError(s.client.TerminateWorkflow(ctx, wfID, "", "test complete"))
+}
+
+// failFirstRetrieveDriver fails only its first retrieve.
+type failFirstRetrieveDriver struct {
+	*memStorageDriver
+	failed atomic.Bool
+}
+
+func (d *failFirstRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	if d.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("storage unavailable")
+	}
+	return d.memStorageDriver.Retrieve(ctx, claims)
+}
+
+func extStoreActivityInputWorkflow(ctx workflow.Context) error {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+		StartToCloseTimeout: 10 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 1},
+	})
+	return workflow.ExecuteActivity(ctx, "extStoreActivityInput", oversized(72)).Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestActivityRetrieveFailure() {
+	metricsHandler := metrics.NewCapturingHandler()
+	c, err := s.newDefaultClient(func(options *client.Options) {
+		options.WorkerHeartbeatInterval = -1
+		options.MetricsHandler = metricsHandler
+		options.ExternalStorage = converter.ExternalStorage{
+			// The workflow's input is inline, so the first retrieve is the activity's input.
+			Drivers:              []converter.StorageDriver{&failFirstRetrieveDriver{memStorageDriver: newMemDriver("test")}},
+			PayloadSizeThreshold: extStoreThreshold,
+		}
+	})
+	s.NoError(err)
+	defer c.Close()
+
+	w := worker.New(c, s.taskQueueName, worker.Options{})
+	w.RegisterWorkflow(extStoreActivityInputWorkflow)
+	w.RegisterActivityWithOptions(func(context.Context, string) error { return nil },
+		activity.RegisterOptions{Name: "extStoreActivityInput"})
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	run, err := c.ExecuteWorkflow(ctx, s.startOpts("ext-activity-retrieve-fail-"+uuid.NewString()), extStoreActivityInputWorkflow)
+	s.NoError(err)
+	var activityErr *temporal.ActivityError
+	s.ErrorAs(run.Get(ctx, nil), &activityErr)
+
+	var failed *historypb.ActivityTaskFailedEventAttributes
+	iter := c.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		event, err := iter.Next()
+		s.NoError(err)
+		if event.GetEventType() == enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED {
+			failed = event.GetActivityTaskFailedEventAttributes()
+		}
+	}
+	s.NotNil(failed)
+	s.Equal("ExternalStorageError", failed.GetFailure().GetApplicationFailureInfo().GetType())
+
+	var reasons []string
+	for _, counter := range metricsHandler.Counters() {
+		if counter.Name == metrics.ActivityExecutionFailedCounter {
+			reasons = append(reasons, counter.Tags[metrics.FailureReasonTagName])
+		}
+	}
+	s.Equal([]string{metrics.FailureReasonExternalStorageError}, reasons)
 }
 
 // ---------------------------------------------------------------------------

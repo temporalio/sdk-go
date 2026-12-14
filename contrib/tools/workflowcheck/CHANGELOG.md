@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.0] - 2026-12-08
+
+### Added
+
+- Add the `workflowcheck/analyzer` package, which exports the `workflowcheck` analyzer as `analyzer.Analyzer` so tools that load analyzers by exported name can use it without a wrapper.
+
+### Changed
+
+- Update README to recommend running `workflowcheck` as a module tool so it uses the Go toolchain selected by the module being analyzed.
+
+### Fixed
+
+- Skip exporting package facts for fileless packages (such as `unsafe`) in `workflowcheck` to prevent an index-out-of-range panic when `-debug=f` or `golangci-lint` is used.
+
 ## [0.6.0] - 2026-10-08
 
 ### Fixed

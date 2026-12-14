@@ -94,14 +94,21 @@ func TestStorageVisitor_MarksReferencesOnlyWhenWritingEncodedReferences(t *testi
 	require.NoError(t, err)
 	for _, writes := range []bool{false, true} {
 		p := params
-		if writes {
-			p = p.WithEncodedReferenceWrites()
+		if !writes {
+			p = p.WithoutEncodedReferenceWrites()
 		}
 		refs, err := visitPayloads(t.Context(), NewExternalStorageVisitor(p), []*commonpb.Payload{{Data: []byte("value")}})
 		require.NoError(t, err)
 		require.True(t, IsStorageReference(refs[0]))
 		require.Equal(t, writes, HasReferenceMarker(refs[0]))
 	}
+}
+
+func TestStorageParameters_WriteEncodedReferencesWhenStorageIsConfigured(t *testing.T) {
+	without, err := ExternalStorageToParams(ExternalStorage{})
+	require.NoError(t, err)
+	require.False(t, without.WritesEncodedReferences())
+	require.True(t, storageParams(t).WritesEncodedReferences())
 }
 
 func TestReferenceEncodingVisitor_EncodesOnlyReferences(t *testing.T) {

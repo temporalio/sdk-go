@@ -127,6 +127,53 @@ func (d *workerDeploymentClientTestSuite) TestWorkerDeploymentIteratorError() {
 	d.NotNil(err)
 }
 
+func (d *workerDeploymentClientTestSuite) TestWorkerDeploymentIteratorEmptyPages() {
+	request1 := getListWorkerDeploymentsRequest()
+	response1 := &workflowservice.ListWorkerDeploymentsResponse{
+		WorkerDeployments: nil,
+		NextPageToken:     []byte{1},
+	}
+	request2 := getListWorkerDeploymentsRequest()
+	request2.NextPageToken = response1.NextPageToken
+	response2 := &workflowservice.ListWorkerDeploymentsResponse{
+		WorkerDeployments: []*workflowservice.ListWorkerDeploymentsResponse_WorkerDeploymentSummary{
+			{Name: "foo1"},
+		},
+		NextPageToken: []byte{2},
+	}
+	request3 := getListWorkerDeploymentsRequest()
+	request3.NextPageToken = response2.NextPageToken
+	response3 := &workflowservice.ListWorkerDeploymentsResponse{
+		WorkerDeployments: nil,
+		NextPageToken:     []byte{3},
+	}
+	request4 := getListWorkerDeploymentsRequest()
+	request4.NextPageToken = response3.NextPageToken
+	response4 := &workflowservice.ListWorkerDeploymentsResponse{
+		WorkerDeployments: []*workflowservice.ListWorkerDeploymentsResponse_WorkerDeploymentSummary{
+			{Name: "foo2"},
+		},
+		NextPageToken: nil,
+	}
+
+	d.service.EXPECT().ListWorkerDeployments(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)
+	d.service.EXPECT().ListWorkerDeployments(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)
+	d.service.EXPECT().ListWorkerDeployments(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)
+	d.service.EXPECT().ListWorkerDeployments(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)
+
+	var entries []*WorkerDeploymentListEntry
+	iter, err := d.client.WorkerDeploymentClient().List(context.Background(), WorkerDeploymentListOptions{})
+	d.NoError(err)
+	for iter.HasNext() {
+		entry, err := iter.Next()
+		d.NoError(err)
+		entries = append(entries, entry)
+	}
+	d.Equal(2, len(entries))
+	d.Equal("foo1", entries[0].Name)
+	d.Equal("foo2", entries[1].Name)
+}
+
 // nil timestamps pass IsZero()
 func (d *workerDeploymentClientTestSuite) TestWorkerDeploymenNilTimestamp() {
 	request := &workflowservice.DescribeWorkerDeploymentRequest{

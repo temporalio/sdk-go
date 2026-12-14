@@ -133,8 +133,10 @@ func (ts *IntegrationTestSuite) TestHeaderCodec() {
 			ts.Require().NoError(err)
 			headerReference := started.GetWorkflowExecutionStartedEventAttributes().GetHeader().GetFields()["_tracer-data"]
 			ts.Require().NotNil(headerReference)
+			bound := converter.WithDataConverterSerializationContext(dc,
+				converter.WorkflowSerializationContext{Namespace: ts.config.Namespace, WorkflowID: run.GetID()})
 			var reference sdkpb.ExternalStorageReference
-			ts.Require().NoError(converter.GetDefaultDataConverter().FromPayload(headerReference, &reference))
+			ts.Require().NoError(bound.FromPayload(headerReference, &reference))
 			ts.Equal(storage.Name(), reference.GetDriverName())
 			storage.mu.Lock()
 			stored := storage.data[reference.GetClaimData()["key"]]
@@ -142,8 +144,6 @@ func (ts *IntegrationTestSuite) TestHeaderCodec() {
 			ts.Require().NotNil(stored)
 			ts.Equal(run.GetID(), string(stored.Metadata["ctx-signature"]))
 			ts.Equal("binary/zlib", string(stored.Metadata[converter.MetadataEncoding]))
-			bound := converter.WithDataConverterSerializationContext(dc,
-				converter.WorkflowSerializationContext{Namespace: ts.config.Namespace, WorkflowID: run.GetID()})
 			var carrier map[string]string
 			ts.Require().NoError(bound.FromPayload(stored, &carrier))
 			ts.Contains(carrier["traceparent"], span.SpanContext().TraceID().String())

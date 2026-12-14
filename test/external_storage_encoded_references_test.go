@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/proxy"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -19,10 +20,13 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-const referenceRecordingEncoding = "binary/reference-recording"
+const (
+	referenceRecordingEncoding = "binary/reference-recording"
+	referenceMarker            = "__temporal_external_storage_reference"
+)
 
 // referenceRecordingCodec wraps every payload, and records the serialization
-// context it was given whenever it decodes a storage reference.
+// context it was given whenever it decodes a storage reference, encoded or not.
 type referenceRecordingCodec struct {
 	sc       converter.SerializationContext
 	recorder *referenceContextRecorder
@@ -68,6 +72,9 @@ func (c referenceRecordingCodec) Decode(payloads []*commonpb.Payload) ([]*common
 	result := make([]*commonpb.Payload, len(payloads))
 	for i, p := range payloads {
 		if string(p.GetMetadata()[converter.MetadataEncoding]) != referenceRecordingEncoding {
+			if extstore.IsStorageReference(p) {
+				c.recorder.record(c.sc)
+			}
 			result[i] = p
 			continue
 		}
@@ -82,14 +89,26 @@ func (c referenceRecordingCodec) Decode(payloads []*commonpb.Payload) ([]*common
 	return result, nil
 }
 
-// referenceEncodingInterceptor encodes and marks the storage references in every
-// outgoing request, as an SDK that writes encoded references does. This SDK only
-// reads them for now.
-func referenceEncodingInterceptor(codec converter.PayloadCodec) grpc.UnaryClientInterceptor {
-	visitor := extstore.NewReferenceEncodingVisitor(func(context.Context) extstore.ReferenceCodec { return codec })
+// plainReferenceInterceptor rewrites the storage references in every outgoing
+// request as unmarked references that the codec never saw, as in histories
+// written before references were encoded.
+func plainReferenceInterceptor(codec converter.PayloadCodec) grpc.UnaryClientInterceptor {
+	decoder := extstore.NewReferenceOnlyDecodingVisitor(func(context.Context) extstore.ReferenceCodec { return codec })
+	visit := func(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+		decoded, err := decoder.Visit(ctx, payloads)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range decoded {
+			if extstore.IsStorageReference(p) {
+				delete(p.Metadata, referenceMarker)
+			}
+		}
+		return decoded, nil
+	}
 	return func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if msg, ok := req.(proto.Message); ok {
-			if err := proxy.VisitPayloads(ctx, msg, proxy.VisitPayloadsOptions{Visitor: visitor.Visit, SkipSearchAttributes: true}); err != nil {
+			if err := proxy.VisitPayloads(ctx, msg, proxy.VisitPayloadsOptions{Visitor: visit, SkipSearchAttributes: true}); err != nil {
 				return err
 			}
 		}
@@ -125,12 +144,16 @@ func extStoreEncodedReferencesWorkflow(ctx workflow.Context, input string) (stri
 	return input + activityResult + localActivityResult + childResult, nil
 }
 
-// TestEncodedReferencesDecodedWithPayloadContext verifies that every encoded
-// storage reference is decoded with the serialization context of the payload it
-// replaces: on the worker, in the client, and on replay.
-func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContext() {
-	recorder := &referenceContextRecorder{}
-	codec := referenceRecordingCodec{recorder: recorder}
+type historyReferenceCounts struct {
+	// plain references are unencoded and unmarked.
+	plain int
+	// encoded references are marked and no longer readable as references.
+	encoded int
+}
+
+// runReferencesWorkflow runs and replays extStoreEncodedReferencesWorkflow with
+// codec on every payload, and counts the references in the workflow's history.
+func (s *ExternalStorageTestSuite) runReferencesWorkflow(codec converter.PayloadCodec, dialOptions ...grpc.DialOption) (string, historyReferenceCounts) {
 	externalStorage := converter.ExternalStorage{
 		Drivers:              []converter.StorageDriver{s.driver},
 		PayloadSizeThreshold: extStoreThreshold,
@@ -141,8 +164,7 @@ func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContex
 		options.WorkerHeartbeatInterval = -1
 		options.DataConverter = dataConverter
 		options.ExternalStorage = externalStorage
-		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions,
-			grpc.WithChainUnaryInterceptor(referenceEncodingInterceptor(codec)))
+		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, dialOptions...)
 	})
 	s.NoError(err)
 	defer c.Close()
@@ -163,6 +185,50 @@ func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContex
 	s.NoError(run.Get(ctx, &result))
 	s.Equal(input+oversized(72)+oversized(72)+"child:"+input, result)
 
+	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		DataConverter:   dataConverter,
+		ExternalStorage: externalStorage,
+	})
+	s.NoError(err)
+	replayer.RegisterWorkflow(extStoreEncodedReferencesWorkflow)
+	replayer.RegisterWorkflow(intTestChildWorkflow)
+	s.NoError(replayer.ReplayWorkflowExecution(ctx, c.WorkflowService(), nil, s.config.Namespace,
+		workflow.Execution{ID: wfID, RunID: run.GetRunID()}))
+
+	var counts historyReferenceCounts
+	history := c.GetWorkflowHistory(ctx, wfID, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for history.HasNext() {
+		event, err := history.Next()
+		s.NoError(err)
+		s.NoError(proxy.VisitPayloads(ctx, event, proxy.VisitPayloadsOptions{
+			Visitor: func(_ *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+				for _, p := range payloads {
+					switch {
+					case extstore.HasReferenceMarker(p) && !extstore.IsStorageReference(p):
+						counts.encoded++
+					case extstore.IsStorageReference(p) && !extstore.HasReferenceMarker(p):
+						counts.plain++
+					case extstore.IsStorageReference(p):
+						s.Failf("marked but unencoded reference", "event %d", event.GetEventId())
+					}
+				}
+				return payloads, nil
+			},
+			SkipSearchAttributes: true,
+		}))
+	}
+	return wfID, counts
+}
+
+// TestEncodedReferencesDecodedWithPayloadContext verifies that every encoded
+// storage reference is decoded with the serialization context of the payload it
+// replaces: on the worker, in the client, and on replay.
+func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContext() {
+	recorder := &referenceContextRecorder{}
+	wfID, counts := s.runReferencesWorkflow(referenceRecordingCodec{recorder: recorder})
+	s.Positive(counts.encoded)
+	s.Zero(counts.plain)
+
 	workflowContext := converter.WorkflowSerializationContext{Namespace: s.config.Namespace, WorkflowID: wfID}
 	activityContext := converter.ActivitySerializationContext{
 		Namespace:    s.config.Namespace,
@@ -178,20 +244,21 @@ func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContex
 	s.Contains(recorder.recorded(), converter.SerializationContext(workflowContext))
 	s.Contains(recorder.recorded(), converter.SerializationContext(activityContext))
 	s.Contains(recorder.recorded(), converter.SerializationContext(childContext))
-
 	// Replay decodes the local activity marker, whose result reference uses the
 	// local activity's context.
-	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
-		DataConverter:   dataConverter,
-		ExternalStorage: externalStorage,
-	})
-	s.NoError(err)
-	replayer.RegisterWorkflow(extStoreEncodedReferencesWorkflow)
-	replayer.RegisterWorkflow(intTestChildWorkflow)
-	s.NoError(replayer.ReplayWorkflowExecution(ctx, c.WorkflowService(), nil, s.config.Namespace,
-		workflow.Execution{ID: wfID, RunID: run.GetRunID()}))
-
 	localActivityContext := activityContext
 	localActivityContext.IsLocal = true
 	s.Contains(recorder.recorded(), converter.SerializationContext(localActivityContext))
+}
+
+// TestPlainReferencesResolved verifies that the unmarked references in histories
+// written before references were encoded are retrieved without the codec, on the
+// worker, in the client, and on replay.
+func (s *ExternalStorageTestSuite) TestPlainReferencesResolved() {
+	recorder := &referenceContextRecorder{}
+	_, counts := s.runReferencesWorkflow(referenceRecordingCodec{recorder: recorder},
+		grpc.WithChainUnaryInterceptor(plainReferenceInterceptor(referenceRecordingCodec{recorder: &referenceContextRecorder{}})))
+	s.Positive(counts.plain)
+	s.Zero(counts.encoded)
+	s.Empty(recorder.recorded(), "the codec must not be given a plain reference")
 }
