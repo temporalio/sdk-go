@@ -17,6 +17,7 @@ import (
 	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/extstore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -726,6 +727,11 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 	if in.Options.StartToCloseTimeout > 0 {
 		request.StartToCloseTimeout = durationpb.New(in.Options.StartToCloseTimeout)
 	}
+	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverNexusInfo{
+		Endpoint:  in.Endpoint,
+		Service:   in.Service,
+		Operation: in.OperationType,
+	})
 	outboundPayloadVisitor := &referenceContextVisitor{
 		inner: w.client.newOutboundPayloadVisitor(w.client.dataConverter),
 		// Unlike the input, the summary is encoded without a serialization context.
@@ -739,7 +745,7 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 			return nil, false
 		},
 	}
-	if err := visitProtoPayloads(ctx, outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, outboundPayloadVisitor, request, 0); err != nil {
 		return nil, err
 	}
 

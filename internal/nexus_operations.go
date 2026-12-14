@@ -77,6 +77,16 @@ func nexusSerializationContextFromProto(ctx *nexuspb.PropagatedSerializationCont
 	}
 }
 
+// nexusStorageTarget is the storage target for the payloads that an execution or update started
+// by a Nexus handler returns to the caller in ctx: its result and its failure.
+func nexusStorageTarget(ctx converter.NexusSerializationContext) converter.StorageDriverNexusInfo {
+	return converter.StorageDriverNexusInfo{
+		Endpoint:  ctx.Endpoint,
+		Service:   ctx.Service,
+		Operation: ctx.Operation,
+	}
+}
+
 // serializationContextFor returns propagated if set, otherwise defaultContext. Executions and updates
 // started by a Nexus handler carry the handler's context, and the results and failures they return to
 // the caller must use it on both encode and decode.

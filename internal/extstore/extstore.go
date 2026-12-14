@@ -10,9 +10,11 @@ import (
 	"go.temporal.io/api/proxy"
 )
 
-// StorageDriverTargetInfo identifies the workflow or activity on whose behalf
-// a payload is being stored. Use a type switch on [StorageDriverWorkflowInfo]
-// and [StorageDriverActivityInfo] to access the concrete values.
+// StorageDriverTargetInfo identifies the workflow, activity or Nexus operation
+// on whose behalf a payload is being stored. Use a type switch on
+// [StorageDriverWorkflowInfo], [StorageDriverActivityInfo] and
+// [StorageDriverNexusInfo] to access the concrete values. More kinds may be
+// added, so a type switch should handle unknown kinds.
 //
 // NOTE: Experimental
 type StorageDriverTargetInfo interface {
@@ -57,6 +59,23 @@ func (StorageDriverActivityInfo) isStorageDriverTargetInfo() {}
 
 var _ StorageDriverTargetInfo = StorageDriverActivityInfo{}
 
+// StorageDriverNexusInfo carries Nexus operation identity for a storage
+// operation.
+//
+// NOTE: Experimental
+type StorageDriverNexusInfo struct {
+	// Endpoint is the Nexus endpoint name.
+	Endpoint string
+	// Service is the Nexus service name.
+	Service string
+	// Operation is the resolved Nexus operation name.
+	Operation string
+}
+
+func (StorageDriverNexusInfo) isStorageDriverTargetInfo() {}
+
+var _ StorageDriverTargetInfo = StorageDriverNexusInfo{}
+
 // StorageDriverLimiter limits the concurrent external storage operations a
 // driver performs. Drivers must wrap each operation in Permit. Operations
 // performed outside a permit are not limited. Do not take a permit inside
@@ -89,14 +108,13 @@ type StorageDriverStoreContext struct {
 	// Drivers should use it to respect cancellation and to propagate deadlines
 	// and trace information to downstream calls (e.g. cloud storage SDKs).
 	Context context.Context
-	// Target identifies the workflow or activity on whose behalf payloads are
-	// being stored. Use a type switch on [StorageDriverWorkflowInfo] and
-	// [StorageDriverActivityInfo] to access the concrete values.
+	// Target identifies the workflow, activity or Nexus operation on whose
+	// behalf payloads are being stored. See [StorageDriverTargetInfo].
 	Target StorageDriverTargetInfo
 	// Namespace is the namespace of the client or worker performing the
 	// operation. It is set whether or not Target is, so drivers that partition
-	// by namespace have a key when there is no target. When Target is set,
-	// drivers should prefer the namespace from Target. Empty when unknown.
+	// by namespace have a key when there is no target. When Target carries a
+	// namespace, drivers should prefer it. Empty when unknown.
 	Namespace string
 	// Limiter limits the concurrent operations this driver performs.
 	Limiter StorageDriverLimiter[*commonpb.Payload]
@@ -121,14 +139,13 @@ type StorageDriverSelectContext struct {
 	// Drivers should use it to respect cancellation and to propagate deadlines
 	// and trace information to downstream calls (e.g. cloud storage SDKs).
 	Context context.Context
-	// Target identifies the workflow or activity on whose behalf payloads are
-	// being stored. Use a type switch on [StorageDriverWorkflowInfo] and
-	// [StorageDriverActivityInfo] to access the concrete values.
+	// Target identifies the workflow, activity or Nexus operation on whose
+	// behalf payloads are being stored. See [StorageDriverTargetInfo].
 	Target StorageDriverTargetInfo
 	// Namespace is the namespace of the client or worker performing the
 	// operation. It is set whether or not Target is, so selectors that choose
-	// by namespace have a key when there is no target. When Target is set,
-	// selectors should prefer the namespace from Target. Empty when unknown.
+	// by namespace have a key when there is no target. When Target carries a
+	// namespace, selectors should prefer it. Empty when unknown.
 	Namespace string
 }
 
