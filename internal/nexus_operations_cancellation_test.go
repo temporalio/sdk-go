@@ -23,6 +23,7 @@ func TestNexusTestClientCancellationCause(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var suite WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
+			env.SetWorkflowRunTimeout(0)
 			client := &testSuiteClientForNexusOperations{env: env.impl}
 			ctx := context.WithValue(t.Context(), IsWorkflowRunOpContextKey, true)
 			result := make(chan error, 1)
