@@ -50,9 +50,9 @@ type (
 		TaskQueue string
 		// Namespace is the namespace of this activity.
 		Namespace string
-		// HeartbeatTimeout is the maximum time between heartbeats in the current phase.
-		// With handoff options configured, this is the handoff heartbeat timeout.
-		// 0 means no heartbeat needed.
+		// HeartbeatTimeout is the maximum time between heartbeats during this worker execution.
+		// During pre-handoff execution with handoff options, this is the handoff heartbeat timeout.
+		// 0 means no heartbeat timeout.
 		HeartbeatTimeout time.Duration
 		// ScheduleToCloseTimeout is the schedule to close timeout set by the activity options.
 		ScheduleToCloseTimeout time.Duration
@@ -74,7 +74,7 @@ type (
 		// Retry policy for the activity. Note that the server may have set a different policy than the one provided
 		// when scheduling the activity. If the value is nil, it means the server didn't send information about
 		// retry policy (e.g. due to old server version), but it may still be defined server-side.
-		// With handoff options configured, this is the handoff retry policy.
+		// During pre-handoff execution with handoff options, this is the handoff retry policy.
 		RetryPolicy *RetryPolicy
 		// NexusSerializationContext is the context of the Nexus operation handler that started this standalone
 		// activity, or nil if it wasn't started by one. The activity's result, failure, and heartbeat details are encoded
