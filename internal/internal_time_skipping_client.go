@@ -293,6 +293,18 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 		switch resp.GetFastForwardPollingResult() {
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED:
 			return FastForwardPollResult{Completed: true}, nil
+		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE:
+			// The execution ended before the fast-forward reached its target,
+			// so the time that was asked for was never skipped.
+			reason := resp.GetFailedReason()
+			if reason == "" {
+				reason = executionEndedReason
+			}
+			return FastForwardPollResult{}, &FastForwardInterruptedError{
+				FastForwardID: fastForwardID,
+				TargetID:      workflowID,
+				Reason:        reason,
+			}
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED:
 			reason := resp.GetFailedReason()
 			if reason == "" {
