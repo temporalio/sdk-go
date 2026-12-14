@@ -302,7 +302,6 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		const queue = "temporal-sys/worker-commands/test-ns/grouping-key"
-		const metricsQueue = "temporal-sys-worker-commands"
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		handler := metrics.NewCapturingHandler()
@@ -385,7 +384,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		counts := map[string]int64{}
 		workerCounts := map[string]int64{}
 		for _, counter := range handler.Counters() {
-			if counter.Tags[metrics.TaskQueueTagName] == metricsQueue {
+			if counter.Tags[metrics.TaskQueueTagName] == queue {
 				require.Empty(t, counter.Tags[metrics.WorkerCommandsTagName])
 				workerCounts[counter.Name] += counter.Value()
 				continue
@@ -405,7 +404,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		var taskTimings int64
 		for _, timer := range handler.Timers() {
 			if timer.Name == metrics.NexusTaskExecutionLatency {
-				require.Equal(t, metricsQueue, timer.Tags[metrics.TaskQueueTagName])
+				require.Equal(t, queue, timer.Tags[metrics.TaskQueueTagName])
 				require.Empty(t, timer.Tags[metrics.WorkerCommandsTagName])
 				taskTimings += timer.Count()
 				continue
@@ -426,7 +425,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 			require.Len(t, handler.Gauges(), 1)
 			pollers := handler.Gauges()[0]
 			require.Equal(t, metrics.NumPoller, pollers.Name)
-			require.Equal(t, metricsQueue, pollers.Tags[metrics.TaskQueueTagName])
+			require.Equal(t, queue, pollers.Tags[metrics.TaskQueueTagName])
 			require.Empty(t, pollers.Tags[metrics.WorkerCommandsTagName])
 		} else {
 			require.Empty(t, workerCounts)

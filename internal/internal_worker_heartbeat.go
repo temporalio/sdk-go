@@ -27,8 +27,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const workerCommandMetricsTaskQueue = "temporal-sys-worker-commands"
-
 // heartbeatManager manages heartbeat workers across namespaces for a client.
 type heartbeatManager struct {
 	client   *WorkflowClient
@@ -297,7 +295,7 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 	workerMetrics := metrics.NopHandler
 	if strings.EqualFold(os.Getenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS"), "true") {
 		workerMetrics = hw.metricsHandler.
-			WithTags(metrics.TaskQueueTags(workerCommandMetricsTaskQueue)).
+			WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue)).
 			WithTags(metrics.WorkerTags("NexusWorker"))
 	}
 	workerMetrics.Counter(metrics.WorkerStartCounter).Inc(1)
@@ -448,7 +446,7 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	}
 
 	responsePayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsResponse{Results: results})
-	workerMetrics.WithTags(metrics.NexusTags(startOp.GetService(), startOp.GetOperation(), workerCommandMetricsTaskQueue)).
+	workerMetrics.WithTags(metrics.NexusTags(startOp.GetService(), startOp.GetOperation(), hw.workerControlTaskQueue)).
 		Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStart))
 	if err != nil {
 		return fmt.Errorf("encode ExecuteCommandsResponse: %w", err)
