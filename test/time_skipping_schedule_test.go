@@ -76,14 +76,24 @@ func (s *TimeSkippingScheduleTestSuite) startScheduleWorker(tq string) worker.Wo
 	return w
 }
 
-func (s *TimeSkippingScheduleTestSuite) createHourlySchedule(
-	ctx context.Context, tq string, wf any,
+// createSchedule makes a schedule firing every `every`, with its first tick
+// `firstTick` from now. `firstTick` should be long enough to give the test
+// time to finish any setup and start a fast forward, but shorter than `every`
+// (so that it doesn't wrap and likewise become too short).
+func (s *TimeSkippingScheduleTestSuite) createSchedule(
+	ctx context.Context, tq string, wf any, every, firstTick time.Duration,
 ) client.ScheduleHandle {
+	s.Lessf(firstTick, every,
+		"firstTick=%v must be less than every=%v", firstTick, every)
 	id := "sched-" + uuid.NewString()
+	offset := time.Duration(time.Now().Add(firstTick).UnixNano()) % every
 	handle, err := s.server.Client().ScheduleClient().Create(ctx, client.ScheduleOptions{
 		ID: id,
 		Spec: client.ScheduleSpec{
-			Intervals: []client.ScheduleIntervalSpec{{Every: time.Hour}},
+			Intervals: []client.ScheduleIntervalSpec{{
+				Every:  every,
+				Offset: offset,
+			}},
 		},
 		Action: &client.ScheduleWorkflowAction{
 			Workflow:                 wf,
@@ -129,7 +139,7 @@ func (s *TimeSkippingScheduleTestSuite) actionStatePropagation(
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	ok, err := timeskipping.FastForwardSchedule(ctx, handle, opts)
@@ -186,7 +196,7 @@ func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleRequiresPositiveD
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	ok, err := timeskipping.FastForwardSchedule(ctx, handle, timeskipping.ScheduleFastForwardOptions{})
@@ -208,7 +218,7 @@ func (s *TimeSkippingScheduleTestSuite) TestScheduleTimeSkippingInfoNilWhenNever
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	tsi, err := timeskipping.GetScheduleTimeSkippingInfo(ctx, handle)
@@ -223,7 +233,7 @@ func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleFiresActions() {
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	wallStart := time.Now()
@@ -245,7 +255,7 @@ func (s *TimeSkippingScheduleTestSuite) TestSequentialFastForwardsOnOneSchedule(
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	var prevActions int
@@ -271,7 +281,7 @@ func (s *TimeSkippingScheduleTestSuite) TestPollScheduleFastForwardIssuedSeparat
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	ffID := uuid.NewString()
@@ -299,7 +309,7 @@ func (s *TimeSkippingScheduleTestSuite) TestPollScheduleFastForwardRequiresID() 
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	res, err := timeskipping.PollScheduleFastForward(ctx, handle,
@@ -317,7 +327,7 @@ func (s *TimeSkippingScheduleTestSuite) TestPollScheduleFastForwardReportsTimeSk
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	// Pause first so the clock cannot advance and complete the fast-forward
@@ -352,7 +362,7 @@ func (s *TimeSkippingScheduleTestSuite) TestScheduleDescribeReturnsTimeSkippingI
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	ok, err := timeskipping.FastForwardSchedule(ctx, handle, timeskipping.ScheduleFastForwardOptions{Duration: 2 * time.Hour})
@@ -381,7 +391,7 @@ func (s *TimeSkippingScheduleTestSuite) TestSchedulePropagatesTimeSkippingToWork
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleSleepTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleSleepTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	wallStart := time.Now()
@@ -432,7 +442,7 @@ func (s *TimeSkippingScheduleTestSuite) TestScheduleWithPropagationDisabled() {
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	s.NoError(timeskipping.SetScheduleTimeSkippingConfig(ctx, handle, timeskipping.ScheduleSetTimeSkippingConfigOptions{
@@ -489,7 +499,7 @@ func (s *TimeSkippingScheduleTestSuite) TestScheduleCurrentTimeAdvances() {
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	before, err := timeskipping.GetScheduleCurrentTime(ctx, handle)
@@ -516,7 +526,7 @@ func (s *TimeSkippingScheduleTestSuite) TestNilConfigClearsActiveFastForward() {
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	// Pause first so the clock cannot advance and complete the fast-forward
@@ -559,7 +569,7 @@ func (s *TimeSkippingScheduleTestSuite) TestFastForwardScheduleRejectsAReplacedF
 	w := s.startScheduleWorker(tq)
 	defer w.Stop()
 
-	handle := s.createHourlySchedule(ctx, tq, ScheduleTargetWorkflow)
+	handle := s.createSchedule(ctx, tq, ScheduleTargetWorkflow, time.Hour, 30*time.Minute)
 	defer func() { _ = handle.Delete(ctx) }()
 
 	// Paused so the clock cannot advance and complete the first fast-forward
