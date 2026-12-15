@@ -11388,6 +11388,7 @@ func (ts *IntegrationTestSuite) TestExecuteNexusOperationSuite() {
 
 		// Signal -> SANO direction: target workflow's WorkflowExecutionSignaled event should carry a
 		// Link_NexusOperation pointing back to the SANO record.
+		ts.waitForHistoryEvent(targetWfID, targetRun.GetRunID(), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, 10*time.Second)
 		iter := ts.client.GetWorkflowHistory(ctx, targetWfID, targetRun.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var sanoBacklink *commonpb.Link_NexusOperation
 		var signalEvent *historypb.HistoryEvent
