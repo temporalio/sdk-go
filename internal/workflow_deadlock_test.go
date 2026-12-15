@@ -8,9 +8,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/facebookgo/clock"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/converter"
+	ilog "go.temporal.io/sdk/internal/log"
 )
 
 const (
@@ -86,6 +89,58 @@ func TestWorkflowEnvironmentChildRegistrationAfterDeadlock(t *testing.T) {
 		t.Fatal("child registration did not finish")
 	}
 	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+}
+
+func TestWorkflowEnvironmentTimeSkippingAfterDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var suite WorkflowTestSuite
+		// Logger locks would order the two accesses this test is meant to race.
+		suite.SetLogger(ilog.NewNopLogger())
+		env := suite.NewTestWorkflowEnvironment()
+		env.impl.wallClock = clock.NewMock()
+
+		childRan := make(chan struct{})
+		env.RegisterWorkflowWithOptions(func(Context) error {
+			close(childRan)
+			return nil
+		}, RegisterWorkflowOptions{Name: "late-child"})
+
+		resume := make(chan struct{})
+		scheduled := make(chan struct{})
+		d := createNewDispatcher(func(Context) {
+			<-resume
+			// Resume an in-flight child start after the dispatcher times out.
+			env.impl.ExecuteChildWorkflow(ExecuteWorkflowParams{
+				WorkflowType: &WorkflowType{Name: "late-child"},
+				WorkflowOptions: WorkflowOptions{
+					TaskQueueName:     defaultTestTaskQueue,
+					WorkflowID:        "late-child",
+					ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+				},
+			}, func(*commonpb.Payloads, error) {}, func(WorkflowExecution, error) {})
+			close(scheduled)
+		})
+		defer d.Close()
+		require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Second), "TMPRL1101")
+
+		addTimer := func() {
+			env.impl.newTimer(time.Hour, TimerOptions{}, func(*commonpb.Payloads, error) {}, false)
+		}
+		addTimer()
+		close(resume)
+		// Neither the counter increment nor the timer decision is ordered after the other.
+		env.impl.autoFireNextTimer()
+		<-scheduled
+
+		addTimer()
+		skippedWhileStarting := env.impl.autoFireNextTimer()
+
+		env.impl.isWorkflowCompleted = true
+		env.impl.startMainLoop() // Still runs the detached child to completion.
+		<-childRan
+		require.False(t, skippedWhileStarting, "child startup must prevent a time skip")
+		require.True(t, env.impl.autoFireNextTimer(), "time skipping must resume once the child is done")
+	})
 }
 
 type encodeAfterDeadlock struct {
