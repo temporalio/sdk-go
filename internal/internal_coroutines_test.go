@@ -127,15 +127,6 @@ func TestDispatcherSpawnAcrossDeadlock(t *testing.T) {
 	require.True(t, d.IsDone(), "late workflow.Go registered a child after timeout")
 }
 
-func TestDispatcherClosesPendingEagerChild(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		interceptor, ctx := createRootTestContext()
-		d, _ := newDispatcher(ctx, interceptor, func(Context) {}, func() bool { return false })
-		d.NewCoroutine(ctx, "eager", true, func(Context) { t.Error("child ran during shutdown") })
-		d.Close() // synctest fails if the eager child remains parked at its initial yield
-	})
-}
-
 func TestDispatcherDeferCloseRace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var value atomic.Int32

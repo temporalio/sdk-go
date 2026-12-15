@@ -166,7 +166,7 @@ type (
 		selectorSequence int // used to name channels
 		coroutines       []*coroutineState
 		executing        bool       // currently running ExecuteUntilAllBlocked. Used to avoid recursive calls to it.
-		mutex            sync.Mutex // also serializes coroutine registration with timeout and close
+		mutex            sync.Mutex // protects these fields: executing, closed, deadlocked, readOnly
 		closed           bool
 		deadlocked       bool // registration is sealed, but Close still needs to clean up
 		interceptor      WorkflowOutboundInterceptor
@@ -1196,8 +1196,9 @@ func (s *coroutineState) call(timeout time.Duration) error {
 	case <-s.aboutToBlock:
 		return s.panicError
 	case <-deadlockTicker.reached():
-		// A timeout isn't a yield: finish any in-flight registration and prevent
-		// new ones before the dispatcher touches its coroutine lists again.
+		// The timed-out goroutine could still be executing, so we set dispatcher.deadlocked.
+		// Workflow goroutines must obtain the mutex and check deadlocked != true before
+		// touching dispatcher's coroutines or else we have a data race.
 		s.dispatcher.mutex.Lock()
 		s.dispatcher.deadlocked = true
 		s.dispatcher.mutex.Unlock()
@@ -1275,7 +1276,7 @@ func (s *coroutineState) run(ctx Context, f func(ctx Context)) {
 func (d *dispatcherImpl) NewCoroutine(ctx Context, name string, highPriority bool, f func(ctx Context)) Context {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.deadlocked || d.closed {
+	if d.deadlocked {
 		return ctx
 	}
 	if name == "" {
@@ -1402,13 +1403,12 @@ func (d *dispatcherImpl) Close() {
 		return
 	}
 	d.closed = true
-	coroutines := slices.Concat(d.coroutines, d.newEagerCoroutines)
 	d.mutex.Unlock()
 	// We need to exit the coroutines in a separate goroutine because:
 	// 	* The coroutine may be stuck and won't respond to the exit request.
 	// 	* On exit the coroutines defers will still run and that may block.
 	go func() {
-		for _, c := range coroutines {
+		for _, c := range d.coroutines {
 			c.exit(d.logger, defaultDeadlockDetectionTimeout)
 		}
 	}()
