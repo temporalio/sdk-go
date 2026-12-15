@@ -96,35 +96,55 @@ func TestDispatcherDeadlockedDefer(t *testing.T) {
 	require.Equal(t, false, value.Load())
 }
 
-type delayedSpawnInterceptor struct {
+type sleepySpawnInterceptor struct {
 	WorkflowOutboundInterceptor
 }
 
-func (i delayedSpawnInterceptor) Go(ctx Context, name string, f func(Context)) Context {
-	// Model descheduling after workflow.Go's checks. Resume once the detector
-	// abandons this coroutine, without synchronizing with the subsequent queue cleanup.
-	state := getCoroutineState(ctx)
-	ResumeDeadlockDetector(ctx)
-	for !state.closed.Load() {
-		runtime.Gosched()
-	}
+func (i sleepySpawnInterceptor) Go(ctx Context, name string, f func(Context)) Context {
+	time.Sleep(2 * time.Second) // outlast the deadlock timeout
 	return i.WorkflowOutboundInterceptor.Go(ctx, name, f)
 }
 
+// TestDispatcherSpawnAcrossDeadlock checks that a coroutine abandoned by the
+// deadlock detector can't register a child coroutine.
 func TestDispatcherSpawnAcrossDeadlock(t *testing.T) {
-	done := make(chan struct{})
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		interceptor, ctx := createRootTestContext()
+		d, _ := newDispatcher(ctx, interceptor, func(ctx Context) {
+			defer close(done)
+			Go(ctx, func(Context) {})
+		}, func() bool { return false })
+		d.interceptor = sleepySpawnInterceptor{interceptor}
+		defer d.Close()
+
+		require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Second), "TMPRL1101")
+		<-done
+		require.True(t, d.IsDone(), "late workflow.Go registered a child after timeout")
+	})
+}
+
+// TestDispatcherPanicAcrossDeadlock is a regression test to make sure that
+// a goroutine abandoned by the deadlock detection timeout can't change the
+// status code from TMPRL1101 by panicking.
+func TestDispatcherPanicAcrossDeadlock(t *testing.T) {
+	stateCh := make(chan *coroutineState, 1)
 	interceptor, ctx := createRootTestContext()
 	d, _ := newDispatcher(ctx, interceptor, func(ctx Context) {
-		defer close(done)
-		Go(ctx, func(Context) { t.Error("late child ran after timeout") })
+		state := getCoroutineState(ctx)
+		stateCh <- state
+		ResumeDeadlockDetector(ctx)
+		for !state.closed.Load() {
+			runtime.Gosched()
+		}
+		panic("late panic")
 	}, func() bool { return false })
-	d.interceptor = delayedSpawnInterceptor{interceptor}
-	d.deadlockDetector.pause() // start the timeout inside the intercepted workflow.Go
+	d.deadlockDetector.pause() // start the timeout inside the root coroutine
 	defer d.Close()
 
 	require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Millisecond), "TMPRL1101")
-	<-done
-	require.True(t, d.IsDone(), "late workflow.Go registered a child after timeout")
+	state := <-stateCh
+	<-state.aboutToBlock // run closes the coroutine after its recover writes panicError
 }
 
 func TestDispatcherDeferCloseRace(t *testing.T) {
