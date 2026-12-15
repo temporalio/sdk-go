@@ -194,8 +194,9 @@ type (
 		OnWorkflowTaskStarted(deadlockDetectionTimeout time.Duration)
 		// StackTrace of all coroutines owned by the Dispatcher instance.
 		StackTrace() string
-		// Close destroys all coroutines without waiting for their completion
-		Close()
+		// Close starts cleanup and returns a channel closed when cleanup finishes,
+		// or nil if no cleanup remains.
+		Close() <-chan struct{}
 	}
 
 	// scalableTaskPoller is the reusable poller plus its concurrency-control
@@ -761,7 +762,11 @@ func (bw *baseWorker) processTaskAsync(eagerOrPolled eagerOrPolledTask) {
 			bw.slotSupplier.MarkSlotUsed(permit)
 		}
 
+		var cleanupDone <-chan struct{}
 		defer func() {
+			if cleanupDone != nil {
+				<-cleanupDone
+			}
 			bw.releaseSlot(permit, SlotReleaseReasonTaskProcessed)
 
 			if p := recover(); p != nil {
@@ -772,7 +777,12 @@ func (bw *baseWorker) processTaskAsync(eagerOrPolled eagerOrPolledTask) {
 					"PanicStack", st)
 			}
 		}()
-		err := bw.options.taskProcessor.ProcessTask(task)
+		var err error
+		if processor, ok := bw.options.taskProcessor.(taskProcessorWithCleanup); ok {
+			cleanupDone, err = processor.ProcessTaskWithCleanup(task)
+		} else {
+			err = bw.options.taskProcessor.ProcessTask(task)
+		}
 		if err != nil {
 			if isClientSideError(err) {
 				bw.logger.Info("Task processing failed with client side error", tagError, err)

@@ -72,6 +72,10 @@ type (
 		ProcessTask(any) error
 	}
 
+	taskProcessorWithCleanup interface {
+		ProcessTaskWithCleanup(any) (<-chan struct{}, error)
+	}
+
 	pollerScaleDecision struct {
 		pollRequestDeltaSuggestion int
 	}
@@ -558,27 +562,37 @@ func (wtp *workflowTaskProcessor) createPoller(
 
 // ProcessTask processes a task which could be workflow task or local activity result
 func (wtp *workflowTaskProcessor) ProcessTask(task any) error {
+	_, err := wtp.ProcessTaskWithCleanup(task)
+	return err
+}
+
+func (wtp *workflowTaskProcessor) ProcessTaskWithCleanup(task any) (<-chan struct{}, error) {
 	if !wtp.shouldDrainOnShutdown() && wtp.stopping() {
-		return errStop
+		return nil, errStop
 	}
 
 	switch task := task.(type) {
 	case *workflowTask:
-		return wtp.processWorkflowTask(task)
+		return wtp.processWorkflowTaskWithCleanup(task)
 	case *eagerWorkflowTask:
-		return wtp.processWorkflowTask(wtp.toWorkflowTask(task.task))
+		return wtp.processWorkflowTaskWithCleanup(wtp.toWorkflowTask(task.task))
 	default:
 		panic("unknown task type.")
 	}
 }
 
-func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retErr error) {
+func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) error {
+	_, err := wtp.processWorkflowTaskWithCleanup(task)
+	return err
+}
+
+func (wtp *workflowTaskProcessor) processWorkflowTaskWithCleanup(task *workflowTask) (cleanupDone <-chan struct{}, retErr error) {
 	if task.task == nil {
 		// We didn't have task, poll might have timeout.
 		traceLog(func() {
 			wtp.logger.Debug("Workflow task unavailable")
 		})
-		return nil
+		return nil, nil
 	}
 
 	doneCh := make(chan struct{})
@@ -598,9 +612,9 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		var payloadErr *historyPayloadError
 		if errors.As(err, &payloadErr) {
 			wtp.handleInboundVisitorError(task.task, payloadErr.err)
-			return nil
+			return nil, nil
 		}
-		return err
+		return nil, err
 	}
 	defer func() {
 		// If we panic during processing the workflow task, we need to unlock the workflow context with an error to discard it.
@@ -617,7 +631,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			taskErr = newPanicError(p, st)
 			retErr = taskErr
 		}
-		wfctx.Unlock(taskErr)
+		cleanupDone = wfctx.Unlock(taskErr)
 	}()
 
 	// Payloads are resolved once the run's context is held, so storage references
@@ -626,7 +640,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx,
 		wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
 		wtp.handleInboundVisitorError(task.task, taskErr)
-		return nil
+		return nil, nil
 	}
 
 	for {
@@ -665,10 +679,10 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			},
 		)
 		if taskCompletion == nil && taskErr == nil {
-			return nil
+			return nil, nil
 		}
 		if _, ok := taskErr.(workflowTaskHeartbeatError); ok {
-			return taskErr
+			return nil, taskErr
 		}
 		response, err := wtp.RespondTaskCompletedWithMetrics(
 			taskCompletion,
@@ -680,7 +694,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		if err != nil {
 			// If we get an error responding to the workflow task we need to evict the execution from the cache.
 			taskErr = err
-			return err
+			return nil, err
 		}
 
 		if eventLevel := response.GetResetHistoryEventId(); eventLevel != 0 {
@@ -688,14 +702,14 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		}
 
 		if response == nil || response.WorkflowTask == nil || taskErr != nil {
-			return nil
+			return nil, nil
 		}
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
 		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 			wtp.handleInboundVisitorError(task.task, err)
-			return nil
+			return nil, nil
 		}
 	}
 }

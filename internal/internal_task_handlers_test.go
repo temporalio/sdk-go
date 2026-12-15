@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -753,9 +752,7 @@ func (t *TaskHandlersTestSuite) TestFailWorkflowTaskOutput() {
 				state := getCoroutineState(ctx)
 				SideEffect(ctx, func(Context) any {
 					// Finish producing the marker while the worker builds its response.
-					for !state.closed.Load() {
-						runtime.Gosched()
-					}
+					waitForCoroutineTimeout(state)
 					return 1
 				})
 				return nil

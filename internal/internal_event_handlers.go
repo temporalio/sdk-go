@@ -1587,10 +1587,11 @@ func (weh *workflowExecutionEventHandlerImpl) StackTrace() string {
 	return weh.workflowDefinition.StackTrace()
 }
 
-func (weh *workflowExecutionEventHandlerImpl) Close() {
+func (weh *workflowExecutionEventHandlerImpl) Close() <-chan struct{} {
 	if weh.workflowDefinition != nil {
-		weh.workflowDefinition.Close()
+		return weh.workflowDefinition.Close()
 	}
+	return nil
 }
 
 func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionStarted(

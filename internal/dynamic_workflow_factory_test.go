@@ -86,7 +86,9 @@ func (d *echoDynamicDefinition) OnWorkflowTaskStarted(_ time.Duration) {
 }
 
 func (d *echoDynamicDefinition) StackTrace() string { return "" }
-func (d *echoDynamicDefinition) Close()             {}
+func (d *echoDynamicDefinition) Close() <-chan struct{} {
+	return nil
+}
 
 type echoDynamicFactory struct{}
 
@@ -155,7 +157,9 @@ func (d *updateDrainingDefinition) OnWorkflowTaskStarted(_ time.Duration) {
 }
 
 func (d *updateDrainingDefinition) StackTrace() string { return "" }
-func (d *updateDrainingDefinition) Close()             {}
+func (d *updateDrainingDefinition) Close() <-chan struct{} {
+	return nil
+}
 
 type updateDrainingFactory struct{}
 

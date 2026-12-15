@@ -31,7 +31,7 @@ type (
 	// calling into any methods.
 	WorkflowExecutionContext interface {
 		Lock()
-		Unlock(err error)
+		Unlock(err error) <-chan struct{}
 		ProcessWorkflowTask(workflowTask *workflowTask) (taskCompletion *workflowTaskCompletion, err error)
 		ProcessLocalActivityResult(workflowTask *workflowTask, lar *localActivityResult) (*workflowTaskCompletion, error)
 		// CompleteWorkflowTask try to complete current workflow task and get response that needs to be sent back to server.

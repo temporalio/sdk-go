@@ -71,7 +71,7 @@ type (
 		ProcessQuery(queryType string, queryArgs *commonpb.Payloads, header *commonpb.Header) (*commonpb.Payloads, error)
 		StackTrace() string
 		// Close for cleaning up resources on this event handler
-		Close()
+		Close() <-chan struct{}
 	}
 
 	// workflowTask wraps a workflow task.
@@ -655,7 +655,7 @@ func (w *workflowExecutionContextImpl) Lock() {
 // needed. It is an error to call this function without having called the Lock
 // function first and the behavior is undefined. Regardless of the error
 // handling involved, the context will be unlocked when this call returns.
-func (w *workflowExecutionContextImpl) Unlock(err error) {
+func (w *workflowExecutionContextImpl) Unlock(err error) <-chan struct{} {
 	defer w.mutex.Unlock()
 	if err != nil || w.err != nil || w.isWorkflowCompleted ||
 		(w.wth.cache.MaxWorkflowCacheSize() <= 0 && !w.hasPendingLocalActivityWork()) {
@@ -665,12 +665,13 @@ func (w *workflowExecutionContextImpl) Unlock(err error) {
 		w.wth.cache.removeWorkflowContext(w.workflowInfo.WorkflowExecution.RunID, w)
 		w.cached = false
 		// Clear the state so other tasks waiting on the context know it should be discarded.
-		w.clearState()
+		return w.clearState()
 	} else if !w.cached {
 		// Clear the state if we never cached the workflow so coroutines can be
 		// exited
-		w.clearState()
+		return w.clearState()
 	}
+	return nil
 }
 
 func (w *workflowExecutionContextImpl) getEventHandler() *workflowExecutionEventHandlerImpl {
@@ -703,7 +704,7 @@ func (w *workflowExecutionContextImpl) IsDestroyed() bool {
 	return w.getEventHandler() == nil
 }
 
-func (w *workflowExecutionContextImpl) clearState() {
+func (w *workflowExecutionContextImpl) clearState() <-chan struct{} {
 	w.clearCurrentTask()
 	w.isWorkflowCompleted = false
 	w.result = nil
@@ -717,9 +718,11 @@ func (w *workflowExecutionContextImpl) clearState() {
 	if eventHandler != nil {
 		// Set isReplay to true to prevent user code in defer guarded by !isReplaying() from running
 		eventHandler.isReplay.Store(true)
-		eventHandler.Close()
+		done := eventHandler.Close()
 		w.eventHandler = nil
+		return done
 	}
+	return nil
 }
 
 func (w *workflowExecutionContextImpl) createEventHandler() {

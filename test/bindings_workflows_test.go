@@ -37,8 +37,8 @@ func (wd *EmptyWorkflowDefinition) StackTrace() string {
 	return "stackTracePlaceholder"
 }
 
-func (wd *EmptyWorkflowDefinition) Close() {
-
+func (wd *EmptyWorkflowDefinition) Close() <-chan struct{} {
+	return nil
 }
 
 type SingleActivityWorkflowDefinitionFactory struct {
@@ -143,7 +143,8 @@ func (d *SingleActivityWorkflowDefinition) StackTrace() string {
 	panic("Not implemented")
 }
 
-func (d *SingleActivityWorkflowDefinition) Close() {
+func (d *SingleActivityWorkflowDefinition) Close() <-chan struct{} {
+	return nil
 }
 
 func Activity1(ctx context.Context, name string) (string, error) {

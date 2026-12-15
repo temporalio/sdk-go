@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -737,6 +738,136 @@ func TestWorkflowPollEmptyPollerGroupsClearsKnownPollerGroups(t *testing.T) {
 	secondLease.release()
 	require.NoError(t, err)
 	require.True(t, task.isEmpty())
+}
+
+type observingWorkflowTaskProcessor struct {
+	*workflowTaskProcessor
+	returned chan struct{}
+}
+
+func (p *observingWorkflowTaskProcessor) ProcessTaskWithCleanup(task any) (<-chan struct{}, error) {
+	defer close(p.returned)
+	return p.workflowTaskProcessor.ProcessTaskWithCleanup(task)
+}
+
+func TestWorkflowHoldsSlotUntilCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   WorkflowPanicPolicy
+		deadlock bool
+	}{{"BlockWorkflow", BlockWorkflow, true}, {"FailWorkflow", FailWorkflow, true}, {"NormalReturn", BlockWorkflow, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				childMayExit := make(chan struct{})
+				inDefer := make(chan struct{})
+				mayFinishDefer := make(chan struct{})
+				holdDefer := func() {
+					close(inDefer)
+					<-mayFinishDefer
+				}
+				reg := newRegistry()
+				reg.RegisterWorkflowWithOptions(func(ctx Context) error {
+					if !tc.deadlock {
+						started, markStarted := NewFuture(ctx)
+						Go(ctx, func(ctx Context) {
+							defer holdDefer()
+							markStarted.SetValue(true)
+							_ = Await(ctx, func() bool { return false })
+						})
+						return started.Get(ctx, nil)
+					}
+					defer holdDefer()
+					Go(ctx, func(Context) { <-childMayExit })
+					return Await(ctx, func() bool { return false })
+				}, RegisterWorkflowOptions{Name: "deadlock"})
+
+				params := workerExecutionParameters{
+					cache:                    newTestWorkerCache(t),
+					WorkflowPanicPolicy:      tc.policy,
+					DeadlockDetectionTimeout: time.Second,
+				}
+				ensureRequiredParams(&params)
+				client := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+				reported := make(chan struct{})
+				if tc.deadlock && tc.policy == BlockWorkflow {
+					client.EXPECT().RespondWorkflowTaskFailed(gomock.Any(), gomock.Any()).
+						Do(func(context.Context, *workflowservice.RespondWorkflowTaskFailedRequest, ...grpc.CallOption) {
+							close(reported)
+						}).
+						Return(&workflowservice.RespondWorkflowTaskFailedResponse{}, nil)
+				} else {
+					client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
+						Do(func(context.Context, *workflowservice.RespondWorkflowTaskCompletedRequest, ...grpc.CallOption) {
+							close(reported)
+						}).
+						Return(&workflowservice.RespondWorkflowTaskCompletedResponse{}, nil)
+				}
+				handler := newWorkflowTaskHandler(params, nil, reg)
+				slots, err := NewFixedSizeSlotSupplier(1)
+				require.NoError(t, err)
+				processor := &observingWorkflowTaskProcessor{
+					workflowTaskProcessor: newWorkflowTaskProcessor(handler, handler, client, params, ""),
+					returned:              make(chan struct{}),
+				}
+				bw := newBaseWorker(baseWorkerOptions{
+					taskProcessor:  processor,
+					slotSupplier:   slots,
+					logger:         params.Logger,
+					metricsHandler: params.MetricsHandler,
+				})
+				task := &workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+					}),
+				}, 0, "deadlock")}
+				task.task.Attempt = 1
+				bw.processTaskAsync(&polledTask{task: task, permit: bw.tryReserveSlot()})
+
+				checkSlotHeld := func(phase string) {
+					t.Helper()
+					synctest.Wait()
+					if p := bw.tryReserveSlot(); p != nil {
+						t.Errorf("slot available while %s", phase)
+						bw.releaseSlot(p, SlotReleaseReasonUnused)
+					}
+				}
+				<-reported
+				<-task.doneCh // Local activity senders must not wait for coroutine cleanup.
+				require.Nil(t, params.cache.getWorkflowContext(task.task.WorkflowExecution.RunId))
+				if tc.deadlock {
+					checkSlotHeld("the timed-out child is still running")
+					close(childMayExit)
+				}
+				<-inDefer
+				checkSlotHeld("a workflow coroutine is still in its defer")
+
+				select {
+				case <-processor.returned:
+				default:
+					t.Error("workflow processor is still waiting for coroutine cleanup")
+				}
+
+				workerTaskDone := make(chan struct{})
+				go func() {
+					bw.stopWG.Wait()
+					close(workerTaskDone)
+				}()
+				synctest.Wait()
+				select {
+				case <-workerTaskDone:
+					t.Error("worker stopped tracking the task before coroutine cleanup finished")
+				default:
+				}
+
+				close(mayFinishDefer)
+				<-workerTaskDone
+				synctest.Wait()
+				p := bw.tryReserveSlot()
+				require.NotNil(t, p, "slot unavailable after the last defer finished")
+				bw.releaseSlot(p, SlotReleaseReasonUnused)
+			})
+		})
+	}
 }
 
 func TestWFTRacePrevention(t *testing.T) {

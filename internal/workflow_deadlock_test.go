@@ -62,16 +62,26 @@ func TestDeadlockDetectorConcurrentLifecycle(t *testing.T) {
 	require.False(t, d.paused)
 }
 
+func waitForCoroutineTimeout(state *coroutineState) {
+	d := state.dispatcher
+	for {
+		d.mutex.Lock()
+		timedOut := d.deadlocked == state
+		d.mutex.Unlock()
+		if timedOut {
+			return
+		}
+		runtime.Gosched()
+	}
+}
+
 func TestWorkflowEnvironmentChildRegistrationAfterDeadlock(t *testing.T) {
 	var suite WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
 	env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: 50 * time.Millisecond})
 	registered := make(chan error, 1)
 	env.ExecuteWorkflow(func(ctx Context) error {
-		state := getState(ctx)
-		for !state.closed.Load() {
-			runtime.Gosched()
-		}
+		waitForCoroutineTimeout(getState(ctx))
 		// Exercise just the registration step of an in-flight ExecuteChildWorkflow.
 		_, err := env.impl.newTestWorkflowEnvironmentForChild(&ExecuteWorkflowParams{
 			WorkflowOptions: WorkflowOptions{TaskQueueName: defaultTestTaskQueue, WorkflowID: "late"},
@@ -94,9 +104,7 @@ type encodeAfterDeadlock struct {
 }
 
 func (dc encodeAfterDeadlock) ToPayloads(values ...any) (*commonpb.Payloads, error) {
-	for !dc.state.closed.Load() {
-		runtime.Gosched()
-	}
+	waitForCoroutineTimeout(dc.state)
 	return dc.DataConverter.ToPayloads(values...)
 }
 
