@@ -76,24 +76,30 @@ func TestDispatcherDeferClose(t *testing.T) {
 }
 
 func TestDispatcherDeadlockedDefer(t *testing.T) {
-	var value atomic.Bool
-	d := createNewDispatcher(func(ctx Context) {
-		// Block all coroutines on this channel
-		c1 := NewChannel(ctx)
-		defer func() {
-			// The blocking defer should not block the dispatcher closing
-			time.Sleep(time.Hour)
-			value.Store(true)
-		}()
-		c1.Receive(ctx, nil)
+	synctest.Test(t, func(t *testing.T) {
+		inDefer := make(chan struct{})
+		finishDefer := make(chan struct{})
+		d := createNewDispatcher(func(ctx Context) {
+			defer func() {
+				close(inDefer)
+				<-finishDefer
+			}()
+			_ = Await(ctx, func() bool { return false })
+		})
+		requireNoExecuteErr(t, d.ExecuteUntilAllBlocked(defaultDeadlockDetectionTimeout))
+		done := d.Close()
+		<-inDefer
+		assert.True(t, d.IsClosed())
+		assert.Equal(t, done, d.Close(), "repeated Close must return the in-progress cleanup signal")
+		select {
+		case <-done:
+			t.Error("Close reported completion before the defer finished")
+		default:
+		}
+		close(finishDefer)
+		<-done
+		require.Equal(t, done, d.Close(), "repeated Close must return the same completed signal")
 	})
-	require.Equal(t, false, value.Load())
-	requireNoExecuteErr(t, d.ExecuteUntilAllBlocked(defaultDeadlockDetectionTimeout))
-	// Closing the dispatcher will cause the blocked goroutine to stop executing, but defers
-	// will still run.
-	d.Close()
-	require.True(t, d.IsClosed())
-	require.Equal(t, false, value.Load())
 }
 
 type delayedSpawnInterceptor struct {

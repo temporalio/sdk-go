@@ -87,7 +87,8 @@ type (
 		IsDone() bool
 		IsClosed() bool
 		IsExecuting() bool
-		Close()             // Destroys all coroutines without waiting for their completion
+		// Close starts cleanup and returns a channel closed after all coroutines exit.
+		Close() <-chan struct{}
 		StackTrace() string // Stack trace of all coroutines owned by the Dispatcher instance
 
 		// NewCoroutine creates a new coroutine. To be called from within another coroutine.
@@ -167,7 +168,7 @@ type (
 		coroutines       []*coroutineState // list of coroutines to schedule
 		executing        bool       // currently running ExecuteUntilAllBlocked. Used to avoid recursive calls to it.
 		mutex            sync.Mutex // also serializes coroutine registration with timeout and close
-		closed           bool
+		closed           chan struct{} // becomes non-nil when dispatcher is closed and becomes closed once all coroutines have exited
 		deadlocked       *coroutineState // a coroutine that didn't finish within the deadlock detection timeout
 		interceptor      WorkflowOutboundInterceptor
 		logger           log.Logger
@@ -686,10 +687,11 @@ func (d *syncWorkflowDefinition) StackTrace() string {
 	return d.dispatcher.StackTrace()
 }
 
-func (d *syncWorkflowDefinition) Close() {
+func (d *syncWorkflowDefinition) Close() <-chan struct{} {
 	if d.dispatcher != nil {
-		d.dispatcher.Close()
+		return d.dispatcher.Close()
 	}
+	return nil
 }
 
 // NewDispatcher creates a new Dispatcher instance with a root coroutine function.
@@ -1274,7 +1276,7 @@ func (s *coroutineState) run(ctx Context, f func(ctx Context)) {
 func (d *dispatcherImpl) NewCoroutine(ctx Context, name string, highPriority bool, f func(ctx Context)) Context {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.deadlocked != nil || d.closed {
+	if d.deadlocked != nil || d.closed != nil {
 		return ctx
 	}
 	if name == "" {
@@ -1307,12 +1309,12 @@ func (d *dispatcherImpl) newState(name string, highPriority bool) *coroutineStat
 func (d *dispatcherImpl) IsClosed() bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	return d.closed
+	return d.closed != nil
 }
 
 func (d *dispatcherImpl) ExecuteUntilAllBlocked(deadlockDetectionTimeout time.Duration) (err error) {
 	d.mutex.Lock()
-	if d.closed {
+	if d.closed != nil {
 		d.mutex.Unlock()
 		panic("dispatcher is closed")
 	}
@@ -1396,13 +1398,14 @@ func (d *dispatcherImpl) setIsReadOnly(readOnly bool) {
 	d.readOnly = readOnly
 }
 
-func (d *dispatcherImpl) Close() {
+func (d *dispatcherImpl) Close() <-chan struct{} {
 	d.mutex.Lock()
-	if d.closed {
+	if done := d.closed; done != nil {
 		d.mutex.Unlock()
-		return
+		return done
 	}
-	d.closed = true
+	done := make(chan struct{})
+	d.closed = done
 	coroutines := slices.Concat(d.coroutines, d.newEagerCoroutines)
 	deadlocked := d.deadlocked
 	d.mutex.Unlock()
@@ -1421,7 +1424,9 @@ func (d *dispatcherImpl) Close() {
 		for _, c := range coroutines {
 			c.exit(d.logger, defaultDeadlockDetectionTimeout)
 		}
+		close(done)
 	}()
+	return done
 }
 
 func (d *dispatcherImpl) StackTrace() string {

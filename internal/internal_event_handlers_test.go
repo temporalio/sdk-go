@@ -22,10 +22,21 @@ import (
 type mockWorkflowDefinition struct {
 	WorkflowDefinition
 	OnWorkflowTaskStartedFunc func(time.Duration)
+	closeDone                 <-chan struct{}
 }
 
 func (m *mockWorkflowDefinition) OnWorkflowTaskStarted(d time.Duration) {
 	m.OnWorkflowTaskStartedFunc(d)
+}
+
+func (m *mockWorkflowDefinition) Close() <-chan struct{} {
+	return m.closeDone
+}
+
+func TestEventHandlerForwardsWorkflowCloseSignal(t *testing.T) {
+	done := make(chan struct{})
+	weh := workflowExecutionEventHandlerImpl{workflowDefinition: &mockWorkflowDefinition{closeDone: done}}
+	require.Equal(t, (<-chan struct{})(done), weh.Close())
 }
 
 func testDecodeValueHelper(t *testing.T, env *workflowEnvironmentImpl) {

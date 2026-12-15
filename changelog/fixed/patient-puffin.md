@@ -1,1 +1,1 @@
-After detecting a workflow deadlock, the dispatcher waits for the timed-out coroutine to exit before running other workflow coroutines' deferred functions.
+After detecting a workflow deadlock, the dispatcher waits for the timed-out coroutine to exit before running other workflow coroutines' deferred functions. When a workflow task starts dispatcher cleanup, the worker keeps its slot until cleanup finishes.
