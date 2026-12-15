@@ -105,9 +105,7 @@ func (i delayedSpawnInterceptor) Go(ctx Context, name string, f func(Context)) C
 	// abandons this coroutine, without synchronizing with the subsequent queue cleanup.
 	state := getCoroutineState(ctx)
 	ResumeDeadlockDetector(ctx)
-	for !state.closed.Load() {
-		runtime.Gosched()
-	}
+	waitForCoroutineTimeout(state)
 	return i.WorkflowOutboundInterceptor.Go(ctx, name, f)
 }
 
@@ -134,6 +132,44 @@ func TestDispatcherClosesPendingEagerChild(t *testing.T) {
 		d.NewCoroutine(ctx, "eager", true, func(Context) { t.Error("child ran during shutdown") })
 		d.Close() // synctest fails if the eager child remains parked at its initial yield
 	})
+}
+
+func TestDispatcherCloseWaitsForTimedOutCoroutine(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		conditionReady bool
+	}{{"returns", true}, {"yields", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				resume := make(chan struct{})
+				finishDefer := make(chan struct{})
+				rootObserved := make(chan bool, 1)
+				d := createNewDispatcher(func(ctx Context) {
+					future, setter := NewFuture(ctx)
+					defer func() { rootObserved <- future.IsReady() }()
+					Go(ctx, func(ctx Context) {
+						defer func() {
+							<-finishDefer
+							setter.SetValue(1)
+						}()
+						_ = Await(ctx, func() bool {
+							<-resume
+							return tc.conditionReady
+						})
+					})
+					_ = Await(ctx, func() bool { return false })
+				})
+
+				require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Second), "TMPRL1101")
+				d.Close()
+				close(resume)
+				synctest.Wait()
+				assert.Empty(t, rootObserved, "root defer ran while the child was still alive")
+				close(finishDefer)
+				require.True(t, <-rootObserved, "root defer must observe the child's deferred write")
+			})
+		})
+	}
 }
 
 func TestDispatcherDeferCloseRace(t *testing.T) {
