@@ -2255,6 +2255,38 @@ func (s *ExternalStorageTestSuite) TestTargetContext_StartChildWorkflowSummary()
 	}, ctxs[0].Target)
 }
 
+// extStoreTargetEventGroupParentWorkflow starts a child workflow in an event
+// group with a large label and a small input.
+func extStoreTargetEventGroupParentWorkflow(ctx workflow.Context) error {
+	ctx = workflow.WithEventGroups(ctx, workflow.NewEventGroupWithOptions("child-start", workflow.EventGroupOptions{Label: oversized(1)}))
+	childOpts := workflow.ChildWorkflowOptions{WorkflowID: workflow.GetInfo(ctx).WorkflowExecution.ID + "/child"}
+	return workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, childOpts), extStoreTargetWorkflow, "small").Get(ctx, nil)
+}
+
+func (s *ExternalStorageTestSuite) TestTargetContext_StartChildWorkflowEventGroupLabel() {
+	s.worker.RegisterWorkflow(extStoreTargetEventGroupParentWorkflow)
+	s.worker.RegisterWorkflow(extStoreTargetWorkflow)
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	parentWFID := "ext-target-child-event-group-" + uuid.NewString()
+	run, err := s.client.ExecuteWorkflow(ctx, s.startOpts(parentWFID), extStoreTargetEventGroupParentWorkflow)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+
+	// The label is the only large payload, and it stays with the parent.
+	ctxs := s.driver.getStoreContexts()
+	s.Len(ctxs, 1)
+	s.Equal(converter.StorageDriverWorkflowInfo{
+		Namespace:    s.config.Namespace,
+		WorkflowID:   parentWFID,
+		RunID:        run.GetRunID(),
+		WorkflowType: "extStoreTargetEventGroupParentWorkflow",
+	}, ctxs[0].Target)
+}
+
 type recordingSelector struct {
 	driver converter.StorageDriver
 	mu     sync.Mutex
