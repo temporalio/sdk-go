@@ -19,6 +19,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	namespacepb "go.temporal.io/api/namespace/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
@@ -180,6 +181,7 @@ type (
 		versionStamp                     *commonpb.WorkerVersionStamp
 		deployment                       *deploymentpb.Deployment
 		workerDeploymentOptions          *deploymentpb.WorkerDeploymentOptions
+		namespaceCapabilities            *namespacepb.NamespaceInfo_Capabilities
 		outboundPayloadVisitor           PayloadVisitor
 		storageParams                    extstore.StorageParameters
 		activityCancellationCallbacks    *activityCancellationCallbacks
@@ -2208,6 +2210,7 @@ func newActivityTaskHandlerWithCustomProvider(
 			params.UseBuildIDForVersioning,
 			params.DeploymentOptions.Version,
 		),
+		namespaceCapabilities:         params.namespaceCapabilities,
 		outboundPayloadVisitor:        params.outboundPayloadVisitor,
 		storageParams:                 params.storageParams,
 		activityCancellationCallbacks: params.activityCancellationCallbacks,
@@ -2539,7 +2542,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	metricsHandler := ath.metricsHandler.WithTags(metrics.ActivityTags(workflowType, activityType, ath.taskQueueName))
 
 	storageTarget := activityTaskStorageTarget(ath.namespace, t)
-	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
+	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(activityTaskHeartbeatTimeout(t))
 	invoker := newServiceInvoker(
 		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, metricsHandler, cancel,
 		heartbeatThrottleInterval, ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
@@ -2599,7 +2602,12 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	}
 
 	info := getActivityEnv(ctx)
-	ctx, dlCancelFunc := context.WithDeadline(ctx, info.deadline)
+	var dlCancelFunc context.CancelFunc
+	if info.deadline.IsZero() {
+		ctx, dlCancelFunc = context.WithCancel(ctx)
+	} else {
+		ctx, dlCancelFunc = context.WithDeadline(ctx, info.deadline)
+	}
 	defer dlCancelFunc()
 
 	output, err := activityImplementation.Execute(ctx, t.Input)
@@ -2644,6 +2652,22 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	response := convertActivityResultToRespondRequest(ath.identity, t.TaskToken, output, err,
 		dataConverter, failureConverter, ath.namespace, isActivityCanceled, ath.versionStamp, ath.deployment, ath.workerDeploymentOptions,
 		t.WorkflowExecution.GetWorkflowId(), t.ActivityId)
+	if response == ErrActivityResultPending {
+		enabled := ath.namespaceCapabilities.GetWorkflowActivityHandoff()
+		if t.WorkflowExecution.GetWorkflowId() == "" {
+			enabled = ath.namespaceCapabilities.GetStandaloneActivityHandoff()
+		}
+		// Previously opted-in activities must drain after namespace admission is disabled.
+		if enabled || t.HandoffOptions != nil {
+			response = &workflowservice.RespondActivityTaskHandoffRequest{
+				TaskToken:         t.TaskToken,
+				Identity:          ath.identity,
+				Namespace:         ath.namespace,
+				ResourceId:        getActivityResourceId(t.WorkflowExecution.GetWorkflowId(), t.ActivityId),
+				DeploymentOptions: ath.workerDeploymentOptions,
+			}
+		}
+	}
 
 	if msg, ok := response.(proto.Message); ok {
 		// Preserve caller cancellation and deadlines, but do not let activity

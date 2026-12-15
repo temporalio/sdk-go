@@ -1,0 +1,1 @@
+**Experimental**: Added worker support for asynchronous activity handoff and phase-specific heartbeat, retry, and timeout settings. **Upgrade every worker polling a task queue before enabling handoff options; the server does not filter out older workers.**
