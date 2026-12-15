@@ -25,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/proxy"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -732,15 +733,17 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		Namespace:  wtp.namespace,
 		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
 	})
-	ctx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+	workflowTarget := extstore.StorageDriverWorkflowInfo{
 		Namespace:    wtp.namespace,
 		WorkflowID:   task.WorkflowExecution.GetWorkflowId(),
 		RunID:        task.WorkflowExecution.GetRunId(),
 		WorkflowType: task.WorkflowType.GetName(),
-	})
+	}
+	ctx = extstore.WithStorageTarget(ctx, workflowTarget)
 	outboundPayloadVisitor := &commandAwarePayloadVisitor{
 		innerVisitor:        wtp.outboundPayloadVisitor,
 		workflowInfo:        workflowInfo,
+		workflowTarget:      workflowTarget,
 		nexusStorageTargets: taskCompletion.nexusStorageTargets,
 	}
 	if workflowInfo != nil {
@@ -2393,6 +2396,7 @@ func (nt *nexusTask) scaleDecision() (pollerScaleDecision, bool) {
 type commandAwarePayloadVisitor struct {
 	innerVisitor        PayloadVisitor
 	workflowInfo        *WorkflowInfo
+	workflowTarget      converter.StorageDriverTargetInfo
 	references          *workflowTaskOutboundReferenceContexts
 	nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 }
@@ -2430,6 +2434,9 @@ func (v *commandAwarePayloadVisitor) storageTarget(ctx context.Context, msg prot
 	switch m := msg.(type) {
 	case *commandpb.Command:
 		return v.commandStorageTarget(extstore.StorageTargetFromContext(ctx), m)
+	case *sdkpb.EventGroupMarker:
+		// The server keeps a command's event group markers only on this workflow's event.
+		return v.workflowTarget
 	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
 		return converter.StorageDriverWorkflowInfo{
 			Namespace:  v.workflowInfo.Namespace,

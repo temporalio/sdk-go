@@ -1904,6 +1904,11 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 	summary := func(label string) *sdkpb.UserMetadata {
 		return &sdkpb.UserMetadata{Summary: payload(label)}
 	}
+	eventGroupLabel := func(label string) *sdkpb.EventGroupMarker {
+		return &sdkpb.EventGroupMarker{Variant: &sdkpb.EventGroupMarker_Label_{
+			Label: &sdkpb.EventGroupMarker_Label{Id: label, Label: payload(label)},
+		}}
+	}
 	systemNexus := &commandpb.ScheduleNexusOperationCommandAttributes{
 		Endpoint: systemNexusEndpoint, Service: "system-service", Operation: "system-operation",
 		Input: payload("system nexus input"),
@@ -1936,7 +1941,8 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 		},
 		Commands: []*commandpb.Command{
 			{
-				UserMetadata: summary("child summary"),
+				UserMetadata:      summary("child summary"),
+				EventGroupMarkers: []*sdkpb.EventGroupMarker{eventGroupLabel("child event group label")},
 				Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{
 					StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
 						WorkflowId: "child", WorkflowType: &commonpb.WorkflowType{Name: "ChildType"},
@@ -2006,8 +2012,9 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 	}
 	nexusContext := converter.NexusSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"}
 	visitor := &commandAwarePayloadVisitor{
-		innerVisitor: recorder,
-		workflowInfo: workflowInfo,
+		innerVisitor:   recorder,
+		workflowInfo:   workflowInfo,
+		workflowTarget: current,
 		references: &workflowTaskOutboundReferenceContexts{
 			workflowInfo:  workflowInfo,
 			dataConverter: dc,
@@ -2025,6 +2032,7 @@ func TestCommandAwarePayloadVisitorStorageTargets(t *testing.T) {
 	require.Equal(t, map[string]converter.StorageDriverTargetInfo{
 		"child summary":                   converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "child", WorkflowType: "ChildType"},
 		"child input":                     converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "child", WorkflowType: "ChildType"},
+		"child event group label":         current,
 		"signal summary":                  current,
 		"signal input":                    converter.StorageDriverWorkflowInfo{Namespace: "ns", WorkflowID: "signaled"},
 		"nexus summary":                   current,
