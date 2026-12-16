@@ -7,6 +7,7 @@ import (
 	enums "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
+	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	ilog "go.temporal.io/sdk/internal/log"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -27,6 +28,15 @@ func SignalWithStartWorkflowSerializationContext(request SignalWithStartWorkflow
 	return converter.WorkflowSerializationContext{
 		Namespace:  request.GetNamespace(),
 		WorkflowID: request.GetID(),
+	}
+}
+
+// SignalWithStartWorkflowSerializationContextForProto is
+// SignalWithStartWorkflowSerializationContext for the request's protobuf form.
+func SignalWithStartWorkflowSerializationContextForProto(request *workflowservice.SignalWithStartWorkflowExecutionRequest) converter.WorkflowSerializationContext {
+	return converter.WorkflowSerializationContext{
+		Namespace:  request.GetNamespace(),
+		WorkflowID: request.GetWorkflowId(),
 	}
 }
 

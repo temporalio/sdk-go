@@ -13,6 +13,7 @@ import (
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
+	"google.golang.org/protobuf/proto"
 )
 
 // --- Datatypes ---
@@ -653,6 +654,10 @@ var systemnexus_nexusOperationRegistry = map[SystemNexusRegistryKey]SystemNexusR
 	}: {
 		SerializationContext: func(request any) converter.SerializationContext {
 			return SignalWithStartWorkflowSerializationContext(request.(systemnexus_signalWithStartWorkflowRequest))
+		},
+		ProtoRequest: (*workflowservice.SignalWithStartWorkflowExecutionRequest)(nil),
+		ProtoSerializationContext: func(request proto.Message) converter.SerializationContext {
+			return SignalWithStartWorkflowSerializationContextForProto(request.(*workflowservice.SignalWithStartWorkflowExecutionRequest))
 		},
 		StorageTarget: func(request any) converter.StorageDriverWorkflowInfo {
 			return SignalWithStartWorkflowStorageTarget(request.(systemnexus_signalWithStartWorkflowRequest))
