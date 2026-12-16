@@ -1760,8 +1760,19 @@ func (weh *workflowExecutionEventHandlerImpl) handleMarkerRecorded(
 					_ = weh.dataConverter.FromPayloads(changeIDPayload, &changeID)
 					var version Version
 					_ = weh.dataConverter.FromPayloads(versionPayload, &version)
+					logicalEventID := eventID
+					if payload := attributes.GetDetails()[versionMarkerLogicalEventIDName]; payload != nil {
+						if decodeErr := converter.GetDefaultDataConverter().FromPayloads(payload, &logicalEventID); decodeErr != nil {
+							err = fmt.Errorf("decode command position for Version marker %q at event %d: %w", changeID, eventID, decodeErr)
+							break
+						}
+						if logicalEventID <= 0 {
+							err = fmt.Errorf("invalid command position %d for Version marker %q at event %d", logicalEventID, changeID, eventID)
+							break
+						}
+					}
 					weh.changeVersions[changeID] = version
-					weh.commandsHelper.handleVersionMarker(eventID, changeID, searchAttrUpdated)
+					weh.commandsHelper.handleVersionMarker(logicalEventID, changeID, searchAttrUpdated)
 				}
 			}
 		case localActivityMarkerName:

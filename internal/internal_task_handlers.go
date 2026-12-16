@@ -1221,6 +1221,8 @@ ProcessEvents:
 		}
 		// Reset the mutable side effect markers recorded
 		eventHandler.mutableSideEffectsRecorded = nil
+		// An unconsumed logical Version marker position can overlap the next task.
+		clear(eventHandler.commandsHelper.versionMarkerLookup)
 		// Markers are from the events that are produced from the current workflow task.
 		for _, m := range markers {
 			if m.GetMarkerRecordedEventAttributes().GetMarkerName() != localActivityMarkerName {
@@ -1310,6 +1312,8 @@ ProcessEvents:
 			}
 		}
 		if isReplay {
+			// Command events produced by this task are in the next history batch.
+			eventHandler.commandsHelper.finalizeNexusElisions(true, reorderedHistory.next)
 			eventCommands := eventHandler.commandsHelper.getCommands(true)
 			if !skipReplayCheck {
 				replayCommands = append(replayCommands, eventCommands...)

@@ -1,1 +1,1 @@
-**Experimental**: Fixed workflow history replay and Nexus result routing after canceling a Nexus operation before it starts.
+**Experimental**: Fixed workflow history replay, activity cancellation, and Nexus result routing after canceling an unsent Nexus operation, while preserving existing workflow command IDs.

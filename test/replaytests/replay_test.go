@@ -674,6 +674,15 @@ func (s *replayTestSuite) TestCancelNexusOperation() {
 	s.NoErrorf(err, "Encountered error replaying cancel after Nexus operation is completed")
 }
 
+func (s *replayTestSuite) TestCancelUnsentNexusThenTimerLegacyHistory() {
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(CancelUnsentNexusThenTimerWorkflow)
+	// The old SDK counted both unsent Nexus commands when assigning timer ID 7 at history event 5.
+	s.Require().NoError(replayer.ReplayWorkflowHistoryFromJSONFile(
+		ilog.NewDefaultLogger(), "nexus-cancel-before-sent-then-timer-legacy.json",
+	))
+}
+
 func (s *replayTestSuite) TestNexusSerializationContextReplayWithLegacyFallback() {
 	state := &replayNexusLegacyFallbackCodecState{}
 	codecDC := converter.NewCodecDataConverter(
