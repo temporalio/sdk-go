@@ -7,6 +7,7 @@ import (
 	notificationservice "go.temporal.io/api/notificationservice/v1"
 	"go.temporal.io/sdk/converter"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
+	"google.golang.org/protobuf/proto"
 )
 
 // --- Operations (public API) ---
@@ -304,46 +305,52 @@ func systemnexus_onCompleteRequestToProto[OutputT any, SourceContextT any](cfg *
 
 func systemnexus_onCompleteRequestFromProto[OutputT any, SourceContextT any](cfg *commonconverter.SystemNexusContext, proto *notificationservice.OnCompleteRequest, out *SystemNexus_OnCompleteRequest[OutputT, SourceContextT]) error {
 	*out = SystemNexus_OnCompleteRequest[OutputT, SourceContextT]{}
-	switch value := proto.GetResult().(type) {
-	case *notificationservice.OnCompleteRequest_Success:
-		if value == nil {
-			return fmt.Errorf("missing required field OnCompleteRequest.Result")
-		}
-		var model SystemNexus_OnCompleteRequestResultSuccess[OutputT]
-		if value.Success == nil {
-			return fmt.Errorf("missing required field OnCompleteRequest.Result")
-		}
-		if value.Success != nil {
-			if err := cfg.DataConverter.FromPayload(value.Success, &model.Value); err != nil {
+	{
+		cfg := cfg.WithDecodeContext("source-operation")
+		switch value := proto.GetResult().(type) {
+		case *notificationservice.OnCompleteRequest_Success:
+			if value == nil {
+				return fmt.Errorf("missing required field OnCompleteRequest.Result")
+			}
+			var model SystemNexus_OnCompleteRequestResultSuccess[OutputT]
+			if value.Success == nil {
+				return fmt.Errorf("missing required field OnCompleteRequest.Result")
+			}
+			if value.Success != nil {
+				if err := cfg.DataConverter.FromPayload(value.Success, &model.Value); err != nil {
+					return err
+				}
+			}
+			out.Result = model
+		case *notificationservice.OnCompleteRequest_Failure:
+			if value == nil {
+				return fmt.Errorf("missing required field OnCompleteRequest.Result")
+			}
+			var model SystemNexus_OnCompleteRequestResultFailure[OutputT]
+			if value.Failure == nil {
+				return fmt.Errorf("missing required field OnCompleteRequest.Result")
+			}
+			converted, err := FailureFromProto(cfg.DataConverter, value.Failure)
+			if err != nil {
 				return err
 			}
-		}
-		out.Result = model
-	case *notificationservice.OnCompleteRequest_Failure:
-		if value == nil {
+			model.Value = converted
+			out.Result = model
+		case nil:
 			return fmt.Errorf("missing required field OnCompleteRequest.Result")
+		default:
+			return fmt.Errorf("invalid oneof field OnCompleteRequest.Result: %T", value)
 		}
-		var model SystemNexus_OnCompleteRequestResultFailure[OutputT]
-		if value.Failure == nil {
-			return fmt.Errorf("missing required field OnCompleteRequest.Result")
-		}
-		converted, err := FailureFromProto(cfg.DataConverter, value.Failure)
-		if err != nil {
-			return err
-		}
-		model.Value = converted
-		out.Result = model
-	case nil:
-		return fmt.Errorf("missing required field OnCompleteRequest.Result")
-	default:
-		return fmt.Errorf("invalid oneof field OnCompleteRequest.Result: %T", value)
 	}
-	if proto.GetSourceContext() != nil {
-		var decoded SourceContextT
-		if err := cfg.DataConverter.FromPayload(proto.GetSourceContext(), &decoded); err != nil {
-			return err
+	{
+		cfg := cfg.WithDecodeContext("receiving-operation")
+		if proto.GetSourceContext() != nil {
+			var decoded SourceContextT
+			if err := cfg.DataConverter.FromPayload(proto.GetSourceContext(), &decoded); err != nil {
+				return err
+			}
+			out.SourceContext = &decoded
 		}
-		out.SourceContext = &decoded
 	}
 	if proto.GetSource() != nil {
 		out.Source = new(SystemNexus_CompletionSource)
@@ -352,6 +359,18 @@ func systemnexus_onCompleteRequestFromProto[OutputT any, SourceContextT any](cfg
 		}
 	}
 	return nil
+}
+
+func systemnexus_onCompleteRequestVisitDecodeContextFields(message *notificationservice.OnCompleteRequest, visit func(string, proto.Message)) {
+	if field := message.GetSuccess(); field != nil {
+		visit("source-operation", field)
+	}
+	if field := message.GetFailure(); field != nil {
+		visit("source-operation", field)
+	}
+	if field := message.GetSourceContext(); field != nil {
+		visit("receiving-operation", field)
+	}
 }
 
 func (SystemNexus_OnCompleteRequest[OutputT, SourceContextT]) TransferTypeConverter() (converter.TransferTypeConverter, error) {

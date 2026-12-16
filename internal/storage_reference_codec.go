@@ -95,11 +95,11 @@ func (c lazyContextReferenceCodec) Decode(payloads []*commonpb.Payload) ([]*comm
 	return codec.Decode(payloads)
 }
 
-func newInboundPayloadVisitor(dc converter.DataConverter, params extstore.StorageParameters) PayloadVisitor {
-	return newCompositePayloadVisitor(
+func newInboundPayloadVisitor(dc converter.DataConverter, params extstore.StorageParameters) *compositePayloadVisitor {
+	return &compositePayloadVisitor{visitors: []PayloadVisitor{
 		extstore.NewReferenceDecodingVisitor(params, newReferenceCodecProvider(dc)),
 		extstore.NewExternalRetrievalVisitor(params),
-	)
+	}}
 }
 
 func newOutboundStorageVisitor(dc converter.DataConverter, params extstore.StorageParameters) PayloadVisitor {

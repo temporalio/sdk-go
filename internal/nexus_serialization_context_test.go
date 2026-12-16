@@ -20,14 +20,17 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/notificationservice/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	"go.temporal.io/api/proxy"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/api/workflowservicemock/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/internal/protocol"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1519,29 +1522,88 @@ func TestNexusWorkerCallbackNotificationCompletionSource(t *testing.T) {
 		Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint", Service: "service", Operation: "operation"},
 	}}
 	for _, tc := range []struct {
-		name        string
-		source      *notificationservice.CompletionSource
-		sourceAware bool
-		wantError   string
+		name      string
+		source    *notificationservice.CompletionSource
+		wantError string
 	}{
-		{"legacy", nil, false, ""},
-		{"legacy with descriptor", valid, false, ""},
-		{"source aware without descriptor", nil, true, "requires the original Nexus endpoint"},
+		{"source aware without descriptor", nil, "requires the original Nexus endpoint"},
 		{"source aware with incomplete descriptor", &notificationservice.CompletionSource{Kind: &notificationservice.CompletionSource_Nexus{
 			Nexus: &notificationservice.NexusCompletionSource{Endpoint: "endpoint"},
-		}}, true, "requires the original Nexus endpoint"},
-		{"source aware with descriptor", valid, true, ""},
+		}}, "requires the original Nexus endpoint"},
+		{"source aware with descriptor", valid, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := callbackNotificationDataConverter(dc, dc, &notificationservice.OnCompleteRequest{
+			got, err := callbackNotificationContext(dc, dc, &notificationservice.OnCompleteRequest{
 				Source: tc.source,
-			}, tc.sourceAware)
+			})
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, callbackPayloadDataConverter{DataConverter: dc, caller: dc}, got)
+			require.Equal(t, dc, got.DataConverter)
+			require.Equal(t, dc, got.DecodeContexts[callbackSourceOperationContext])
+			require.Equal(t, dc, got.DecodeContexts[callbackReceivingOperationContext])
+		})
+	}
+}
+
+// The payload visitor runs before NexGen deserializes the callback. Both stages
+// must use the same role mapping or an offloaded outcome may be unreadable.
+func TestNexusWorkerCallbackReferenceDecodeContexts(t *testing.T) {
+	source := converter.NexusSerializationContext{Endpoint: "export", Service: "reports", Operation: "start"}
+	receiving := converter.NexusSerializationContext{Service: "notify", Operation: "onComplete"}
+	for _, failed := range []bool{false, true} {
+		name := "success"
+		if failed {
+			name = "failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			var decoded []converter.SerializationContext
+			codec := contextRecordingCodec{decoded: &decoded}
+			dc := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), codec)
+			notification := &notificationservice.OnCompleteRequest{
+				Source: &notificationservice.CompletionSource{
+					Kind: &notificationservice.CompletionSource_Nexus{
+						Nexus: &notificationservice.NexusCompletionSource{
+							Endpoint: source.Endpoint, Service: source.Service, Operation: source.Operation,
+						},
+					},
+				},
+				SourceContext: encodedReference(t, codec),
+				Result:        &notificationservice.OnCompleteRequest_Success{Success: encodedReference(t, codec)},
+			}
+			if failed {
+				notification.Result = &notificationservice.OnCompleteRequest_Failure{
+					Failure: &failurepb.Failure{Cause: &failurepb.Failure{
+						EncodedAttributes: encodedReference(t, codec),
+					}},
+				}
+			}
+			data, err := proto.Marshal(notification)
+			require.NoError(t, err)
+			payload := &commonpb.Payload{
+				Metadata: map[string][]byte{
+					proxy.SystemPayloadMetadataKey: []byte("true"),
+					converter.MetadataEncoding:     []byte("binary/protobuf"),
+					converter.MetadataMessageType:  []byte(notification.ProtoReflect().Descriptor().FullName()),
+				},
+				Data: data,
+			}
+			visitor := &nexusCallbackReferenceVisitor{
+				compositePayloadVisitor: &compositePayloadVisitor{visitors: []PayloadVisitor{
+					extstore.NewReferenceOnlyDecodingVisitor(newReferenceCodecProvider(dc)),
+				}},
+				receiving: receiving,
+			}
+
+			poll := &workflowservice.PollNexusTaskQueueResponse{
+				Request: &nexuspb.Request{
+					Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{Payload: payload}},
+				},
+			}
+			require.NoError(t, visitProtoPayloads(t.Context(), visitor, poll, 0))
+			require.Equal(t, []converter.SerializationContext{receiving, source}, decoded)
 		})
 	}
 }

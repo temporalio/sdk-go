@@ -173,11 +173,23 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// before the handler consumes them. A Nexus task carries at most one input and
 	// one result payload, so payload visits are unconcurrent (the configurable
 	// visit concurrency is scoped to workflow tasks).
-	inboundPayloadVisitor := newInboundPayloadVisitor(
-		converter.WithDataConverterSerializationContext(ntp.taskHandler.dataConverter, nctx.nexusSerializationContext),
-		ntp.storageParams)
+	inboundCtx := context.WithoutCancel(ntp.backgroundContext)
+	var inboundPayloadVisitor PayloadVisitor
+	start := response.GetRequest().GetStartOperation()
+	if isNexusWorkerCallback(nctx, start) && ntp.taskHandler.usesCallbackCompletionSource(start) {
+		inboundCtx = withReferenceSerializationContext(inboundCtx, nctx.nexusSerializationContext)
+		inboundPayloadVisitor = &nexusCallbackReferenceVisitor{
+			compositePayloadVisitor: newInboundPayloadVisitor(ntp.taskHandler.dataConverter, ntp.storageParams),
+			receiving:               nctx.nexusSerializationContext,
+		}
+	} else {
+		inboundPayloadVisitor = newInboundPayloadVisitor(
+			converter.WithDataConverterSerializationContext(ntp.taskHandler.dataConverter, nctx.nexusSerializationContext),
+			ntp.storageParams,
+		)
+	}
 	// Worker shutdown is left to the handler, so it doesn't turn into a failed retrieval.
-	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), inboundPayloadVisitor, response, 0); visitErr != nil {
+	if visitErr := visitProtoPayloads(inboundCtx, inboundPayloadVisitor, response, 0); visitErr != nil {
 		// A task that fails before its handler runs counts as processed and failed.
 		nctx.metricsHandler.Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStartTime))
 		var systemPayloadErr *proxy.SystemPayloadError
@@ -189,6 +201,10 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 				"Invalid system Nexus operation input",
 				visitErr,
 			)
+		}
+		var callbackErr *nexus.HandlerError
+		if errors.As(visitErr, &callbackErr) {
+			return ntp.failTask(response, nctx, callbackErr, "Invalid worker callback context", visitErr)
 		}
 		return ntp.reportExternalStorageFailure(response, nctx, "retrieve Nexus operation input from external storage", visitErr)
 	}

@@ -112,8 +112,20 @@ func (tc *transferTypeConverterImpl[ModelType, TransferType]) fromTransferType(t
 }
 
 type SystemNexusContext struct {
-	DataConverter                DataConverter
-	resolveTransferDataConverter func(any) (DataConverter, error)
+	DataConverter          DataConverter
+	DecodeContexts         map[string]DataConverter
+	resolveTransferContext func(any) (*SystemNexusContext, error)
+}
+
+// WithDecodeContext scopes a generated field decoder to a named converter.
+func (cfg *SystemNexusContext) WithDecodeContext(name string) *SystemNexusContext {
+	dc := cfg.DecodeContexts[name]
+	if dc == nil {
+		return cfg
+	}
+	scoped := *cfg
+	scoped.DataConverter = dc
+	return &scoped
 }
 
 // NewSystemNexusTransferTypeConverter is a version of [NewTransferTypeConverter]
@@ -184,12 +196,12 @@ func decodeTransferType(tc TransferTypeConverter, cfg *SystemNexusContext, trans
 	case normalTransferTypeConverter:
 		return tc.fromTransferType(transferTypePtr, valuePtr)
 	case systemNexusTransferTypeConverter:
-		if cfg != nil && cfg.resolveTransferDataConverter != nil {
-			resolved, err := cfg.resolveTransferDataConverter(transferTypePtr)
+		if cfg != nil && cfg.resolveTransferContext != nil {
+			resolved, err := cfg.resolveTransferContext(transferTypePtr)
 			if err != nil {
 				return err
 			}
-			cfg = &SystemNexusContext{DataConverter: resolved}
+			cfg = resolved
 		}
 		return tc.fromTransferType(cfg, transferTypePtr, valuePtr)
 	default:
@@ -444,10 +456,10 @@ func (dc *transferAwareDataConverter) WithContext(ctx context.Context) DataConve
 	return &result
 }
 
-// WithSystemNexusTransferDataConverter selects the nested decoder after the envelope is unmarshaled.
-func WithSystemNexusTransferDataConverter(dc DataConverter, resolve func(any) (DataConverter, error)) DataConverter {
+// WithSystemNexusTransferContext resolves the nested decode configuration after the envelope is unmarshaled.
+func WithSystemNexusTransferContext(dc DataConverter, resolve func(any) (*SystemNexusContext, error)) DataConverter {
 	result := *dc.(*transferAwareDataConverter)
-	result.systemNexus = &SystemNexusContext{resolveTransferDataConverter: resolve}
+	result.systemNexus = &SystemNexusContext{resolveTransferContext: resolve}
 	return &result
 }
 

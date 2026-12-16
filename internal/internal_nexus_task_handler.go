@@ -222,19 +222,14 @@ func (h *nexusTaskHandler) handleStartOperation(
 		converter: dataConverter,
 		payload:   payload,
 	}
-	isWorkerCallback := nctx.Endpoint == "" &&
-		string(payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" &&
-		string(payload.GetMetadata()[converter.MetadataMessageType]) == string((&notificationservice.OnCompleteRequest{}).ProtoReflect().Descriptor().FullName())
-	if isWorkerCallback {
-		sourceAware := slices.Contains(h.sourceAwareOperations, NexusCompletionSourceOperation{
-			Service: req.GetService(), Operation: req.GetOperation(),
-		})
-		serializer.resolveSystemDataConverter = func(transfer any) (converter.DataConverter, error) {
+	isWorkerCallback := isNexusWorkerCallback(nctx, req)
+	if isWorkerCallback && h.usesCallbackCompletionSource(req) {
+		serializer.resolveSystemContext = func(transfer any) (*commonconverter.SystemNexusContext, error) {
 			notification, ok := transfer.(*notificationservice.OnCompleteRequest)
 			if !ok {
 				return nil, errors.New("unexpected worker callback transfer type")
 			}
-			return callbackNotificationDataConverter(h.dataConverter, dataConverter, notification, sourceAware)
+			return callbackNotificationContext(h.dataConverter, dataConverter, notification)
 		}
 	}
 	// Create a fake lazy value, Temporal server already converts Nexus content into payloads.
@@ -708,44 +703,50 @@ func (h *nexusTaskHandler) nexusHandlerErrorToProto(
 	}, nil
 }
 
-// A generated notification decodes its nested fields through this instance.
-type callbackPayloadDataConverter struct {
-	converter.DataConverter
-	source *common.Payload
-	caller converter.DataConverter
+func isNexusWorkerCallback(nctx *NexusOperationContext, req *nexuspb.StartOperationRequest) bool {
+	payload := req.GetPayload()
+	return nctx.Endpoint == "" &&
+		string(payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" &&
+		string(payload.GetMetadata()[converter.MetadataMessageType]) == string((&notificationservice.OnCompleteRequest{}).ProtoReflect().Descriptor().FullName())
 }
 
-func (c callbackPayloadDataConverter) FromPayload(payload *common.Payload, value any) error {
-	if payload == c.source {
-		return c.caller.FromPayload(payload, value)
-	}
-	return c.DataConverter.FromPayload(payload, value)
+func (h *nexusTaskHandler) usesCallbackCompletionSource(req *nexuspb.StartOperationRequest) bool {
+	return slices.Contains(h.sourceAwareOperations, NexusCompletionSourceOperation{
+		Service: req.GetService(), Operation: req.GetOperation(),
+	})
 }
 
-func callbackNotificationDataConverter(base, legacy converter.DataConverter, notification *notificationservice.OnCompleteRequest, sourceAware bool) (converter.DataConverter, error) {
-	if !sourceAware {
-		return callbackPayloadDataConverter{DataConverter: legacy, source: notification.GetSourceContext(), caller: legacy}, nil
-	}
+func callbackSourceSerializationContext(notification *notificationservice.OnCompleteRequest) (converter.NexusSerializationContext, error) {
 	source := notification.GetSource().GetNexus()
 	if source.GetEndpoint() == "" || source.GetService() == "" || source.GetOperation() == "" {
-		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "worker callback requires the original Nexus endpoint, service and operation")
+		return converter.NexusSerializationContext{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "worker callback requires the original Nexus endpoint, service and operation")
 	}
-	return callbackPayloadDataConverter{
-		DataConverter: converter.WithDataConverterSerializationContext(base, converter.NexusSerializationContext{
-			Endpoint: source.GetEndpoint(), Service: source.GetService(), Operation: source.GetOperation(),
-		}),
-		source: notification.GetSourceContext(),
-		caller: legacy,
+	return converter.NexusSerializationContext{
+		Endpoint: source.GetEndpoint(), Service: source.GetService(), Operation: source.GetOperation(),
+	}, nil
+}
+
+func callbackNotificationContext(base, receiving converter.DataConverter, notification *notificationservice.OnCompleteRequest) (*commonconverter.SystemNexusContext, error) {
+	source, err := callbackSourceSerializationContext(notification)
+	if err != nil {
+		return nil, err
+	}
+	return &commonconverter.SystemNexusContext{
+		DataConverter: receiving,
+		DecodeContexts: map[string]converter.DataConverter{
+			callbackSourceOperationContext:    converter.WithDataConverterSerializationContext(base, source),
+			callbackReceivingOperationContext: receiving,
+		},
 	}, nil
 }
 
 // payloadSerializer is a fake nexus Serializer that uses a data converter to read from an embedded payload instead of
 // using the given nexus.Context. Supports only Deserialize.
 type payloadSerializer struct {
-	converter                  converter.DataConverter
-	payload                    *common.Payload
-	decoded                    bool
-	resolveSystemDataConverter func(any) (converter.DataConverter, error)
+	converter            converter.DataConverter
+	payload              *common.Payload
+	decoded              bool
+	resolveSystemContext func(any) (*commonconverter.SystemNexusContext, error)
 }
 
 // systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
@@ -782,8 +783,8 @@ func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
 	}
 	dc := p.converter
 	// The poller validates the envelope during payload visitation, before the handler reads the input.
-	if p.resolveSystemDataConverter != nil {
-		dc = commonconverter.WithSystemNexusTransferDataConverter(systemNexusDataConverter, p.resolveSystemDataConverter)
+	if p.resolveSystemContext != nil {
+		dc = commonconverter.WithSystemNexusTransferContext(systemNexusDataConverter, p.resolveSystemContext)
 	} else if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {
 		dc = commonconverter.WithDataConverterSystemNexusContext(systemNexusDataConverter, dc)
 	}
