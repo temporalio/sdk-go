@@ -2,6 +2,7 @@ package log
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,18 +43,20 @@ func TestDefaultLogger_With(t *testing.T) {
 func TestReplayLogger(t *testing.T) {
 	logger := NewMemoryLogger()
 
-	isReplay, enableLoggingInReplay := false, false
+	var isReplay atomic.Bool
+	enableLoggingInReplay := false
 	replayLogger := NewReplayLogger(logger, &isReplay, &enableLoggingInReplay)
 
 	replayLogger.Info("normal info")
 
-	isReplay = true
+	isReplay.Store(true)
 	replayLogger.Info("replay info") // this log should be suppressed
 
-	isReplay, enableLoggingInReplay = false, true
+	isReplay.Store(false)
+	enableLoggingInReplay = true
 	replayLogger.Info("normal2 info")
 
-	isReplay = true
+	isReplay.Store(true)
 	replayLogger.Info("replay2 info")
 
 	assert.Len(t, logger.Lines(), 3) // ensures "replay info" wasn't just misspelled
@@ -65,7 +68,8 @@ func TestReplayLogger(t *testing.T) {
 
 func TestReplayLogger_With(t *testing.T) {
 	logger := NewMemoryLogger()
-	isReplay, enableLoggingInReplay := false, false
+	var isReplay atomic.Bool
+	enableLoggingInReplay := false
 	replayLogger := NewReplayLogger(logger, &isReplay, &enableLoggingInReplay)
 	withReplayLogger := log.With(replayLogger, "p1", 1, "p2", "v2")
 	withReplayLogger.Info("message", "p3", float64(3))
@@ -105,7 +109,8 @@ func TestMemoryLogger_ConcurrentWithAndLines(t *testing.T) {
 
 func TestReplayLogger_Skip(t *testing.T) {
 	logger := NewMemoryLogger()
-	isReplay, enableLoggingInReplay := false, false
+	var isReplay atomic.Bool
+	enableLoggingInReplay := false
 
 	replayLogger := NewReplayLogger(logger, &isReplay, &enableLoggingInReplay)
 	withReplayLogger := log.With(replayLogger, "p1", 1, "p2", "v2")
