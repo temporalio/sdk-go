@@ -1402,6 +1402,12 @@ func (w *workflowExecutionContextImpl) applyWorkflowPanicPolicy(workflowTask *wo
 
 		switch w.wth.workflowPanicPolicy {
 		case FailWorkflow:
+			if p, ok := workflowError.(*workflowPanicError); ok && p.deadlock && task.Query != nil {
+				// The deadlock detection timer has elapsed, meaning we have a runaway goroutine
+				// that might still be changing stuff. We can't run the query without races, and
+				// a standalone query can't fail the workflow, so we fail the query here.
+				return nil, workflowError
+			}
 			// complete workflow with custom error will fail the workflow
 			w.getEventHandler().Complete(nil, NewApplicationError(
 				"Workflow failed on panic due to FailWorkflow workflow panic policy",
@@ -1416,22 +1422,11 @@ func (w *workflowExecutionContextImpl) applyWorkflowPanicPolicy(workflowTask *wo
 		}
 	}
 
-	return w.completeWorkflowTaskOrCodecFailure(workflowTask, workflowError)
+	return w.completeWorkflowTaskOrCodecFailure(workflowTask)
 }
 
-func (w *workflowExecutionContextImpl) completeWorkflowTaskOrCodecFailure(workflowTask *workflowTask, workflowError error) (completion *workflowTaskCompletion, err error) {
+func (w *workflowExecutionContextImpl) completeWorkflowTaskOrCodecFailure(workflowTask *workflowTask) (completion *workflowTaskCompletion, err error) {
 	defer recoverCodecWorkflowTaskFailure(&err)
-	if p, ok := workflowError.(*workflowPanicError); ok && p.deadlock {
-		if w.currentWorkflowTask.Query != nil {
-			// A query task can't fail the workflow, so fail the query as BlockWorkflow does.
-			return nil, workflowError
-		}
-		// BlockWorkflow already returned the task error. For FailWorkflow, send the failure
-		// without collecting commands, messages or metadata from a live goroutine.
-		request := w.wth.completeWorkflow(nil, w.currentWorkflowTask, w, nil, nil, false)
-		w.clearCurrentTask()
-		return &request, nil
-	}
 	return w.CompleteWorkflowTask(workflowTask, true), nil
 }
 
@@ -1515,6 +1510,18 @@ func (w *workflowExecutionContextImpl) CompleteWorkflowTask(workflowTask *workfl
 	if w.currentWorkflowTask == nil {
 		return nil
 	}
+
+	// If we're failing because of TMPRL1101, then the workflow goroutine might
+	// still be writing to the command queue (without synchronization!).
+	// In that case we should skip reading its commands, messages, etc
+	// and send only the failure.
+	var panicErr *workflowPanicError
+	if errors.As(w.err, &panicErr) && panicErr.deadlock {
+		request := w.wth.completeWorkflow(nil, w.currentWorkflowTask, w, nil, nil, false)
+		w.clearCurrentTask()
+		return &request
+	}
+
 	eventHandler := w.getEventHandler()
 
 	// w.laTunnel could be nil for worker.ReplayHistory() because there is no worker started, in that case we don't
@@ -1950,16 +1957,20 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	messages []*protocolpb.Message,
 	forceNewWorkflowTask bool,
 ) workflowTaskCompletion {
-	// A nil handler means the workflow timed out without yielding. Its mutable state
-	// is off limits, including query handlers and per-task metadata. Callers passing
-	// nil must have set workflowContext.err, which queries then fail with.
-	processQuery := func(query *querypb.WorkflowQuery) (*commonpb.Payloads, error) {
-		if eventHandler == nil {
+	// processQuery answers a query attached to this workflow task (task.Queries) by running
+	// the workflow's handler for it.
+	// If the workflow goroutine didn't finish within the deadlock detection timeout (TMPRL1101)
+	// then eventHandler is nil so we fail the query instead.
+	var processQuery func(*querypb.WorkflowQuery) (*commonpb.Payloads, error)
+	if eventHandler == nil {
+		processQuery = func(*querypb.WorkflowQuery) (*commonpb.Payloads, error) {
 			return nil, workflowContext.err
 		}
-		return eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+	} else {
+		processQuery = func(query *querypb.WorkflowQuery) (*commonpb.Payloads, error) {
+			return eventHandler.ProcessQuery(query.GetQueryType(), query.QueryArgs, query.Header)
+		}
 	}
-	wfInfo := workflowContext.workflowInfo
 	// for query task
 	if task.Query != nil {
 		queryCompletedRequest := &workflowservice.RespondQueryTaskCompletedRequest{
@@ -1974,13 +1985,13 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			return workflowTaskCompletion{rawRequest: queryCompletedRequest}
 		}
 
-		result, err := processQuery(task.Query)
+		result, err := eventHandler.ProcessQuery(task.Query.GetQueryType(), task.Query.QueryArgs, task.Query.Header)
 		if err != nil {
 			queryCompletedRequest.CompletedType = enumspb.QUERY_RESULT_TYPE_FAILED
 			queryCompletedRequest.ErrorMessage = err.Error()
 			wfCtx := converter.WorkflowSerializationContext{
-				Namespace:  wfInfo.Namespace,
-				WorkflowID: wfInfo.WorkflowExecution.ID,
+				Namespace:  eventHandler.workflowInfo.Namespace,
+				WorkflowID: eventHandler.workflowInfo.WorkflowExecution.ID,
 			}
 			fc := converter.WithFailureConverterSerializationContext(wth.failureConverter, wfCtx)
 			queryCompletedRequest.Failure = fc.ErrorToFailure(err)
@@ -2044,6 +2055,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			metricCounterToIncrement = metrics.WorkflowFailedCounter
 		}
 		closeCommand = createNewCommand(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION)
+		wfInfo := workflowContext.workflowInfo
 		serializationContext := serializationContextFor(converter.WorkflowSerializationContext{
 			Namespace:  wfInfo.Namespace,
 			WorkflowID: wfInfo.WorkflowExecution.ID,
@@ -2148,7 +2160,8 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	}
 
 	// Return request and a function that will update certain metrics
-	metricsHandler := wth.metricsHandler.WithTags(metrics.WorkflowTags(wfInfo.WorkflowType.Name))
+	metricsHandler := wth.metricsHandler.WithTags(metrics.WorkflowTags(
+		workflowContext.workflowInfo.WorkflowType.Name))
 	return workflowTaskCompletion{
 		rawRequest: builtRequest,
 		applyCompletionMetrics: func() {
