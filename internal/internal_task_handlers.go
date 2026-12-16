@@ -1422,8 +1422,12 @@ func (w *workflowExecutionContextImpl) applyWorkflowPanicPolicy(workflowTask *wo
 func (w *workflowExecutionContextImpl) completeWorkflowTaskOrCodecFailure(workflowTask *workflowTask, workflowError error) (completion *workflowTaskCompletion, err error) {
 	defer recoverCodecWorkflowTaskFailure(&err)
 	if p, ok := workflowError.(*workflowPanicError); ok && p.deadlock {
+		if w.currentWorkflowTask.Query != nil {
+			// A query task can't fail the workflow, so fail the query as BlockWorkflow does.
+			return nil, workflowError
+		}
 		// BlockWorkflow already returned the task error. For FailWorkflow, send the failure
-		// without collecting commands, messages or local activities from a live goroutine.
+		// without collecting commands, messages or metadata from a live goroutine.
 		request := w.wth.completeWorkflow(nil, w.currentWorkflowTask, w, nil, nil, false)
 		w.clearCurrentTask()
 		return &request, nil
@@ -1947,7 +1951,8 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 	forceNewWorkflowTask bool,
 ) workflowTaskCompletion {
 	// A nil handler means the workflow timed out without yielding. Its mutable state
-	// is off limits, including query handlers and per-task metadata.
+	// is off limits, including query handlers and per-task metadata. Callers passing
+	// nil must have set workflowContext.err, which queries then fail with.
 	processQuery := func(query *querypb.WorkflowQuery) (*commonpb.Payloads, error) {
 		if eventHandler == nil {
 			return nil, workflowContext.err
