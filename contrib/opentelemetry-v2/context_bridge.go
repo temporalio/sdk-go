@@ -93,3 +93,16 @@ func (b *workflowContextBridge) ContextWithSpan(ctx workflow.Context, ref tracin
 
 	return ctx
 }
+
+// fromWorkflow returns a context.Context that carries the workflow's current span
+// and baggage, for passing to OpenTelemetry APIs.
+func (b *contextBridge) fromWorkflow(ctx workflow.Context) context.Context {
+	return b.ContextWithSpan(context.Background(), ctx.Value(spanContextKey{}))
+}
+
+// skipInReplay reports whether telemetry recorded by workflow code must be
+// dropped because it was already recorded before this replay. Read-only code,
+// such as query handlers, is never replayed.
+func skipInReplay(ctx workflow.Context) bool {
+	return !workflow.IsReadOnly(ctx) && workflow.IsReplaying(ctx)
+}

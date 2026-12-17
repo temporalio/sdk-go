@@ -10,8 +10,12 @@ import (
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -192,4 +196,92 @@ func (s *loggerTestSuite) TestPluginLoggerSkipsReplayAndAddsTraceContext() {
 	span := s.requireSpanNamed(spanRecorder.Ended(), "RunWorkflow:replayLoggerWorkflow")
 	s.Require().Equal(span.SpanContext().TraceID(), record.TraceID())
 	s.Require().Equal(span.SpanContext().SpanID(), record.SpanID())
+}
+
+func workflowTelemetryWorkflow(ctx workflow.Context) error {
+	logger := temporalotel.Logger("app")
+	counter, err := temporalotel.Meter("app").Int64Counter("telemetry_calls")
+	if err != nil {
+		return err
+	}
+	emit := func(body string, incr int64) {
+		var record log.Record
+		record.SetBody(attribute.StringValue(body))
+		logger.Emit(ctx, record)
+		counter.Add(ctx, incr)
+	}
+
+	err = workflow.SetQueryHandler(ctx, "emit", func() (string, error) {
+		emit("from query", 10)
+		return "", nil
+	})
+	if err != nil {
+		return err
+	}
+
+	emit("from workflow", 1)
+	workflow.GetSignalChannel(ctx, "proceed").Receive(ctx, nil)
+	return nil
+}
+
+func (s *loggerTestSuite) TestWorkflowLoggerAndMeterSkipReplay() {
+	s.newSpanRecorder()
+	logRecorder := &logRecorder{}
+	logProvider := sdklog.NewLoggerProvider(sdklog.WithProcessor(logRecorder))
+	previousLogProvider := otel.GetLoggerProvider()
+	otel.SetLoggerProvider(logProvider)
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousMeterProvider := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	s.T().Cleanup(func() {
+		otel.SetLoggerProvider(previousLogProvider)
+		otel.SetMeterProvider(previousMeterProvider)
+		s.Require().NoError(logProvider.Shutdown(context.Background()))
+		s.Require().NoError(meterProvider.Shutdown(context.Background()))
+	})
+
+	plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{})
+	s.Require().NoError(err)
+	c := s.newDevServerClient(client.Options{Plugins: []client.Plugin{plugin}}, testsuite.DevServerOptions{})
+
+	taskQueue := "opentelemetry-v2-workflow-telemetry"
+	w := worker.New(c, taskQueue, worker.Options{})
+	w.RegisterWorkflow(workflowTelemetryWorkflow)
+	s.Require().NoError(w.Start())
+	defer w.Stop()
+
+	ctx := context.Background()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        "otel-workflow-telemetry",
+		TaskQueue: taskQueue,
+	}, workflowTelemetryWorkflow)
+	s.Require().NoError(err)
+
+	s.Require().Eventually(func() bool {
+		return len(logRecorder.withBody("from workflow")) > 0
+	}, 10*time.Second, 50*time.Millisecond)
+	// With the sticky cache disabled, the query and the signal each replay the
+	// workflow from the start, running the first emit again.
+	_, err = c.QueryWorkflow(ctx, run.GetID(), run.GetRunID(), "emit")
+	s.Require().NoError(err)
+	s.Require().NoError(c.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "proceed", nil))
+	s.Require().NoError(run.Get(ctx, nil))
+
+	s.Require().Len(logRecorder.withBody("from workflow"), 1)
+	s.Require().Len(logRecorder.withBody("from query"), 1)
+
+	var rm metricdata.ResourceMetrics
+	s.Require().NoError(reader.Collect(ctx, &rm))
+	var total int64
+	for _, scope := range rm.ScopeMetrics {
+		for _, m := range scope.Metrics {
+			if sum, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == "telemetry_calls" {
+				for _, point := range sum.DataPoints {
+					total += point.Value
+				}
+			}
+		}
+	}
+	s.Require().Equal(int64(11), total, "workflow adds 1 once and the query adds 10")
 }

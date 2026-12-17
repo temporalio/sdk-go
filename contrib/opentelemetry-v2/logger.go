@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/workflow"
 )
 
 // LoggerOptions configure the Temporal logger that [PluginOptions.LoggerOptions] installs.
@@ -21,6 +22,48 @@ type LoggerOptions struct {
 	// Logger receives the log records. If not set, one is obtained from the
 	// global logger provider using the name "temporal-sdk-go".
 	Logger otellog.Logger
+}
+
+// WorkflowLogger emits OpenTelemetry log records from workflow code. Records
+// carry the workflow's current span. Records emitted while the workflow is
+// replaying are dropped, because they were emitted when the code first ran.
+// Read-only code, such as query handlers, is never replayed, so its records are
+// always emitted.
+//
+// NOTE: Experimental
+type WorkflowLogger interface {
+	Emit(workflow.Context, otellog.Record)
+	// Enabled does not depend on replay, so workflow code can branch on it
+	// without breaking determinism.
+	Enabled(workflow.Context, otellog.EnabledParameters) bool
+}
+
+type workflowLogger struct {
+	logger        otellog.Logger
+	contextBridge contextBridge
+}
+
+// Logger returns a WorkflowLogger for the given instrumentation name, like
+// global.Logger. The logger resolves from the global logger provider when this
+// is called.
+//
+// NOTE: Experimental
+func Logger(name string) WorkflowLogger {
+	return &workflowLogger{
+		logger:        global.GetLoggerProvider().Logger(name),
+		contextBridge: contextBridge{options: newOptions(PluginOptions{})},
+	}
+}
+
+func (l *workflowLogger) Emit(ctx workflow.Context, record otellog.Record) {
+	if skipInReplay(ctx) {
+		return
+	}
+	l.logger.Emit(l.contextBridge.fromWorkflow(ctx), record)
+}
+
+func (l *workflowLogger) Enabled(ctx workflow.Context, params otellog.EnabledParameters) bool {
+	return l.logger.Enabled(l.contextBridge.fromWorkflow(ctx), params)
 }
 
 var (

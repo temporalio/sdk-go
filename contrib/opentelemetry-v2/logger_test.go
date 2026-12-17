@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
@@ -220,4 +221,35 @@ func (s *loggerTestSuite) TestPluginLoggerOptionsReplaceClientLogger() {
 	s.Require().NoError(plugin.ConfigureClient(context.Background(), client.PluginConfigureClientOptions{ClientOptions: &options}))
 	s.Require().IsType(&temporalLogger{}, options.Logger)
 	s.Require().Nil(options.MetricsHandler)
+}
+
+func workflowLoggerWorkflow(ctx workflow.Context) error {
+	spanCtx, span := Tracer("app").Start(ctx, "custom")
+	defer span.End()
+
+	var record otellog.Record
+	record.SetBody(attribute.StringValue("from workflow"))
+	Logger("app").Emit(spanCtx, record)
+	return nil
+}
+
+func (s *loggerTestSuite) TestWorkflowLoggerAddsSpan() {
+	recorder := &logRecorder{}
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(recorder))
+	previousProvider := global.GetLoggerProvider()
+	global.SetLoggerProvider(provider)
+	s.T().Cleanup(func() {
+		global.SetLoggerProvider(previousProvider)
+		s.Require().NoError(provider.Shutdown(context.Background()))
+	})
+
+	spans, _ := s.runWorkflow(workflowLoggerWorkflow)
+
+	records := recorder.Records()
+	s.Require().Len(records, 1)
+	s.Require().Equal("from workflow", records[0].Body().AsString())
+	span := s.requireSpanNamed(spans, "custom")
+	s.Require().Equal(span.SpanContext().TraceID(), records[0].TraceID())
+	s.Require().Equal(span.SpanContext().SpanID(), records[0].SpanID())
+	s.Require().True(records[0].TraceFlags().IsSampled())
 }

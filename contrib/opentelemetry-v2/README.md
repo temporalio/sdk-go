@@ -74,6 +74,32 @@ func MyWorkflow(ctx workflow.Context) error {
 
 In client and activity code, use `otel.Tracer(...)` directly.
 
+## User logs and metrics in workflow code
+
+`Logger` and `Meter` work like `Tracer`: they take the `workflow.Context`, attach
+the current span, and drop records and measurements while the workflow is
+replaying. Read-only code, such as query handlers, is never replayed, so it always
+records. They resolve from the global logger and meter providers.
+
+```go
+func MyWorkflow(ctx workflow.Context) error {
+	var record log.Record
+	record.SetBody(attribute.StringValue("order received"))
+	temporalotel.Logger("my-workflows").Emit(ctx, record)
+
+	counter, err := temporalotel.Meter("my-workflows").Int64Counter("orders")
+	if err != nil {
+		return err
+	}
+	counter.Add(ctx, 1)
+	return nil
+}
+```
+
+`Meter` offers synchronous instruments only. Observable instrument callbacks run
+outside workflow code, so create them with `otel.Meter(...)`. In client and
+activity code, use the OpenTelemetry logger and meter providers directly.
+
 ## Stable span IDs and accurate timing
 
 `NewReplaySafeTracerProvider` keeps sequenced workflow span IDs stable and their
