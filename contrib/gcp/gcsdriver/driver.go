@@ -263,7 +263,8 @@ func objectName(target converter.StorageDriverTargetInfo, namespace, hexDigest s
 	if name := prefix + contextSegments + digestSegment; len(name) <= maxGCSObjectNameBytes {
 		return name
 	}
-	// Keep the namespace or endpoint scope for authorization policies.
+	// Keep the namespace or endpoint scope for authorization policies. A name
+	// that is still too long is left for GCS to reject.
 	return prefix + digestSegment
 }
 
