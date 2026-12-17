@@ -1,1 +1,1 @@
-Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` at startup to report worker start, poller, and Nexus command execution metrics with the full control queue as the `task_queue` label.
+The SDK now supports opt-in worker start, poller, and Nexus task execution metrics for worker commands, with the full control queue name in `task_queue`. Set `TEMPORAL_ENABLE_WORKER_COMMAND_METRICS=true` before starting the worker to enable these metrics.
