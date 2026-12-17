@@ -3,6 +3,7 @@ package test_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -420,46 +422,96 @@ func SimplestWorkflow(_ workflow.Context) error {
 	return nil
 }
 
+func TestRegisterNamespaceClientOwnership(t *testing.T) {
+	skipOnCloud(t, cloudRequiresProvisioning, "registers a fresh namespace")
+	if envConfigEnabled() {
+		t.Skip("envconfig uses a pre-provisioned namespace")
+	}
+
+	for _, tc := range []struct {
+		name             string
+		initializeClient bool
+	}{
+		{name: "temporary client"},
+		{name: "existing suite client", initializeClient: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := ConfigAndClientSuiteBase{config: NewConfig()}
+			ts.config.Namespace = "registration-test-" + uuid.NewString()
+			t.Cleanup(func() {
+				if ts.client != nil {
+					ts.client.Close()
+				}
+			})
+			if tc.initializeClient {
+				require.NoError(t, ts.InitClient())
+			}
+			suiteClient := ts.client
+
+			require.NoError(t, ts.registerNamespace())
+			require.True(t, ts.client == suiteClient, "registerNamespace changed the suite client")
+			if suiteClient != nil {
+				ctx, cancel := context.WithTimeout(t.Context(), ctxTimeout)
+				defer cancel()
+				_, err := suiteClient.DescribeTaskQueue(ctx, taskQueuePrefix, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func (ts *ConfigAndClientSuiteBase) registerNamespace() error {
-	client, err := client.NewNamespaceClient(client.Options{
+	namespaceClient, err := client.NewNamespaceClient(client.Options{
 		HostPort:          ts.config.ServiceAddr,
 		ConnectionOptions: client.ConnectionOptions{TLS: ts.config.TLS},
 	})
 	if err != nil {
 		return fmt.Errorf("unable to create namespace client: %w", err)
 	}
+	defer namespaceClient.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
-	err = client.Register(ctx, &workflowservice.RegisterNamespaceRequest{
+	err = namespaceClient.Register(ctx, &workflowservice.RegisterNamespaceRequest{
 		Namespace:                        ts.config.Namespace,
 		WorkflowExecutionRetentionPeriod: durationpb.New(1 * 24 * time.Hour),
 	})
-	defer client.Close()
 	if _, ok := err.(*serviceerror.NamespaceAlreadyExists); ok {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("unable to call register namespace: %w", err)
 	}
-	time.Sleep(namespaceCacheRefreshInterval) // wait for namespace cache refresh on temporal-server
-	err = ts.InitClient()
-	if err != nil {
-		return fmt.Errorf("unable to create client: %w", err)
-	}
-	// below is used to guarantee namespace is ready
-	var dummyReturn string
-	err = ts.executeWorkflow("test-namespace-exist", SimplestWorkflow, &dummyReturn)
-	numOfRetry := 20
-	for err != nil && numOfRetry >= 0 {
-		if _, ok := err.(*serviceerror.NamespaceNotFound); ok {
-			time.Sleep(namespaceCacheRefreshInterval)
-			err = ts.executeWorkflow("test-namespace-exist", SimplestWorkflow, &dummyReturn)
-		} else {
-			break
+	probeClient := ts.client
+	if probeClient == nil {
+		probeClient, err = ts.newIntegrationTestClient()
+		if err != nil {
+			return fmt.Errorf("unable to create namespace readiness probe client: %w", err)
 		}
-		numOfRetry--
+		defer probeClient.Close()
 	}
-	return nil
+
+	probeCtx, cancelProbe := context.WithTimeout(context.Background(), time.Minute)
+	defer cancelProbe()
+	retry := time.NewTicker(time.Second)
+	defer retry.Stop()
+	for {
+		// DescribeTaskQueue resolves the namespace through the frontend's registry.
+		_, err := probeClient.DescribeTaskQueue(probeCtx, taskQueuePrefix, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		if err == nil {
+			return nil
+		}
+		var notFound *serviceerror.NamespaceNotFound
+		if !errors.As(err, &notFound) {
+			return fmt.Errorf("check readiness of namespace %q: %w", ts.config.Namespace, err)
+		}
+
+		select {
+		case <-probeCtx.Done():
+			return fmt.Errorf("wait for namespace %q readiness: %w", ts.config.Namespace, probeCtx.Err())
+		case <-retry.C:
+		}
+	}
 }
 
 func (ts *ConfigAndClientSuiteBase) ensureSearchAttributes() error {
