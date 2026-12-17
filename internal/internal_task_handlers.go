@@ -2265,6 +2265,7 @@ type temporalInvoker struct {
 	lastDetailsToReport       **commonpb.Payloads
 	// closeCh is closed by temporalInvoker.Close() when the activity execution finishes.
 	closeCh chan struct{}
+	closed  bool
 	// workerStopChannel is a read-only view of activityWorker.stopC.
 	// Heartbeat batching waits on it so pending heartbeat details can be flushed
 	// when activity worker shutdown starts.
@@ -2282,6 +2283,10 @@ func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Paylo
 	i.Lock()
 	defer i.Unlock()
 
+	if i.closed {
+		return nil
+	}
+
 	if i.hbBatchEndTimer != nil && !skipBatching {
 		// If we have started batching window, keep track of last reported progress.
 		i.lastDetailsToReport = &details
@@ -2297,11 +2302,12 @@ func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Paylo
 		i.lastDetailsToReport = nil
 
 		// Create timer to fire before the threshold to report.
-		i.hbBatchEndTimer = time.NewTimer(i.heartbeatThrottleInterval)
+		timer := time.NewTimer(i.heartbeatThrottleInterval)
+		i.hbBatchEndTimer = timer
 
-		go func() {
+		go func(timer *time.Timer) {
 			select {
-			case <-i.hbBatchEndTimer.C:
+			case <-timer.C:
 				// We are close to deadline.
 			case <-i.workerStopChannel:
 				// Activity worker is close to stop. This does the same steps as batch timer ends.
@@ -2314,9 +2320,15 @@ func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Paylo
 			var detailsToReport **commonpb.Payloads
 
 			i.Lock()
+			if i.closed {
+				i.Unlock()
+				return
+			}
 			detailsToReport = i.lastDetailsToReport
-			i.hbBatchEndTimer.Stop()
-			i.hbBatchEndTimer = nil
+			timer.Stop()
+			if i.hbBatchEndTimer == timer {
+				i.hbBatchEndTimer = nil
+			}
 			i.Unlock()
 
 			if detailsToReport != nil {
@@ -2326,7 +2338,7 @@ func (i *temporalInvoker) Heartbeat(ctx context.Context, details *commonpb.Paylo
 				// batching goroutine, which means some activity progress will be lost.
 				_ = i.Heartbeat(ctx, *detailsToReport, false)
 			}
-		}()
+		}(timer)
 	}
 
 	return err
@@ -2415,14 +2427,19 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 func (i *temporalInvoker) Close(ctx context.Context, flushBufferedHeartbeat bool) {
 	i.Lock()
 	defer i.Unlock()
+	if i.closed {
+		return
+	}
+	i.closed = true
 	close(i.closeCh)
 	if i.hbBatchEndTimer != nil {
 		i.hbBatchEndTimer.Stop()
-		if flushBufferedHeartbeat && i.lastDetailsToReport != nil {
-			_, _ = i.internalHeartBeat(ctx, *i.lastDetailsToReport)
-			i.lastDetailsToReport = nil
-		}
+		i.hbBatchEndTimer = nil
 	}
+	if flushBufferedHeartbeat && i.lastDetailsToReport != nil {
+		_, _ = i.internalHeartBeat(ctx, *i.lastDetailsToReport)
+	}
+	i.lastDetailsToReport = nil
 }
 
 func (i *temporalInvoker) GetClient(options ClientOptions) Client {
