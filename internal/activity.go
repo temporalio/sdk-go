@@ -162,6 +162,21 @@ type (
 		//
 		// WARNING: Task queue priority is currently experimental.
 		Priority Priority
+
+		// Replication - Optional synchronous ("sync + hold") cross-cluster replication for this activity. When set,
+		// the server dispatches the activity task only after its scheduling is held by the passive cluster, and the
+		// workflow observes the activity's result only after the result is held by the passive cluster. A forced
+		// failover then behaves like a worker crash: the activity may run again (at-least-once, as always — use
+		// idempotency keys) but it is never forgotten and re-issued as a new activity. Eager execution is disabled
+		// for replicated activities. Overrides the workflow.WithReplication context default.
+		//
+		// With ReplicationFail, an activity whose dispatch cannot be confirmed fails with an ApplicationError of type
+		// temporal.ReplicationUnavailableFailureType.
+		//
+		// Optional: defaults to the context default (workflow.WithReplication), else asynchronous replication.
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 
 	// LocalActivityOptions stores local activity specific parameters that will be stored inside of a context.
@@ -191,6 +206,15 @@ type (
 		//
 		// NOTE: Experimental
 		Summary string
+
+		// Replication - NOT SUPPORTED for local activities; setting it makes ExecuteLocalActivity fail. A local
+		// activity runs inside the workflow task, so its side effect happens before the server records anything and
+		// cannot be held. Use a regular activity with ActivityOptions.Replication, or call workflow.AwaitReplicated
+		// after the local activity to protect its recorded result. The workflow.WithReplication context default does
+		// not apply to local activities.
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 )
 

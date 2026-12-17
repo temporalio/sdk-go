@@ -469,6 +469,16 @@ type (
 		//
 		// WARNING: Task queue priority is currently experimental.
 		Priority Priority
+
+		// Replication - Optional synchronous ("sync + hold") cross-cluster replication for starting this child: the
+		// child's start is a synchronous start (it is not dispatched until the passive holds it) and the parent
+		// observes the child's result only after the result is held by the passive. Overrides the
+		// workflow.WithReplication context default.
+		//
+		// Optional: defaults to the context default (workflow.WithReplication), else asynchronous replication.
+		//
+		// NOTE: Experimental. Requires server support for replicated child starts.
+		Replication *ReplicationOptions
 	}
 
 	// RegisterWorkflowOptions consists of options for registering a workflow
@@ -976,6 +986,15 @@ func (wc *workflowEnvironmentInterceptor) ExecuteActivity(ctx Context, typeName 
 		DataConverter:          dataConverter,
 		Header:                 header,
 	}
+	if repl := resolveReplication(ctx, options.Replication); repl != nil {
+		if params.Header, err = withReplicationHeader(params.Header, repl); err != nil {
+			settable.Set(nil, err)
+			return future
+		}
+		params.Replication = copyReplicationOptions(repl)
+		// Eager dispatch would hand the activity task straight back to this worker, bypassing the server-side hold.
+		params.DisableEagerExecution = true
+	}
 
 	ctxDone, cancellable := ctx.Done().(*channelImpl)
 	cancellationCallback := &receiveCallback{}
@@ -1066,6 +1085,11 @@ func ExecuteLocalActivity(ctx Context, activity interface{}, args ...interface{}
 
 func (wc *workflowEnvironmentInterceptor) ExecuteLocalActivity(ctx Context, typeName string, args ...interface{}) Future {
 	future, settable := newDecodeFuture(ctx, typeName)
+
+	if lao := getLocalActivityOptions(ctx); lao != nil && lao.Replication != nil {
+		settable.Set(nil, errReplicationOnLocalActivity)
+		return future
+	}
 
 	envOptions := getWorkflowEnvOptions(ctx)
 	header, err := workflowHeaderPropagated(ctx, envOptions.ContextPropagators)
@@ -1293,6 +1317,14 @@ func (wc *workflowEnvironmentInterceptor) ExecuteChildWorkflow(ctx Context, chil
 		Header:          header,
 		scheduledTime:   Now(ctx), /* this is needed for test framework, and is not send to server */
 		attempt:         1,
+	}
+	if repl := resolveReplication(ctx, options.Replication); repl != nil {
+		if params.Header, err = withReplicationHeader(params.Header, repl); err != nil {
+			executionSettable.Set(nil, err)
+			mainSettable.Set(nil, err)
+			return result
+		}
+		params.Replication = copyReplicationOptions(repl)
 	}
 
 	ctxDone, cancellable := ctx.Done().(*channelImpl)
@@ -1848,6 +1880,7 @@ func WithChildWorkflowOptions(ctx Context, cwo ChildWorkflowOptions) Context {
 	wfOptions.StaticSummary = cwo.StaticSummary
 	wfOptions.StaticDetails = cwo.StaticDetails
 	wfOptions.Priority = convertToPBPriority(cwo.Priority)
+	wfOptions.Replication = copyReplicationOptions(cwo.Replication)
 
 	return ctx1
 }
@@ -1879,6 +1912,7 @@ func GetChildWorkflowOptions(ctx Context) ChildWorkflowOptions {
 		VersioningIntent:         opts.VersioningIntent,
 		StaticSummary:            opts.StaticSummary,
 		StaticDetails:            opts.StaticDetails,
+		Replication:              copyReplicationOptions(opts.Replication),
 	}
 }
 
@@ -2494,6 +2528,7 @@ func WithActivityOptions(ctx Context, options ActivityOptions) Context {
 	eap.VersioningIntent = options.VersioningIntent
 	eap.Priority = convertToPBPriority(options.Priority)
 	eap.Summary = options.Summary
+	eap.Replication = copyReplicationOptions(options.Replication)
 	return ctx1
 }
 
@@ -2510,6 +2545,7 @@ func WithLocalActivityOptions(ctx Context, options LocalActivityOptions) Context
 	opts.StartToCloseTimeout = options.StartToCloseTimeout
 	opts.RetryPolicy = applyRetryPolicyDefaultsForLocalActivity(options.RetryPolicy)
 	opts.Summary = options.Summary
+	opts.Replication = copyReplicationOptions(options.Replication)
 	return ctx1
 }
 
@@ -2559,6 +2595,7 @@ func GetActivityOptions(ctx Context) ActivityOptions {
 		VersioningIntent:       opts.VersioningIntent,
 		Priority:               convertFromPBPriority(opts.Priority),
 		Summary:                opts.Summary,
+		Replication:            copyReplicationOptions(opts.Replication),
 	}
 }
 
@@ -2575,6 +2612,7 @@ func GetLocalActivityOptions(ctx Context) LocalActivityOptions {
 		StartToCloseTimeout:    opts.StartToCloseTimeout,
 		RetryPolicy:            opts.RetryPolicy,
 		Summary:                opts.Summary,
+		Replication:            copyReplicationOptions(opts.Replication),
 	}
 }
 

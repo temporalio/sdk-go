@@ -775,6 +775,33 @@ type (
 		// WARNING: Task queue priority is currently experimental.
 		Priority Priority
 
+		// Replication - Optional synchronous ("sync + hold") cross-cluster replication of the start. The server commits
+		// the start, then holds both this call's response and the workflow's first task until the passive cluster
+		// confirms it holds the start. On success, read the outcome with GetReplicationStatus(run):
+		// ReplicationConfirmed (survives losing either cluster) or ReplicationAsyncFallback (ReplicationAsync only).
+		//
+		// Errors (use errors.As):
+		//   - *temporal.ReplicationUnavailableError: rejected before commit (passive known unavailable,
+		//     ReplicationFail). Not started by this attempt.
+		//   - *temporal.ReplicationUnconfirmedError: committed but unconfirmed — outcome UNKNOWN. Retry with the same
+		//     ID and RequestID (it dedupes to the same run) or describe the workflow. Never compensate on this error.
+		//
+		// Recommended with a deterministic business ID, RequestID, and WorkflowIDConflictPolicy UseExisting.
+		// Cannot be combined with EnableEagerStart. Also applied to the start in SignalWithStartWorkflow and
+		// UpdateWithStartWorkflow (server support for those is phase 2).
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
+
+		// RequestID - Optional caller-chosen request ID used by the server to deduplicate this start. Reusing the
+		// same RequestID (and workflow ID) across application-level retries makes a retry after an unknown outcome
+		// return the same run instead of failing or starting a new one.
+		//
+		// Optional: a random UUID is generated per call (gRPC-level retries of one call always reuse it).
+		//
+		// NOTE: Experimental
+		RequestID string
+
 		// responseInfo - Optional pointer to store information of StartWorkflowExecution response.
 		// Only settable by the SDK - e.g. [temporalnexus.workflowRunOperation].
 		responseInfo *startWorkflowResponseInfo

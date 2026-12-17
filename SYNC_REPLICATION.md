@@ -1,0 +1,121 @@
+# Synchronous ("sync + hold") replication — Go SDK guide (EXPERIMENTAL, prototype)
+
+Normally a replicated namespace copies writes to the passive cluster asynchronously, so a forced failover can lose
+recent work. With `Replication` set on a call, the server commits locally as usual but **holds every externally
+visible consumer of that write** — the client response and the dispatch of tasks it creates — until the passive
+cluster confirms it holds the write.
+
+| You set | Guarantee |
+|---|---|
+| `StartWorkflowOptions.Replication` | A start that returns successfully with `ReplicationConfirmed` survives losing either cluster. |
+| `ActivityOptions.Replication` | The activity is not dispatched until its scheduling is on the passive, and the workflow sees its result only once the result is on the passive. A failover then **looks exactly like a worker crash**: at-least-once execution as always, but never "forgotten and re-issued". |
+| `ChildWorkflowOptions.Replication` | The child's start is a sync start; the parent sees the child's result only once it's on the passive. |
+| `workflow.AwaitReplicated` | Everything the workflow did up to this point is on the passive. |
+
+Cost: about one cross-cluster round trip plus a commit on the passive, per replicated write.
+
+## Client: sync start
+
+```go
+run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+    ID:                       "payment-" + orderID,            // deterministic business ID = reconciliation key
+    RequestID:                "payment-" + orderID + "-start", // reuse across app-level retries -> same run
+    TaskQueue:                "payments",
+    WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+    Replication: &client.ReplicationOptions{
+        OnUnavailable: client.ReplicationFail, // or client.ReplicationAsync
+        Timeout:       2 * time.Second,        // 0 = server default
+    },
+}, PaymentWorkflow, req)
+
+var unavailable *temporal.ReplicationUnavailableError
+var unconfirmed *temporal.ReplicationUnconfirmedError
+switch {
+case err == nil:
+    switch client.GetReplicationStatus(run) {
+    case client.ReplicationConfirmed:     // durable on both clusters
+    case client.ReplicationAsyncFallback: // only with ReplicationAsync: started, may be lost in a forced failover
+    case client.ReplicationStatusNone:    // server did not report: treat as NOT replicated
+    }
+case errors.As(err, &unavailable):
+    // Rejected before commit. Definitely not started by THIS attempt; definitive overall only if no earlier
+    // attempt with the same RequestID ended in an unknown outcome.
+case errors.As(err, &unconfirmed):
+    // Committed but not confirmed: OUTCOME UNKNOWN. The run is held (nothing executes) until the passive has it.
+    // Resolve: retry with the same ID + RequestID (dedupes to the same run), or DescribeWorkflowExecution(ID).
+    // Never compensate on this error. Key everything on the workflow ID, not the run ID.
+}
+```
+
+Notes:
+- The SDK retries `ReplicationUnconfirmed` (gRPC `Unavailable`) automatically and every retry carries the **same
+  request ID**. A client-side deadline or cancellation on a replicated start is also reported as
+  `ReplicationUnconfirmedError`, because the start may have been committed.
+- The per-call RPC timeout is extended to cover the server's barrier wait (`Timeout + 5s`, minimum 10s). Your own
+  `ctx` deadline still wins.
+- `Replication` + `EnableEagerStart` is rejected: an eager start would hand the first workflow task to this worker
+  before the passive confirmed it.
+- Also honored for `SignalWithStartWorkflow` (the status is read from the returned run). It is sent for the start in
+  `UpdateWithStartWorkflow`, where server support is phase 2.
+
+## Workflow: replicated activities, children, barriers
+
+```go
+func PaymentWorkflow(ctx workflow.Context, req PaymentRequest) error {
+    ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+
+    // Everything issued with rctx is sync + hold (activities and children; explicit options win).
+    rctx := workflow.WithReplication(ctx, workflow.ReplicationOptions{OnUnavailable: workflow.ReplicationFail})
+
+    var charge ChargeResult
+    if err := workflow.ExecuteActivity(rctx, ChargeCard, req).Get(ctx, &charge); err != nil {
+        var appErr *temporal.ApplicationError
+        if errors.As(err, &appErr) && appErr.Type() == temporal.ReplicationUnavailableFailureType {
+            // Dispatch could not be confirmed (ReplicationFail): the activity never ran. Decide: sleep+retry/fail.
+        }
+        return err
+    }
+
+    // Explicit per-activity options override the ctx default.
+    shipCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+        StartToCloseTimeout: time.Minute,
+        Replication:         &workflow.ReplicationOptions{OnUnavailable: workflow.ReplicationAsync},
+    })
+    return workflow.ExecuteActivity(shipCtx, ShipOrder, req).Get(ctx, nil)
+}
+```
+
+Barrier at an arbitrary point:
+
+```go
+if err := workflow.AwaitReplicated(ctx, workflow.ReplicationOptions{Timeout: 5 * time.Second}); err != nil {
+    var u *temporal.ReplicationUnavailableError
+    if errors.As(err, &u) { /* passive could not confirm (ReplicationFail) */ }
+    return err
+}
+```
+
+`AwaitReplicated` runs the SDK-internal no-op activity `__temporal_replication_barrier` (auto-registered by every
+worker that polls activities) **on the workflow's own task queue**, with `Replication` set. The server holds its result
+until the passive confirms it, which implies every earlier transition is confirmed too. The result is recorded in
+history, so replay is deterministic. A barrier protects what came **before** it. For a later side effect, put
+`Replication` on that activity.
+
+## Limitations (prototype)
+
+- **Local activities**: `LocalActivityOptions.Replication` is rejected. The side effect runs inside the workflow task,
+  before the server records anything, so it cannot be held. `workflow.WithReplication` does not apply to local
+  activities. Call `AwaitReplicated` after a local activity to protect its recorded result.
+- **Activities stay at-least-once.** Replication removes the failover "forget and re-issue" duplicate, not retries.
+  Use idempotency keys.
+- **Heartbeat details** replicate asynchronously. After a failover an activity may resume from an older checkpoint.
+- **Eager activity execution** is disabled for replicated activities. The server should also refuse eager dispatch of
+  tagged activities.
+- **Workers with `LocalActivityWorkerOnly`** do not register the barrier activity. `AwaitReplicated` needs an
+  activity poller on the workflow's task queue.
+- **Transport** is a reserved header (`__temporal_replication`, json/plain
+  `{"mode":"sync","onUnavailable":"fail|async","timeoutMs":N}`), a gRPC response header
+  (`temporal-replication-status`), and error message prefixes (`ReplicationUnavailable:` / `ReplicationUnconfirmed:`).
+  The production design replaces these with first-class proto fields and typed failures.
+- **`TestWorkflowEnvironment`** accepts all replication options and treats them as no-ops (`AwaitReplicated` succeeds
+  immediately).

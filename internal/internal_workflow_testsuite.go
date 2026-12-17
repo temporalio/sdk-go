@@ -256,6 +256,9 @@ func newTestWorkflowEnvironmentImpl(s *WorkflowTestSuite, parentRegistry *regist
 	var r *registry
 	if parentRegistry == nil {
 		r = newRegistryWithOptions(registryOptions{disableAliasing: s.disableRegistrationAliasing})
+		// Accept workflow.AwaitReplicated in unit tests: the barrier is a no-op locally (replication options are
+		// otherwise ignored by the test environment).
+		registerReplicationBarrierActivity(r)
 	} else {
 		r = parentRegistry
 	}

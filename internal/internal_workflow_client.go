@@ -153,6 +153,8 @@ type (
 		dataConverter    converter.DataConverter
 		failureConverter converter.FailureConverter
 		registry         *registry
+		// replicationStatus is the sync-replication outcome reported by the server for this start.
+		replicationStatus ReplicationStatus
 	}
 
 	// HistoryEventIterator represents the interface for
@@ -1748,8 +1750,14 @@ func (w *workflowClientInterceptor) createStartWorkflowRequest(
 
 	if in.Options.requestID != "" {
 		startRequest.RequestId = in.Options.requestID
+	} else if in.Options.RequestID != "" {
+		startRequest.RequestId = in.Options.RequestID
 	} else {
 		startRequest.RequestId = uuid.NewString()
+	}
+
+	if startRequest.Header, err = withReplicationHeader(startRequest.Header, in.Options.Replication); err != nil {
+		return nil, err
 	}
 
 	if in.Options.StartDelay != 0 {
@@ -1769,18 +1777,39 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 	}
 	workflowID := startRequest.WorkflowId
 
+	if in.Options.Replication != nil && in.Options.EnableEagerStart {
+		return nil, errors.New("StartWorkflowOptions.Replication cannot be combined with EnableEagerStart: " +
+			"an eager start hands the first workflow task to this worker before the passive cluster confirms the start")
+	}
+
 	var eagerExecutor *eagerWorkflowExecutor
 	if in.Options.EnableEagerStart && w.client.capabilities.GetEagerWorkflowStart() && w.client.eagerDispatcher != nil {
 		eagerExecutor = w.client.eagerDispatcher.applyToRequest(startRequest)
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(
-		w.client.metricsHandler.WithTags(metrics.RPCTags(in.WorkflowType, metrics.NoneTagValue, in.Options.TaskQueue))),
-		defaultGrpcRetryParameters(ctx))
+	grpcCtxOpts := []func(builder *grpcContextBuilder){
+		grpcMetricsHandler(w.client.metricsHandler.WithTags(metrics.RPCTags(in.WorkflowType, metrics.NoneTagValue, in.Options.TaskQueue))),
+		defaultGrpcRetryParameters(ctx),
+	}
+	var replTracker *replicationCallTracker
+	var callOpts []grpc.CallOption
+	if in.Options.Replication != nil {
+		replTracker = &replicationCallTracker{}
+		callOpts = replTracker.callOptions()
+		grpcCtxOpts = append(grpcCtxOpts, grpcTimeout(replicatedStartRPCTimeout(in.Options.Replication)))
+	}
+	grpcCtx, cancel := newGRPCContext(ctx, grpcCtxOpts...)
 	defer cancel()
 
 	var runID string
-	response, err := w.client.workflowService.StartWorkflowExecution(grpcCtx, startRequest)
+	response, err := w.client.workflowService.StartWorkflowExecution(grpcCtx, startRequest, callOpts...)
+	var replStatus ReplicationStatus
+	if replTracker != nil {
+		err = mapReplicationError(err)
+		if err == nil {
+			replStatus = parseReplicationStatus(replTracker.header)
+		}
+	}
 
 	eagerWorkflowTask := response.GetEagerWorkflowTask()
 	if eagerWorkflowTask != nil && eagerExecutor != nil {
@@ -1811,14 +1840,15 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 
 	curRunIDCell := util.PopulatedOnceCell(runID)
 	return &workflowRunImpl{
-		workflowType:     in.WorkflowType,
-		workflowID:       workflowID,
-		firstRunID:       runID,
-		currentRunID:     &curRunIDCell,
-		iterFn:           iterFn,
-		dataConverter:    w.client.dataConverter,
-		failureConverter: w.client.failureConverter,
-		registry:         w.client.registry,
+		workflowType:      in.WorkflowType,
+		workflowID:        workflowID,
+		firstRunID:        runID,
+		currentRunID:      &curRunIDCell,
+		iterFn:            iterFn,
+		dataConverter:     w.client.dataConverter,
+		failureConverter:  w.client.failureConverter,
+		registry:          w.client.registry,
+		replicationStatus: replStatus,
 	}, nil
 }
 
@@ -2097,9 +2127,17 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 		return nil, err
 	}
 
+	if header, err = withReplicationHeader(header, in.Options.Replication); err != nil {
+		return nil, err
+	}
+	requestID := in.Options.RequestID
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
+
 	signalWithStartRequest := &workflowservice.SignalWithStartWorkflowExecutionRequest{
 		Namespace:                w.client.namespace,
-		RequestId:                uuid.NewString(),
+		RequestId:                requestID,
 		WorkflowId:               in.Options.ID,
 		WorkflowType:             &commonpb.WorkflowType{Name: in.WorkflowType},
 		TaskQueue:                &taskqueuepb.TaskQueue{Name: in.Options.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -2133,10 +2171,25 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 	var response *workflowservice.SignalWithStartWorkflowExecutionResponse
 
 	// Start creating workflow request.
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	sgCtxOpts := []func(builder *grpcContextBuilder){defaultGrpcRetryParameters(ctx)}
+	var replTracker *replicationCallTracker
+	var callOpts []grpc.CallOption
+	if in.Options.Replication != nil {
+		replTracker = &replicationCallTracker{}
+		callOpts = replTracker.callOptions()
+		sgCtxOpts = append(sgCtxOpts, grpcTimeout(replicatedStartRPCTimeout(in.Options.Replication)))
+	}
+	grpcCtx, cancel := newGRPCContext(ctx, sgCtxOpts...)
 	defer cancel()
 
-	response, err = w.client.workflowService.SignalWithStartWorkflowExecution(grpcCtx, signalWithStartRequest)
+	response, err = w.client.workflowService.SignalWithStartWorkflowExecution(grpcCtx, signalWithStartRequest, callOpts...)
+	var replStatus ReplicationStatus
+	if replTracker != nil {
+		err = mapReplicationError(err)
+		if err == nil {
+			replStatus = parseReplicationStatus(replTracker.header)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -2150,14 +2203,15 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 
 	curRunIDCell := util.PopulatedOnceCell(response.GetRunId())
 	return &workflowRunImpl{
-		workflowType:     in.WorkflowType,
-		workflowID:       in.Options.ID,
-		firstRunID:       response.GetRunId(),
-		currentRunID:     &curRunIDCell,
-		iterFn:           iterFn,
-		dataConverter:    w.client.dataConverter,
-		failureConverter: w.client.failureConverter,
-		registry:         w.client.registry,
+		workflowType:      in.WorkflowType,
+		workflowID:        in.Options.ID,
+		firstRunID:        response.GetRunId(),
+		currentRunID:      &curRunIDCell,
+		iterFn:            iterFn,
+		dataConverter:     w.client.dataConverter,
+		failureConverter:  w.client.failureConverter,
+		registry:          w.client.registry,
+		replicationStatus: replStatus,
 	}, nil
 }
 
@@ -2600,4 +2654,9 @@ func buildUserMetadata(
 		}
 	}
 	return ret, nil
+}
+
+// ReplicationStatus implements ReplicationStatusProvider.
+func (workflowRun *workflowRunImpl) ReplicationStatus() ReplicationStatus {
+	return workflowRun.replicationStatus
 }

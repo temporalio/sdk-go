@@ -51,6 +51,7 @@ type (
 		VersioningIntent       VersioningIntent
 		Summary                string
 		Priority               *commonpb.Priority
+		Replication            *ReplicationOptions
 	}
 
 	// ExecuteLocalActivityOptions options for executing a local activity
@@ -59,6 +60,7 @@ type (
 		StartToCloseTimeout    time.Duration
 		RetryPolicy            *RetryPolicy
 		Summary                string
+		Replication            *ReplicationOptions
 	}
 
 	// ExecuteActivityParams parameters for executing an activity

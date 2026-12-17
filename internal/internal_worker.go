@@ -2132,6 +2132,8 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 	if !options.LocalActivityWorkerOnly {
 		activityWorker = newActivityWorker(client, workerParams, nil, registry, nil)
 		workerParams.eagerActivityExecutor.activityWorker = activityWorker.worker
+		// The no-op activity behind workflow.AwaitReplicated runs on the workflow's own task queue.
+		registerReplicationBarrierActivity(registry)
 	}
 
 	var sessionWorker *sessionWorker
