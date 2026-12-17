@@ -1,0 +1,1 @@
+**Experimental**: External storage now stores the result and failure of a workflow or standalone activity that a Nexus handler started, and the outcome of an update it sent, with the Nexus operation as the target instead of the backing execution. Completing such an activity from a client with a `NexusSerializationContext` does the same. Heartbeat details keep their usual target.

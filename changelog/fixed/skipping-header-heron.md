@@ -1,0 +1,1 @@
+**Experimental**: A workflow worker now decodes an encoded external storage reference in a child workflow's start header with the child workflow's serialization context, the same context that encoded it, instead of the parent's. A codec that depends on the workflow ID no longer fails the parent's workflow task.

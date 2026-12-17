@@ -9,7 +9,7 @@ import (
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/sdk/internal/common/serializer"
 	"go.temporal.io/sdk/internal/protocol"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/protoadapt"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -24,14 +24,18 @@ func TestNameFromMessage(t *testing.T) {
 	require.Equal(t, "temporal.api.update.v1", name)
 }
 
-type IllTemperedProtoMessage struct{ proto.Message }
+type IllTemperedProtoMessage struct{}
 
-func (i *IllTemperedProtoMessage) Marshal() ([]byte, error) {
+func (*IllTemperedProtoMessage) Reset()         {}
+func (*IllTemperedProtoMessage) String() string { return "ill-tempered" }
+func (*IllTemperedProtoMessage) ProtoMessage()  {}
+
+func (*IllTemperedProtoMessage) Marshal() ([]byte, error) {
 	return nil, errors.New("rekt")
 }
 
 func TestMustMarshalAny(t *testing.T) {
 	msg := &IllTemperedProtoMessage{}
 	require.Implements(t, new(serializer.Marshaler), msg)
-	require.Panics(t, func() { protocol.MustMarshalAny(msg) })
+	require.Panics(t, func() { protocol.MustMarshalAny(protoadapt.MessageV2Of(msg)) })
 }

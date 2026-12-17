@@ -85,6 +85,30 @@ func repoRoot() (string, error) {
 
 // Git/GitHub operations
 
+// checkReleaseTagsAvailable returns an error if a draft or published GitHub
+// release already uses one of the requested module tags.
+func (r *repo) checkReleaseTagsAvailable(modules []pure.VersionedModule) error {
+	wanted := make(map[string]bool, len(modules))
+	for _, module := range modules {
+		wanted[module.Module.Tag(module.Version)] = true
+	}
+	output, err := r.eff.runCommand(r.repoRoot, "gh", "api", "repos/{owner}/{repo}/releases?per_page=100",
+		"--paginate", "--jq", ".[] | [.tag_name, .html_url] | @tsv")
+	if err != nil {
+		return fmt.Errorf("list GitHub releases: %w", err)
+	}
+	for line := range strings.Lines(output) {
+		tag, url, ok := strings.Cut(strings.TrimSpace(line), "\t")
+		if !ok {
+			return fmt.Errorf("invalid GitHub release listing: %q", line)
+		}
+		if wanted[tag] {
+			return fmt.Errorf("GitHub release already exists for %s, delete it and try again: %s", tag, url)
+		}
+	}
+	return nil
+}
+
 func (r *repo) moduleChanged(module pure.Module, baseCommit string, contribModules []pure.Module) (bool, error) {
 	args := []string{"diff", "--name-only", "--no-renames", baseCommit, "HEAD", "--"}
 	args = append(args, modulePathspecs(module, contribModules, modulePathspecOptions{})...)
@@ -148,6 +172,14 @@ func (r *repo) removeWorktree(root string) error {
 	_, err := r.eff.runCommand(r.repoRoot, "git", "worktree", "remove", "--force", root)
 	if err != nil {
 		return fmt.Errorf("remove worktree: %w", err)
+	}
+	return nil
+}
+
+func (r *repo) deleteLocalBranch(branch string) error {
+	_, err := r.eff.runCommand(r.repoRoot, "git", "branch", "-D", "--", branch)
+	if err != nil {
+		return fmt.Errorf("delete local branch %s: %w", branch, err)
 	}
 	return nil
 }

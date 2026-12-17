@@ -1,0 +1,1 @@
+**Experimental**: Payloads stored for a Nexus operation are now written to objects named `v0/ep/{endpoint}/sv/{service}/op/{operation}/d/sha256/{hash}`, scoped by the endpoint instead of a namespace, so the caller and the handler share one prefix. A policy that allows only `v0/ns/*` must also allow `v0/ep/*`. Existing objects remain retrievable.

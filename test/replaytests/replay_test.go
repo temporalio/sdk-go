@@ -189,6 +189,14 @@ func (s *replayTestSuite) TestReplayWorkflowHistoryFromFile() {
 	}
 }
 
+func (s *replayTestSuite) TestReplayWorkflowWithTimeSkippingTransitioned() {
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(TimeSkippingWf)
+	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(),
+		"time-skipping-transitioned.json")
+	require.NoError(s.T(), err)
+}
+
 func (s *replayTestSuite) TestReplayWorkflowWithBadUnknownEvent() {
 	// Test replaying a history with an unknown event that cannot be ignored fails
 	replayer := worker.NewWorkflowReplayer()
@@ -662,6 +670,15 @@ func (s *replayTestSuite) TestCancelNexusOperation() {
 	replayer.RegisterWorkflow(CancelNexusOperationAfterCompleteWorkflow)
 	err = replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "nexus-cancel-after-complete.json")
 	s.NoErrorf(err, "Encountered error replaying cancel after Nexus operation is completed")
+}
+
+func (s *replayTestSuite) TestCancelUnsentNexusThenTimerLegacyHistory() {
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(CancelUnsentNexusThenTimerWorkflow)
+	// The old SDK counted both unsent Nexus commands when assigning timer ID 7 at history event 5.
+	s.Require().NoError(replayer.ReplayWorkflowHistoryFromJSONFile(
+		ilog.NewDefaultLogger(), "nexus-cancel-before-sent-then-timer-legacy.json",
+	))
 }
 
 func (s *replayTestSuite) TestNexusSerializationContextReplayWithLegacyFallback() {

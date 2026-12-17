@@ -122,7 +122,7 @@ func TestNexusClientStartWorkflow(t *testing.T) {
 
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, errMultipleAsyncOperationsMsg)
 }
 
@@ -143,7 +143,7 @@ func TestNexusClientStartUpdateWorkflow(t *testing.T) {
 
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, errMultipleAsyncOperationsMsg)
 }
 
@@ -161,6 +161,6 @@ func TestNexusClientStartActivity(t *testing.T) {
 
 	var handlerErr *nexus.HandlerError
 	require.ErrorAs(t, err, &handlerErr)
-	require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, handlerErr.Type)
 	require.ErrorContains(t, err, errMultipleAsyncOperationsMsg)
 }

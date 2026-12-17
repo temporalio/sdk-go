@@ -61,7 +61,7 @@ type (
 )
 
 func (iter *workerDeploymentListIteratorImpl) HasNext() bool {
-	if iter.err == nil &&
+	for iter.err == nil &&
 		(iter.response == nil ||
 			(iter.nextWorkerDeploymentIndex >= len(iter.response.WorkerDeployments) && len(iter.response.NextPageToken) > 0)) {
 		iter.response, iter.err = iter.paginate(iter.response.GetNextPageToken())

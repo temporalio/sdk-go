@@ -78,6 +78,7 @@ const (
 	NexusOperationTagName   = "nexus_operation"
 	FailureReasonTagName    = "failure_reason"
 	TaskQueueTagName        = "task_queue"
+	WorkerCommandsTagName   = "worker_commands"
 	OperationTagName        = "operation"
 	CauseTagName            = "cause"
 	RequestFailureCode      = "status_code"
@@ -95,10 +96,11 @@ const (
 
 // Values for the FailureReasonTagName tag. These must remain consistent across SDKs.
 const (
-	FailureReasonWorkflowError       = "WorkflowError"
-	FailureReasonActivityError       = "ActivityError"
-	FailureReasonNonDeterminismError = "NonDeterminismError"
-	FailureReasonPayloadsTooLarge    = "PayloadsTooLarge"
-	FailureReasonGrpcMessageTooLarge = "GrpcMessageTooLarge"
-	FailureReasonRequestTooLarge     = "RequestTooLarge"
+	FailureReasonWorkflowError        = "WorkflowError"
+	FailureReasonActivityError        = "ActivityError"
+	FailureReasonNonDeterminismError  = "NonDeterminismError"
+	FailureReasonPayloadsTooLarge     = "PayloadsTooLarge"
+	FailureReasonGrpcMessageTooLarge  = "GrpcMessageTooLarge"
+	FailureReasonRequestTooLarge      = "RequestTooLarge"
+	FailureReasonExternalStorageError = "ExternalStorageError"
 )

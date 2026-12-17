@@ -584,12 +584,16 @@ func (ts *IntegrationTestSuite) TestEventGroups_Nexus() {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Temporal-backed Nexus tests create namespace endpoints through Operator Service")
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	endpointName := "sdk-go-event-groups-" + uuid.NewString()
 	taskQueue := ts.taskQueueName + "-nexus-" + uuid.NewString()
-	res, err := ts.client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+	operator := ts.client.OperatorService()
+	res, err := operator.CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexuspb.EndpointSpec{
 			Name: endpointName,
 			Target: &nexuspb.EndpointTarget{
@@ -603,11 +607,17 @@ func (ts *IntegrationTestSuite) TestEventGroups_Nexus() {
 		},
 	})
 	ts.NoError(err)
-	ts.T().Cleanup(func() {
-		_, _ = ts.client.OperatorService().DeleteNexusEndpoint(context.Background(), &operatorservice.DeleteNexusEndpointRequest{
+	t := ts.T()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+		defer cancel()
+		_, err := operator.DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{
 			Id:      res.GetEndpoint().GetId(),
 			Version: res.GetEndpoint().GetVersion(),
 		})
+		if err != nil {
+			t.Errorf("delete Nexus endpoint during cleanup: %v", err)
+		}
 	})
 
 	op := nexus.NewSyncOperation("op", func(ctx context.Context, _ string, _ nexus.StartOperationOptions) (string, error) {
@@ -1156,6 +1166,10 @@ func eventGroupBlockingActivity(ctx context.Context) error {
 }
 
 func (ts *IntegrationTestSuite) executeEventGroupWorkflow(workflows []any, activities []any, wf any, args ...any) client.WorkflowRun {
+	if ts.client == nil {
+		ts.startClient()
+	}
+
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(ts.client, taskQueue, worker.Options{})
 	for _, workflowFn := range workflows {
@@ -1275,6 +1289,9 @@ func (ts *IntegrationTestSuite) TestEventGroups_InterceptorCanAdjustGroups() {
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
+
+	ts.startClient()
+
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(ts.client, taskQueue, worker.Options{
 		Interceptors: []interceptor.WorkerInterceptor{&eventGroupWorkerInterceptor{}},

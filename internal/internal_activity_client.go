@@ -365,32 +365,33 @@ type (
 	ClientActivityExecutionDescription struct {
 		ClientActivityExecutionInfo
 		// Raw server response this struct was built from.
-		RawResponse               *workflowservice.DescribeActivityExecutionResponse
-		ScheduleToCloseTimeout    time.Duration
-		ScheduleToStartTimeout    time.Duration
-		StartToCloseTimeout       time.Duration
-		HeartbeatTimeout          time.Duration
-		StartDelay                time.Duration
-		RunState                  enumspb.PendingActivityState
-		LastHeartbeatTime         time.Time
-		LastStartedTime           time.Time
-		Attempt                   int32
-		TotalHeartbeatCount       int64
-		RetryPolicy               *RetryPolicy
-		ExpirationTime            time.Time
-		LastWorkerIdentity        string
-		CurrentRetryInterval      time.Duration
-		LastAttemptCompleteTime   time.Time
-		NextAttemptScheduleTime   time.Time
-		LastDeploymentVersion     *WorkerDeploymentVersion
-		Priority                  Priority
-		CanceledReason            string
-		dataConverter             converter.DataConverter
-		callerFacingDataConverter converter.DataConverter // result and heartbeat details; uses the propagated Nexus context, if any
-		failureConverter          converter.FailureConverter
-		inboundPayloadVisitor     PayloadVisitor
-		summary                   string
-		staticDetails             string
+		RawResponse                *workflowservice.DescribeActivityExecutionResponse
+		ScheduleToCloseTimeout     time.Duration
+		ScheduleToStartTimeout     time.Duration
+		StartToCloseTimeout        time.Duration
+		HeartbeatTimeout           time.Duration
+		StartDelay                 time.Duration
+		RunState                   enumspb.PendingActivityState
+		LastHeartbeatTime          time.Time
+		LastStartedTime            time.Time
+		Attempt                    int32
+		TotalHeartbeatCount        int64
+		RetryPolicy                *RetryPolicy
+		ExpirationTime             time.Time
+		LastWorkerIdentity         string
+		CurrentRetryInterval       time.Duration
+		LastAttemptCompleteTime    time.Time
+		NextAttemptScheduleTime    time.Time
+		LastDeploymentVersion      *WorkerDeploymentVersion
+		Priority                   Priority
+		CanceledReason             string
+		dataConverter              converter.DataConverter
+		callerFacingDataConverter  converter.DataConverter // result and heartbeat details; uses the propagated Nexus context, if any
+		failureConverter           converter.FailureConverter
+		inboundPayloadVisitor      PayloadVisitor
+		callerFacingPayloadVisitor PayloadVisitor
+		summary                    string
+		staticDetails              string
 	}
 
 	// clientActivityHandleImpl is the default implementation of ClientActivityHandle.
@@ -417,7 +418,7 @@ func (d *ClientActivityExecutionDescription) GetHeartbeatDetails(valuePtrs ...an
 	if details == nil {
 		return ErrNoData
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, details, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, details, 0); err != nil {
 		return err
 	}
 	return d.callerFacingDataConverter.FromPayloads(details, valuePtrs...)
@@ -462,7 +463,7 @@ func (d *ClientActivityExecutionDescription) GetResult(valuePtr any) error {
 	if !ok {
 		return ErrNoData
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, outcome.Result, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, outcome.Result, 0); err != nil {
 		return err
 	}
 	return d.callerFacingDataConverter.FromPayloads(outcome.Result, valuePtr)
@@ -487,7 +488,7 @@ func (d *ClientActivityExecutionDescription) GetOutcomeFailure() error {
 	if !ok {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, outcome.Failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, outcome.Failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(outcome.Failure)
@@ -510,7 +511,7 @@ func (d *ClientActivityExecutionDescription) GetLastFailure() error {
 	if failure == nil {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(failure)
@@ -881,7 +882,7 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 		ActivityID:   request.ActivityId,
 		ActivityType: in.ActivityType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return nil, err
 	}
 
@@ -986,14 +987,14 @@ func (w *workflowClientInterceptor) PollActivityResult(
 		}
 	}
 
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
-		return nil, err
-	}
-
 	serializationContext := serializationContextFor(converter.ActivitySerializationContext{Namespace: w.client.namespace},
 		resp.GetPropagatedNexusSerializationContext())
 	dataConverter := converter.WithDataConverterSerializationContext(
 		WithContext(ctx, w.client.dataConverter), serializationContext)
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(dataConverter), resp, 0); err != nil {
+		return nil, err
+	}
+
 	failureConverter := converter.WithFailureConverterSerializationContext(
 		w.client.failureConverter, serializationContext)
 
@@ -1045,6 +1046,10 @@ func (w *workflowClientInterceptor) DescribeActivity(
 	}
 	// The result, failures, and heartbeat details are returned to a Nexus caller and use its propagated context.
 	resultContext := serializationContextFor(activityContext, info.GetPropagatedNexusSerializationContext())
+	dataConverter := converter.WithDataConverterSerializationContext(
+		WithContext(ctx, w.client.dataConverter), activityContext)
+	callerFacingDataConverter := converter.WithDataConverterSerializationContext(
+		WithContext(ctx, w.client.dataConverter), resultContext)
 
 	return &ClientDescribeActivityOutput{
 		Description: &ClientActivityExecutionDescription{
@@ -1061,33 +1066,32 @@ func (w *workflowClientInterceptor) DescribeActivity(
 				ExecutionDuration:     info.ExecutionDuration.AsDuration(),
 				ExecutionTime:         info.ExecutionTime.AsTime(),
 			},
-			RawResponse:             resp,
-			ScheduleToCloseTimeout:  info.ScheduleToCloseTimeout.AsDuration(),
-			ScheduleToStartTimeout:  info.ScheduleToStartTimeout.AsDuration(),
-			StartToCloseTimeout:     info.StartToCloseTimeout.AsDuration(),
-			HeartbeatTimeout:        info.HeartbeatTimeout.AsDuration(),
-			StartDelay:              info.StartDelay.AsDuration(),
-			RunState:                info.RunState,
-			LastHeartbeatTime:       info.LastHeartbeatTime.AsTime(),
-			LastStartedTime:         info.LastStartedTime.AsTime(),
-			Attempt:                 info.Attempt,
-			TotalHeartbeatCount:     info.TotalHeartbeatCount,
-			RetryPolicy:             convertFromPBRetryPolicy(info.RetryPolicy),
-			ExpirationTime:          info.ExpirationTime.AsTime(),
-			LastWorkerIdentity:      info.LastWorkerIdentity,
-			CurrentRetryInterval:    info.CurrentRetryInterval.AsDuration(),
-			LastAttemptCompleteTime: info.LastAttemptCompleteTime.AsTime(),
-			NextAttemptScheduleTime: info.NextAttemptScheduleTime.AsTime(),
-			LastDeploymentVersion:   lastDeploymentVersion,
-			Priority:                convertFromPBPriority(info.Priority),
-			CanceledReason:          info.CanceledReason,
-			dataConverter: converter.WithDataConverterSerializationContext(
-				WithContext(ctx, w.client.dataConverter), activityContext),
-			callerFacingDataConverter: converter.WithDataConverterSerializationContext(
-				WithContext(ctx, w.client.dataConverter), resultContext),
+			RawResponse:               resp,
+			ScheduleToCloseTimeout:    info.ScheduleToCloseTimeout.AsDuration(),
+			ScheduleToStartTimeout:    info.ScheduleToStartTimeout.AsDuration(),
+			StartToCloseTimeout:       info.StartToCloseTimeout.AsDuration(),
+			HeartbeatTimeout:          info.HeartbeatTimeout.AsDuration(),
+			StartDelay:                info.StartDelay.AsDuration(),
+			RunState:                  info.RunState,
+			LastHeartbeatTime:         info.LastHeartbeatTime.AsTime(),
+			LastStartedTime:           info.LastStartedTime.AsTime(),
+			Attempt:                   info.Attempt,
+			TotalHeartbeatCount:       info.TotalHeartbeatCount,
+			RetryPolicy:               convertFromPBRetryPolicy(info.RetryPolicy),
+			ExpirationTime:            info.ExpirationTime.AsTime(),
+			LastWorkerIdentity:        info.LastWorkerIdentity,
+			CurrentRetryInterval:      info.CurrentRetryInterval.AsDuration(),
+			LastAttemptCompleteTime:   info.LastAttemptCompleteTime.AsTime(),
+			NextAttemptScheduleTime:   info.NextAttemptScheduleTime.AsTime(),
+			LastDeploymentVersion:     lastDeploymentVersion,
+			Priority:                  convertFromPBPriority(info.Priority),
+			CanceledReason:            info.CanceledReason,
+			dataConverter:             dataConverter,
+			callerFacingDataConverter: callerFacingDataConverter,
 			failureConverter: converter.WithFailureConverterSerializationContext(
 				w.client.failureConverter, resultContext),
-			inboundPayloadVisitor: w.inboundPayloadVisitor,
+			inboundPayloadVisitor:      w.client.newInboundPayloadVisitor(dataConverter),
+			callerFacingPayloadVisitor: w.client.newInboundPayloadVisitor(callerFacingDataConverter),
 		},
 	}, nil
 }

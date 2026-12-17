@@ -1,0 +1,1 @@
+**Experimental**: Added `FastForwardConfig.EnableFastForwardPropagation`, and `EnableFastForwardPropagation` to `timeskipping.FastForwardWorkflowOptions` and `timeskipping.ScheduleFastForwardOptions`, so a fast-forward's target time can be applied to the executions it starts — a parent's child workflows, or a schedule's actions. 

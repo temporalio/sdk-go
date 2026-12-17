@@ -2682,7 +2682,7 @@ func TestWorkflowTestSuite_ActivityBackedNexusOperationValidation(t *testing.T) 
 			name:                 "missing close timeouts",
 			mode:                 "missing-timeouts",
 			expectedError:        "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
-			expectedHandlerError: string(nexus.HandlerErrorTypeBadRequest),
+			expectedHandlerError: string(nexus.HandlerErrorTypeInternal),
 		},
 		{
 			name:          "invalid untyped activity arguments",

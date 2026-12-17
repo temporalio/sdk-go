@@ -105,6 +105,11 @@ func TestSystemNexusContextPropagation(t *testing.T) {
 			require.Equal(t, enumspb.WORKFLOW_ID_REUSE_POLICY_UNSPECIFIED, sent.GetWorkflowIdReusePolicy(),
 				"the terminal must not reapply defaults changed by an interceptor")
 			require.Equal(t, "callee", sent.GetWorkflowType().GetName())
+			require.Equal(t, &converter.StorageDriverWorkflowInfo{
+				Namespace:    sent.GetNamespace(),
+				WorkflowID:   "intercepted-id",
+				WorkflowType: "callee",
+			}, capture.calls[0].params.storageTarget)
 			wantHeaders := map[string]*commonpb.Payload{"interceptor-header": payload}
 			if !tt.noPropagator {
 				wantHeaders["propagated"] = payload

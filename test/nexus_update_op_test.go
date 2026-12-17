@@ -2,11 +2,13 @@ package test_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,10 +18,12 @@ import (
 	"go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporalnexus"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc"
 )
 
 const (
@@ -30,13 +34,21 @@ var (
 	invalidIncrementError = errors.New("invalid increment")
 )
 
+type updateResponseMode int
+
+const (
+	updateResponseAny updateResponseMode = iota
+	updateResponseSync
+	updateResponseAsync
+)
+
 type updateAddInput struct {
-	UpdateID           string
-	WorkflowID         string
-	Amount             int
-	SleepDuration      time.Duration
-	WaitForSignal      string
-	ExpectSyncResponse bool // hint to the caller workflow that the async token will not be set (a retried completed update is sync)
+	UpdateID          string
+	WorkflowID        string
+	Amount            int
+	WaitForRelease    bool
+	ExpectedResponse  updateResponseMode
+	LoseFirstResponse bool // the update-with-start handler fails its first successful attempt so the Nexus task is retried
 }
 
 type updateAddOutput struct {
@@ -49,6 +61,8 @@ const (
 	addUpdate    = "addUpdate"
 	doneSignal   = "done"
 
+	releaseUpdateSignal = "release-update"
+
 	taskQueue = "nexusOpUpdateWorkflowTQ"
 )
 
@@ -57,6 +71,8 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowOperation() {
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
 	defer cancel()
 
@@ -67,7 +83,7 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowOperation() {
 				WorkflowID:   input.WorkflowID,
 				UpdateID:     input.UpdateID,
 				UpdateName:   addUpdate,
-				Args:         []any{input.Amount, input.SleepDuration, input.WaitForSignal},
+				Args:         []any{input.Amount, input.WaitForRelease},
 				WaitForStage: client.WorkflowUpdateStageAccepted,
 			})
 		},
@@ -102,41 +118,54 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowOperation() {
 	ts.NoError(w.Start())
 	defer w.Stop()
 
-	defaultSleep := 1 * time.Second
-
-	counterWorkflowID := "counter-" + uuid.NewString()
-	counterWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-		ID:        counterWorkflowID,
-		TaskQueue: taskQueue,
-	}, counterWorkflow)
-	ts.NoError(err)
-
-	stopCounterWorkflow := func() {
-		ts.NoError(ts.client.SignalWorkflow(ctx, counterWorkflowID, "", doneSignal, nil))
-		ts.NoError(counterWorkflowRun.Get(ctx, nil))
+	startCounter := func() client.WorkflowRun {
+		run, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID:        "counter-" + uuid.NewString(),
+			TaskQueue: taskQueue,
+		}, counterWorkflow)
+		ts.Require().NoError(err)
+		return run
 	}
-
-	ts.Run("Verify operation doesnt retry on validation failure", func() {
-		invalidUpdateWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:                  "validation-failure-" + uuid.NewString(),
-			TaskQueue:           taskQueue,
-			WorkflowTaskTimeout: time.Second,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 6, SleepDuration: defaultSleep})
-		ts.NoError(err, invalidIncrementError)
-		ts.ErrorContains(invalidUpdateWorkflowRun.Get(ctx, nil), invalidIncrementError.Error())
-	})
-
-	ts.Run("Verify valid update operation succeeds and has links", func() {
-		var out updateAddOutput
-
-		counterUpdateWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+	stopCounter := func(run client.WorkflowRun) int {
+		ts.Require().NoError(ts.client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), doneSignal, nil))
+		var count int
+		ts.Require().NoError(run.Get(ctx, &count))
+		return count
+	}
+	startCaller := func(input updateAddInput) (client.WorkflowRun, error) {
+		return ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 			ID:                  "caller-" + uuid.NewString(),
 			TaskQueue:           taskQueue,
 			WorkflowTaskTimeout: time.Second,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: "BasicSuccessfulUpdate",
-			SleepDuration: defaultSleep})
-		ts.NoError(err)
-		ts.NoError(counterUpdateWorkflowRun.Get(ctx, &out))
+		}, callerWorkflow, input)
+	}
+
+	ts.Run("Verify operation doesnt retry on validation failure", func() {
+		counterRun := startCounter()
+		defer func() {
+			ts.Equal(0, stopCounter(counterRun))
+		}()
+		callerRun, err := startCaller(updateAddInput{WorkflowID: counterRun.GetID(), Amount: 6})
+		ts.Require().NoError(err)
+		ts.ErrorContains(callerRun.Get(ctx, nil), invalidIncrementError.Error())
+	})
+
+	ts.Run("Verify valid update operation succeeds and has links", func() {
+		counterWorkflowRun := startCounter()
+		defer stopCounter(counterWorkflowRun)
+		counterWorkflowID := counterWorkflowRun.GetID()
+		input := updateAddInput{
+			WorkflowID:     counterWorkflowID,
+			Amount:         5,
+			UpdateID:       "BasicSuccessfulUpdate",
+			WaitForRelease: true,
+		}
+		counterUpdateWorkflowRun, err := startCaller(input)
+		ts.Require().NoError(err)
+		ts.releaseNexusUpdateAfterStart(ctx, input, counterUpdateWorkflowRun)
+
+		var out updateAddOutput
+		ts.Require().NoError(counterUpdateWorkflowRun.Get(ctx, &out))
 		ts.Equal(5, out.Count)
 
 		eventsFilter := func(e *history.HistoryEvent) bool {
@@ -175,86 +204,77 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowOperation() {
 	})
 
 	ts.Run("Verify sequential updates with same UpdateID are idempotent", func() {
+		counterRun := startCounter()
+		defer func() {
+			ts.Equal(5, stopCounter(counterRun))
+		}()
 		var out updateAddOutput
-		updateID := "consistentIDForRetries"
+		input := updateAddInput{WorkflowID: counterRun.GetID(), Amount: 5, UpdateID: "consistentIDForRetries"}
 
-		counterUpdateWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:                  "caller-" + uuid.NewString(),
-			TaskQueue:           taskQueue,
-			WorkflowTaskTimeout: time.Second,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: updateID})
-		ts.NoError(err)
-		ts.NoError(counterUpdateWorkflowRun.Get(ctx, &out))
-		ts.Equal(10, out.Count)
+		callerRun, err := startCaller(input)
+		ts.Require().NoError(err)
+		ts.Require().NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
 
-		counterUpdateWorkflowRun, err = ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:                  "caller-" + uuid.NewString(),
-			TaskQueue:           taskQueue,
-			WorkflowTaskTimeout: time.Second,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: updateID, ExpectSyncResponse: true})
-		ts.NoError(err)
-		ts.NoError(counterUpdateWorkflowRun.Get(ctx, &out))
-		ts.Equal(10, out.Count) // shouldnt increment again as its same updateID
+		input.ExpectedResponse = updateResponseSync
+		callerRun, err = startCaller(input)
+		ts.Require().NoError(err)
+		ts.Require().NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
 	})
 
 	ts.Run("Verify concurrent Updates with same UpdateID are idempotent and finish", func() {
-		// simulate multiple updates with same ID hitting at same time
-		// the counter sleeps for second so all of them should get
-		// an async result- dont set the ExpectSyncResponse for that reason
+		counterRun := startCounter()
+		defer func() {
+			ts.Equal(5, stopCounter(counterRun))
+		}()
+		input := updateAddInput{
+			WorkflowID:     counterRun.GetID(),
+			Amount:         5,
+			UpdateID:       "consistent-" + uuid.NewString(),
+			WaitForRelease: true,
+		}
+		const numParallelUpdates = 3
 		gate := make(chan struct{})
-		wg := sync.WaitGroup{}
-		parallelUpdateID := "consistent-" + uuid.NewString()
-		numParallelUpdates := 3
-		wg.Add(numParallelUpdates)
-		errs := make([]error, numParallelUpdates)
-		vals := make([]updateAddOutput, numParallelUpdates)
+		var wg sync.WaitGroup
+		var callerRuns [numParallelUpdates]client.WorkflowRun
+		var startErrors [numParallelUpdates]error
 		for i := range numParallelUpdates {
-			go func(i int) {
-				defer wg.Done()
+			wg.Go(func() {
 				<-gate
-				run, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-					ID:                  fmt.Sprintf("parallel-caller-%d", i),
-					TaskQueue:           taskQueue,
-					WorkflowTaskTimeout: time.Second,
-				}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: parallelUpdateID,
-					SleepDuration: defaultSleep})
-				if err != nil {
-					errs[i] = err
-					return
-				}
-				errs[i] = run.Get(ctx, &vals[i])
-			}(i)
+				callerRuns[i], startErrors[i] = startCaller(input)
+			})
 		}
 		close(gate)
 		wg.Wait()
-		for i := range numParallelUpdates {
-			ts.NoError(errs[i])
-			ts.Equal(15, vals[i].Count)
+		for _, err := range startErrors {
+			ts.Require().NoError(err)
+		}
+		ts.releaseNexusUpdateAfterStart(ctx, input, callerRuns[:]...)
+		for _, callerRun := range callerRuns {
+			var out updateAddOutput
+			ts.Require().NoError(callerRun.Get(ctx, &out))
+			ts.Equal(5, out.Count)
 		}
 	})
 
-	ts.Run("Verify immediate returns are still async", func() {
-		// See NEXUS-489 for details.
+	ts.Run("Verify immediately completed updates return a result", func() {
+		counterRun := startCounter()
+		defer stopCounter(counterRun)
+		// A fast update can complete before or after the start response (NEXUS-489).
+		callerRun, err := startCaller(updateAddInput{WorkflowID: counterRun.GetID(), Amount: 5})
+		ts.Require().NoError(err)
 		var out updateAddOutput
-		counterUpdateWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:        "immediate-return" + uuid.NewString(),
-			TaskQueue: taskQueue,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, SleepDuration: 0})
-		ts.NoError(err)
-		ts.NoError(counterUpdateWorkflowRun.Get(ctx, &out))
-		ts.Equal(20, out.Count)
+		ts.Require().NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
 	})
 
 	ts.Run("Verify updates on completed workflows fail", func() {
-		stopCounterWorkflow()
-		// updates on finished workflows should fail
-		counterUpdateWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID:                  "failing-caller-" + uuid.NewString(),
-			TaskQueue:           taskQueue,
-			WorkflowTaskTimeout: time.Second,
-		}, callerWorkflow, updateAddInput{WorkflowID: counterWorkflowID, Amount: 5})
-		ts.NoError(err)
-		ts.Error(counterUpdateWorkflowRun.Get(ctx, nil))
+		counterRun := startCounter()
+		stopCounter(counterRun)
+		callerRun, err := startCaller(updateAddInput{WorkflowID: counterRun.GetID(), Amount: 5})
+		ts.Require().NoError(err)
+		ts.Error(callerRun.Get(ctx, nil))
 	})
 }
 
@@ -264,6 +284,9 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowDelayedOperation() {
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
+
+	ts.startClient()
+
 	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
 	defer cancel()
 
@@ -276,7 +299,7 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowDelayedOperation() {
 				WorkflowID:   input.WorkflowID,
 				UpdateID:     input.UpdateID,
 				UpdateName:   addUpdate,
-				Args:         []any{input.Amount, input.SleepDuration, input.WaitForSignal},
+				Args:         []any{input.Amount, input.WaitForRelease},
 				WaitForStage: client.WorkflowUpdateStageAccepted,
 			})
 		},
@@ -321,16 +344,16 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowDelayedOperation() {
 	}
 
 	// start the update, it will get admitted
-	releaseSignal := "release-" + uuid.NewString()
+	input := updateAddInput{
+		WorkflowID:     handlerWorkflowID,
+		Amount:         5,
+		WaitForRelease: true,
+	}
 	callerWorkflowRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:                  "delayed-" + uuid.NewString(),
 		TaskQueue:           callerTaskQueue,
 		WorkflowTaskTimeout: time.Second,
-	}, callerWorkflow, updateAddInput{
-		WorkflowID:    handlerWorkflowID,
-		Amount:        5,
-		WaitForSignal: releaseSignal,
-	})
+	}, callerWorkflow, input)
 	ts.NoError(err)
 
 	// now, start the worker so that counter workflow can actually handle the update
@@ -343,18 +366,270 @@ func (ts *IntegrationTestSuite) TestNexusUpdateWorkflowDelayedOperation() {
 	defer handlerWorker.Stop()
 	defer stopCounterWf()
 
-	ts.waitForHistoryEvent(
-		callerWorkflowRun.GetID(),
-		callerWorkflowRun.GetRunID(),
-		enums.EVENT_TYPE_NEXUS_OPERATION_STARTED,
-		10*time.Second,
-	)
-	ts.NoError(ts.client.SignalWorkflow(ctx, handlerWorkflowID, "", releaseSignal, nil))
+	ts.releaseNexusUpdateAfterStart(ctx, input, callerWorkflowRun)
 
 	// verify count, no errors
 	var out updateAddOutput
 	ts.NoError(callerWorkflowRun.Get(ctx, &out))
 	ts.Equal(out.Count, 5)
+}
+
+func (ts *IntegrationTestSuite) TestNexusUpdateWithStartWorkflowOperation() {
+	skipOnCloud(ts.T(), cloudRequiresProvisioning, "Nexus update tests create namespace endpoints through Operator Service")
+	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
+		ts.T().SkipNow()
+	}
+
+	ts.startClient()
+
+	ctx, cancel := context.WithTimeout(context.TODO(), nexusUpdateTestTimeout)
+	defer cancel()
+
+	uwsTaskQueue := "nexusOpUpdateWithStartTQ-" + uuid.NewString()
+	var lostResponse atomic.Bool
+	addOp, err := temporalnexus.NewTemporalOperation(temporalnexus.TemporalOperationOptions[updateAddInput, updateAddOutput]{
+		Name: addOperation,
+		Start: func(ctx context.Context, nc temporalnexus.NexusClient, input updateAddInput, opts temporalnexus.StartTemporalOperationOptions) (temporalnexus.TemporalOperationResult[updateAddOutput], error) {
+			// TaskQueue is omitted to exercise defaulting to the handler's task queue
+			startOp := nc.NewWithStartWorkflowOperation(client.StartWorkflowOptions{
+				ID:                       input.WorkflowID,
+				WorkflowIDConflictPolicy: enums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+			}, counterWorkflow)
+			res, err := temporalnexus.StartUpdateWithStartWorkflow[updateAddOutput](ctx, nc, client.UpdateWithStartWorkflowOptions{
+				StartWorkflowOperation: startOp,
+				// WorkflowID is left empty to exercise defaulting to the start's workflow ID
+				UpdateOptions: client.UpdateWorkflowOptions{
+					UpdateID:     input.UpdateID,
+					UpdateName:   addUpdate,
+					Args:         []any{input.Amount, input.WaitForRelease},
+					WaitForStage: client.WorkflowUpdateStageAccepted,
+				},
+			})
+			if err == nil && input.LoseFirstResponse && lostResponse.CompareAndSwap(false, true) {
+				// the update-with-start went through, but the response never reaches the caller
+				return temporalnexus.TemporalOperationResult[updateAddOutput]{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "simulated lost response")
+			}
+			return res, err
+		},
+	})
+	ts.Require().NoError(err)
+
+	endpoint := "update-with-start-nexus-ep-" + uuid.NewString()
+	_, err = ts.client.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+		Spec: &nexuspb.EndpointSpec{
+			Name: endpoint,
+			Target: &nexuspb.EndpointTarget{
+				Variant: &nexuspb.EndpointTarget_Worker_{
+					Worker: &nexuspb.EndpointTarget_Worker{
+						Namespace: ts.config.Namespace,
+						TaskQueue: uwsTaskQueue,
+					},
+				},
+			},
+		},
+	})
+	ts.Require().NoError(err)
+
+	callerWorkflow := getCallerWorkflow(addOp, endpoint)
+
+	// start and update request IDs of every update-with-start sent by the handler worker, by workflow ID
+	var requestIDsMu sync.Mutex
+	startRequestIDs := map[string][]string{}
+	updateRequestIDs := map[string][]string{}
+	startRequestIDsFor := func(workflowID string) []string {
+		requestIDsMu.Lock()
+		defer requestIDsMu.Unlock()
+		return slices.Clone(startRequestIDs[workflowID])
+	}
+	updateRequestIDsFor := func(workflowID string) []string {
+		requestIDsMu.Lock()
+		defer requestIDsMu.Unlock()
+		return slices.Clone(updateRequestIDs[workflowID])
+	}
+	handlerClient, err := ts.newIntegrationTestClient(func(options *client.Options) {
+		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions,
+			grpc.WithChainUnaryInterceptor(func(
+				ctx context.Context, method string, req, reply any, cc *grpc.ClientConn,
+				invoker grpc.UnaryInvoker, opts ...grpc.CallOption,
+			) error {
+				if r, ok := req.(*workflowservice.ExecuteMultiOperationRequest); ok {
+					start := r.GetOperations()[0].GetStartWorkflow()
+					requestIDsMu.Lock()
+					startRequestIDs[start.GetWorkflowId()] = append(startRequestIDs[start.GetWorkflowId()], start.GetRequestId())
+					update := r.GetOperations()[1].GetUpdateWorkflow().GetRequest()
+					updateRequestIDs[start.GetWorkflowId()] = append(updateRequestIDs[start.GetWorkflowId()], update.GetRequestId())
+					requestIDsMu.Unlock()
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}))
+	})
+	ts.Require().NoError(err)
+	defer handlerClient.Close()
+
+	w := worker.New(handlerClient, uwsTaskQueue, worker.Options{})
+	service := nexus.NewService(serviceName)
+	ts.Require().NoError(service.Register(addOp))
+	w.RegisterNexusService(service)
+	w.RegisterWorkflow(counterWorkflow)
+	w.RegisterWorkflow(callerWorkflow)
+	ts.Require().NoError(w.Start())
+	defer w.Stop()
+
+	startCaller := func(input updateAddInput) client.WorkflowRun {
+		run, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID:                  "uws-caller-" + uuid.NewString(),
+			TaskQueue:           uwsTaskQueue,
+			WorkflowTaskTimeout: time.Second,
+		}, callerWorkflow, input)
+		ts.Require().NoError(err)
+		return run
+	}
+	stopCounter := func(workflowID string) {
+		ts.NoError(ts.client.SignalWorkflow(ctx, workflowID, "", doneSignal, nil))
+		ts.NoError(ts.client.GetWorkflow(ctx, workflowID, "").Get(ctx, nil))
+	}
+	eventTypeFilter := func(t enums.EventType) func(*history.HistoryEvent) bool {
+		return func(e *history.HistoryEvent) bool { return e.EventType == t }
+	}
+
+	ts.Run("starts missing workflow", func() {
+		counterWorkflowID := "counter-" + uuid.NewString()
+		updateID := "uws-" + uuid.NewString()
+		input := updateAddInput{
+			WorkflowID:       counterWorkflowID,
+			Amount:           5,
+			UpdateID:         updateID,
+			WaitForRelease:   true,
+			ExpectedResponse: updateResponseAsync,
+		}
+		callerRun := startCaller(input)
+		defer stopCounter(counterWorkflowID)
+		ts.releaseNexusUpdateAfterStart(ctx, input, callerRun)
+		var out updateAddOutput
+		ts.NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
+
+		counterRun := ts.client.GetWorkflow(ctx, counterWorkflowID, "")
+		callerRequestID, err := getNexusOpRequestID(ctx, ts.client, callerRun)
+		ts.NoError(err)
+		// the start gets a stable request ID derived from the operation's, so a retried Nexus task is
+		// deduplicated without sharing the update's request ID
+		startIDs := startRequestIDsFor(counterWorkflowID)
+		ts.Require().NotEmpty(startIDs, "handler sent no ExecuteMultiOperation request")
+		ts.Equal(uuid.NewSHA1(uuid.Nil, []byte(callerRequestID+":start")).String(), startIDs[0])
+		// the update carries the operation's request ID, as in the standalone update operation
+		ts.Equal(callerRequestID, updateRequestIDsFor(counterWorkflowID)[0])
+
+		// the update's link names the operation's request ID and the Accepted event it records
+		forwardLink := &common.Link{Variant: &common.Link_WorkflowEvent_{WorkflowEvent: &common.Link_WorkflowEvent{
+			Namespace:  ts.config.Namespace,
+			WorkflowId: counterWorkflowID,
+			RunId:      counterRun.GetRunID(),
+			Reference: &common.Link_WorkflowEvent_RequestIdRef{RequestIdRef: &common.Link_WorkflowEvent_RequestIdReference{
+				RequestId: callerRequestID,
+				EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+			}},
+		}}}
+		backwardLink := &common.Link{Variant: &common.Link_WorkflowEvent_{WorkflowEvent: &common.Link_WorkflowEvent{
+			Namespace:  ts.config.Namespace,
+			WorkflowId: callerRun.GetID(),
+			RunId:      callerRun.GetRunID(),
+			Reference: &common.Link_WorkflowEvent_EventRef{EventRef: &common.Link_WorkflowEvent_EventReference{
+				EventId:   getEventIDByType(ctx, ts.client, callerRun, enums.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED),
+				EventType: enums.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+			}},
+		}}}
+		// start links prove the start request carried the Nexus links, update links prove the update did
+		ts.True(checkForLink(getEventLinks(ctx, ts.client, counterRun, eventTypeFilter(enums.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED)), backwardLink))
+		ts.True(checkForLink(getEventLinks(ctx, ts.client, counterRun, eventTypeFilter(enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)), backwardLink))
+		ts.True(checkForLink(getEventLinks(ctx, ts.client, callerRun, eventTypeFilter(enums.EVENT_TYPE_NEXUS_OPERATION_STARTED)), forwardLink))
+
+		// the async token names the run the server started, which the handler could not know up front
+		started := getEvents(ctx, ts.client, callerRun, eventTypeFilter(enums.EVENT_TYPE_NEXUS_OPERATION_STARTED))
+		ts.Require().Len(started, 1)
+		tokenJSON, err := base64.RawURLEncoding.DecodeString(started[0].GetNexusOperationStartedEventAttributes().GetOperationToken())
+		ts.NoError(err)
+		var token struct {
+			WorkflowID string `json:"wid"`
+			RunID      string `json:"rid"`
+			UpdateID   string `json:"uid"`
+		}
+		ts.NoError(json.Unmarshal(tokenJSON, &token))
+		ts.Equal(counterWorkflowID, token.WorkflowID)
+		ts.Equal(counterRun.GetRunID(), token.RunID)
+		ts.Equal(updateID, token.UpdateID)
+
+		// Repeating the completed async update returns its result synchronously.
+		repeatRun := startCaller(updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: updateID, ExpectedResponse: updateResponseSync})
+		var repeatOut updateAddOutput
+		ts.Require().NoError(repeatRun.Get(ctx, &repeatOut))
+		ts.Equal(5, repeatOut.Count)
+	})
+
+	ts.Run("immediate update returns a result", func() {
+		counterWorkflowID := "counter-" + uuid.NewString()
+		updateID := "uws-" + uuid.NewString()
+		callerRun := startCaller(updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: updateID})
+		defer stopCounter(counterWorkflowID)
+		var out updateAddOutput
+		ts.NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
+	})
+
+	ts.Run("rejected update fails operation", func() {
+		counterWorkflowID := "counter-" + uuid.NewString()
+		callerRun := startCaller(updateAddInput{WorkflowID: counterWorkflowID, Amount: 3, UpdateID: "uws-" + uuid.NewString()})
+		defer stopCounter(counterWorkflowID)
+		ts.ErrorContains(callerRun.Get(ctx, nil), invalidIncrementError.Error())
+		// the rejection fails the operation synchronously, so it never started
+		ts.Empty(getEvents(ctx, ts.client, callerRun, eventTypeFilter(enums.EVENT_TYPE_NEXUS_OPERATION_STARTED)))
+	})
+
+	ts.Run("uses existing workflow", func() {
+		counterWorkflowID := "counter-" + uuid.NewString()
+		existingRun, err := ts.client.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+			ID:        counterWorkflowID,
+			TaskQueue: uwsTaskQueue,
+		}, counterWorkflow)
+		ts.Require().NoError(err)
+		defer stopCounter(counterWorkflowID)
+
+		callerRun := startCaller(updateAddInput{WorkflowID: counterWorkflowID, Amount: 5, UpdateID: "uws-" + uuid.NewString()})
+		var out updateAddOutput
+		ts.NoError(callerRun.Get(ctx, &out))
+		ts.Equal(5, out.Count)
+		// USE_EXISTING applied the update to the running workflow instead of starting a new run
+		ts.Len(getEvents(ctx, ts.client, existingRun, eventTypeFilter(enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)), 1)
+	})
+
+	ts.Run("retry after lost response", func() {
+		counterWorkflowID := "counter-" + uuid.NewString()
+		// UpdateID is left empty so it defaults to the request ID, which is stable across retries.
+		// The update waits for a signal so it is still pending when the retried task runs; a completed
+		// update would complete the operation through its callback before the retry.
+		input := updateAddInput{
+			WorkflowID:        counterWorkflowID,
+			Amount:            5,
+			WaitForRelease:    true,
+			LoseFirstResponse: true,
+		}
+		callerRun := startCaller(input)
+		defer stopCounter(counterWorkflowID)
+		ts.releaseNexusUpdateAfterStart(ctx, input, callerRun)
+		ts.NoError(callerRun.Get(ctx, nil))
+		ts.GreaterOrEqual(len(startRequestIDsFor(counterWorkflowID)), 2, "the Nexus task was not retried")
+		// the caller can't see a duplicate update, so check history
+		counterRun := ts.client.GetWorkflow(ctx, counterWorkflowID, "")
+		ts.Len(getEvents(ctx, ts.client, counterRun, eventTypeFilter(enums.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)), 1)
+	})
+}
+
+func (ts *IntegrationTestSuite) releaseNexusUpdateAfterStart(ctx context.Context, input updateAddInput, callers ...client.WorkflowRun) {
+	ts.Require().True(input.WaitForRelease, "update must wait for release")
+	for _, caller := range callers {
+		ts.waitForHistoryEvent(caller.GetID(), caller.GetRunID(), enums.EVENT_TYPE_NEXUS_OPERATION_STARTED, 10*time.Second)
+	}
+	ts.Require().NoError(ts.client.SignalWorkflow(ctx, input.WorkflowID, "", releaseUpdateSignal, nil))
 }
 
 // caller workflow
@@ -368,17 +643,15 @@ func getCallerWorkflow(
 			Summary: "TODO",
 		})
 
-		var exec workflow.NexusOperationExecution
-		if err := fut.GetNexusOperationExecution().Get(ctx, &exec); err != nil {
-			return updateAddOutput{}, err
-		}
-
-		if input.ExpectSyncResponse {
-			if exec.OperationToken != "" {
-				return updateAddOutput{}, errors.New("unexpected operation token on a sync operation")
+		if input.ExpectedResponse != updateResponseAny {
+			var exec workflow.NexusOperationExecution
+			if err := fut.GetNexusOperationExecution().Get(ctx, &exec); err != nil {
+				return updateAddOutput{}, err
 			}
-		} else {
-			if exec.OperationToken == "" {
+			switch {
+			case input.ExpectedResponse == updateResponseSync && exec.OperationToken != "":
+				return updateAddOutput{}, errors.New("unexpected operation token on a sync operation")
+			case input.ExpectedResponse == updateResponseAsync && exec.OperationToken == "":
 				return updateAddOutput{}, errors.New("expected a non-empty async operation token")
 			}
 		}
