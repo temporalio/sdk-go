@@ -1,0 +1,1 @@
+SDK RPC metrics have a new `worker_commands` label, which changes their Prometheus series identity. Update queries that depend on the exact label set, and use `worker_commands="true"` in `temporal_long_request*` queries that identify worker-command polls by control queue name.
