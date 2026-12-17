@@ -243,6 +243,7 @@ type (
 		slotReservationData          slotReservationData
 		isInternalWorker             bool
 		workerPollCompleteOnShutdown *atomic.Bool
+		waitForTaskDrain             bool
 	}
 
 	// baseWorker that wraps worker activities.
@@ -567,7 +568,7 @@ func (bw *baseWorker) isStop() bool {
 }
 
 func (bw *baseWorker) shouldDrainOnShutdown() bool {
-	return bw.options.workerPollCompleteOnShutdown != nil && bw.options.workerPollCompleteOnShutdown.Load()
+	return bw.options.waitForTaskDrain || (bw.options.workerPollCompleteOnShutdown != nil && bw.options.workerPollCompleteOnShutdown.Load())
 }
 
 func (bw *baseWorker) runPoller(taskWorker scalableTaskPoller) {
@@ -718,6 +719,9 @@ func (bw *baseWorker) slotReservationData(taskWorker scalableTaskPoller) slotRes
 func taskQueueKindForPoller(taskWorker scalableTaskPoller) (enumspb.TaskQueueKind, bool) {
 	if taskWorker.autoscalingRunner == nil {
 		return enumspb.TASK_QUEUE_KIND_UNSPECIFIED, false
+	}
+	if taskWorker.pollKind != enumspb.TASK_QUEUE_KIND_UNSPECIFIED {
+		return taskWorker.pollKind, true
 	}
 	return taskQueueKindForAutoscalingPollerType(taskWorker.taskPollerType)
 }
@@ -981,7 +985,9 @@ func (bw *baseWorker) Stop() {
 	// Wait for pollers, task dispatch, and task processing to complete, or until stopTimeout elapses.
 	// The task dispatcher drains taskQueueCh after the closer goroutine
 	// closes it when pollers finish.
-	if success := awaitWaitGroup(&bw.stopWG, bw.options.stopTimeout); !success {
+	if bw.options.waitForTaskDrain {
+		bw.stopWG.Wait()
+	} else if success := awaitWaitGroup(&bw.stopWG, bw.options.stopTimeout); !success {
 		traceLog(func() {
 			bw.logger.Info("Worker graceful stop timed out.", "Stop timeout", bw.options.stopTimeout)
 		})

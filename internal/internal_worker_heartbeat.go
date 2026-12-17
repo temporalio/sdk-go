@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
+	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -291,7 +292,13 @@ func (hw *sharedNamespaceWorker) sendHeartbeats() error {
 	return nil
 }
 
+const maxWorkerCommandSlots = 5
+
 func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
+	if hw.workerCtx.Err() != nil {
+		return
+	}
+
 	workerMetrics := metrics.NopHandler
 	if strings.EqualFold(os.Getenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS"), "true") {
 		workerMetrics = hw.metricsHandler.
@@ -300,63 +307,89 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 	}
 	workerMetrics.Counter(metrics.WorkerStartCounter).Inc(1)
 	workerMetrics.Counter(metrics.PollerStartCounter).Inc(1)
-	numPollers := newNumPollerMetric(workerMetrics, metrics.PollerTypeNexusTask)
-
-	pollerRunner := newAutoscalingTaskPollerRunner(
-		newPollerAutoscaler(pollerAutoscalerOptions{
-			initialPollerCount: 1,
-			maxPollerCount:     1,
-			minPollerCount:     1,
-		}),
+	commands := &workerCommandTaskWorker{
+		worker:        hw,
+		pollCtx:       pollCtx,
+		workerMetrics: workerMetrics,
+		numPollers:    newNumPollerMetric(workerMetrics, metrics.PollerTypeNexusTask),
+	}
+	poller := newScalableTaskPoller(
+		commands,
+		hw.logger,
+		&pollerBehaviorAutoscaling{
+			initialNumberOfPollers: 1,
+			minimumNumberOfPollers: 1,
+			maximumNumberOfPollers: 1,
+		},
+		metrics.PollerTypeNexusTask,
+		nil,
 		hw.pollerGroups,
 	)
-	var pollWG sync.WaitGroup
-	defer pollWG.Wait()
+	poller.pollKind = enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS
+	slots, _ := NewFixedSizeSlotSupplier(maxWorkerCommandSlots)
+	worker := newBaseWorker(baseWorkerOptions{
+		slotSupplier:     slots,
+		maxTaskPerSecond: float64(rate.Inf),
+		taskPollers:      []scalableTaskPoller{poller},
+		taskProcessor:    commands,
+		workerType:       "NexusWorker",
+		identity:         hw.client.identity,
+		logger:           log.With(hw.logger, tagTaskQueue, hw.workerControlTaskQueue),
+		// Keep worker-command metrics on their opt-in path.
+		metricsHandler: metrics.NopHandler,
+		slotReservationData: slotReservationData{
+			taskQueue:     hw.workerControlTaskQueue,
+			taskQueueKind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
+		},
+		// The shared worker owns the poll context and drains matched commands on shutdown.
+		waitForTaskDrain: true,
+	})
+
 	hw.workerCommandsRunning.Store(true)
-	defer hw.workerCommandsRunning.Store(false)
+	worker.Start()
+	<-hw.workerCtx.Done()
+	hw.workerCommandsRunning.Store(false)
+	worker.Stop()
+}
 
-	for {
-		if hw.workerCtx.Err() != nil {
-			return
-		}
+type workerCommandTaskWorker struct {
+	worker        *sharedNamespaceWorker
+	pollCtx       context.Context
+	workerMetrics metrics.Handler
+	numPollers    *numPollerMetric
+}
 
-		admission, err := pollerRunner.acquire(hw.workerCtx)
-		if err != nil {
-			return
-		}
-
-		pollWG.Go(func() {
-			defer admission.release()
-
-			// Recheck for shutdown after waiting for a poll slot.
-			if hw.workerCtx.Err() != nil {
-				return
-			}
-			numPollers.increment()
-			task, err := hw.pollWorkerCommand(pollCtx, admission.groupLease)
-			numPollers.decrement()
-			if err != nil {
-				if hw.workerCtx.Err() == nil {
-					hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
-				}
-				timer := time.NewTimer(time.Second)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-				case <-hw.workerCtx.Done():
-				}
-				return
-			}
-
-			if task == nil {
-				return
-			}
-
-			if err := hw.handleWorkerCommandTask(task, workerMetrics); err != nil {
-				hw.logger.Warn("Failed handling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
-			}
-		})
+func (w *workerCommandTaskWorker) PollTask(lease pollerGroupLease) (taskForWorker, error) {
+	hw := w.worker
+	if hw.workerCtx.Err() != nil {
+		return nil, nil
 	}
+
+	w.numPollers.increment()
+	task, err := hw.pollWorkerCommand(w.pollCtx, lease)
+	w.numPollers.decrement()
+	if err != nil && hw.workerCtx.Err() == nil {
+		// Worker commands use a fixed delay after poll failures.
+		hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-hw.workerCtx.Done():
+		}
+	}
+	if task == nil {
+		return nil, nil
+	}
+	return &nexusTask{task: task}, nil
+}
+
+func (w *workerCommandTaskWorker) ProcessTask(task any) error {
+	hw := w.worker
+	if err := hw.handleWorkerCommandTask(task.(*nexusTask).task, w.workerMetrics); err != nil {
+		hw.logger.Warn("Failed handling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
+	}
+	return nil
 }
 
 func (hw *sharedNamespaceWorker) pollWorkerCommand(
