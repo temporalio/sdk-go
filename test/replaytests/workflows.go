@@ -741,6 +741,18 @@ func CancelNexusOperationBeforeSentWorkflow(ctx workflow.Context) (string, error
 	return generateUUID(ctx, "nxs-cancel-before-sent-id")
 }
 
+func CancelUnsentNexusThenTimerWorkflow(ctx workflow.Context) error {
+	opCtx, cancel := workflow.WithCancel(ctx)
+	op := workflow.NewNexusClient("replay-endpoint", "replay-service").ExecuteOperation(
+		opCtx, "unused-operation", nil, workflow.NexusOperationOptions{
+			CancellationType: workflow.NexusOperationCancellationTypeTryCancel,
+		},
+	)
+	cancel()
+	_ = op.Get(ctx, nil)
+	return workflow.Sleep(ctx, time.Second)
+}
+
 func CancelNexusOperationBeforeStartWorkflow(ctx workflow.Context) (string, error) {
 	nc := workflow.NewNexusClient("replay-endpoint", "replay-service")
 	opCtx, cancel := workflow.NewDisconnectedContext(ctx)
