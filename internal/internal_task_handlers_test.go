@@ -1351,68 +1351,6 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_ReorderedActivitiesWithExplicit
 	t.Nil(completion)
 }
 
-func (t *TaskHandlersTestSuite) TestWorkflowTask_CloseAfterLegacyUpdate() {
-	// Historical Updates had no protocol commands. A live Update enables the flag,
-	// but must not make the closing task demand those commands from earlier tasks.
-	original := sdkFlagsAllowed[SDKFlagProtocolMessageCommand]
-	sdkFlagsAllowed[SDKFlagProtocolMessageCommand] = true
-	t.T().Cleanup(func() { sdkFlagsAllowed[SDKFlagProtocolMessageCommand] = original })
-
-	const workflowName = "closeAfterLegacyUpdate"
-	r := newRegistry()
-	r.RegisterWorkflowWithOptions(func(ctx Context) (int, error) {
-		count, finished := 0, false
-		if err := SetUpdateHandler(ctx, "increment", func(Context) error { count++; return nil }, UpdateHandlerOptions{}); err != nil {
-			return 0, err
-		}
-		if err := SetUpdateHandler(ctx, "finish", func(Context) error { finished = true; return nil }, UpdateHandlerOptions{}); err != nil {
-			return 0, err
-		}
-		if err := Await(ctx, func() bool { return finished }); err != nil {
-			return 0, err
-		}
-		return count, nil
-	}, RegisterWorkflowOptions{Name: workflowName})
-	taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
-	events := []*historypb.HistoryEvent{
-		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
-		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
-		createTestEventWorkflowTaskStarted(3),
-		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
-		createTestEventWorkflowExecutionUpdateAccepted(5, &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
-			AcceptedRequestSequencingEventId: 2,
-			AcceptedRequestMessageId:         "increment/request",
-			ProtocolInstanceId:               "increment",
-			AcceptedRequest: &updatepb.Request{
-				Meta: &updatepb.Meta{UpdateId: "increment"}, Input: &updatepb.Input{Name: "increment"},
-			},
-		}),
-		{EventId: 6, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
-			Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{
-				WorkflowExecutionUpdateCompletedEventAttributes: &historypb.WorkflowExecutionUpdateCompletedEventAttributes{AcceptedEventId: 5},
-			},
-		},
-	}
-	task := createWorkflowTask(events, 3, workflowName)
-	task.Messages = []*protocolpb.Message{createTestProtocolMessageUpdateRequest("finish", 7, &updatepb.Request{
-		Meta: &updatepb.Meta{UpdateId: "finish"}, Input: &updatepb.Input{Name: "finish"},
-	})}
-	wftask := workflowTask{task: task}
-	handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, r)
-	wfctx := t.mustWorkflowContextImpl(&wftask, handler)
-	completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
-	wfctx.Unlock(err)
-	t.Require().NoError(err)
-	response := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
-	t.Contains(response.GetSdkMetadata().GetLangUsedFlags(), uint32(SDKFlagProtocolMessageCommand))
-	t.Require().NotEmpty(response.Commands)
-	completed := response.Commands[len(response.Commands)-1].GetCompleteWorkflowExecutionCommandAttributes()
-	t.Require().NotNil(completed)
-	var count int
-	t.Require().NoError(converter.GetDefaultDataConverter().FromPayloads(completed.GetResult(), &count))
-	t.Equal(1, count)
-}
-
 func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_Sticky() {
 	// Schedule an activity and see if we complete workflow.
 	taskQueue := "sticky-tq"

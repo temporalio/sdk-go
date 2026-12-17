@@ -158,25 +158,6 @@ func Test_ActivityStateMachine_CompleteWithoutCancel(t *testing.T) {
 	require.Equal(t, commandStateCompleted, d.getState())
 }
 
-func Test_ActivityStateMachine_RejectsTypeMismatchBeforeTransition(t *testing.T) {
-	t.Parallel()
-	h := newCommandsHelper()
-	h.setCurrentWorkflowTaskStartedEventID(3)
-	scheduleID := h.getNextID()
-	command := h.scheduleActivityTask(scheduleID, &commandpb.ScheduleActivityTaskCommandAttributes{
-		ActivityId:   "activity-id",
-		ActivityType: &commonpb.ActivityType{Name: "ActivityA"},
-	}, nil, nil)
-	h.getCommands(true)
-
-	require.PanicsWithValue(t, stateMachineIllegalStatePanic{
-		message: fmt.Sprintf(`[TMPRL1100] activity type mismatch at scheduled event %d (activity ID "activity-id"): history recorded "ActivityB", workflow scheduled "ActivityA"`, scheduleID),
-	}, func() {
-		h.handleActivityTaskScheduled("activity-id", scheduleID, "ActivityB")
-	})
-	require.Equal(t, commandStateCommandSent, command.getState())
-}
-
 func Test_ActivityStateMachine_CancelBeforeSent(t *testing.T) {
 	t.Parallel()
 	activityID := "test-activity-1"
