@@ -188,6 +188,9 @@ type (
 		// Context cancel function to cancel user context
 		BackgroundContextCancel context.CancelCauseFunc
 
+		// Caller context before worker shutdown cancellation is added.
+		activityResponseContext context.Context
+
 		StickyScheduleToStartTimeout time.Duration
 
 		// WorkflowPanicPolicy is used for configuring how client's workflow task handler deals with workflow
@@ -1628,7 +1631,7 @@ func (aw *AggregatedWorker) start() error {
 				return fmt.Errorf("failed to create a nexus worker: %w", err)
 			}
 		}
-		reg.Use(nexusMiddleware(aw.registry.interceptors))
+		reg.Use(nexusMiddleware(aw.registry.interceptors, nexusServices))
 		handler, err := reg.NewHandler()
 		if err != nil {
 			return fmt.Errorf("failed to create a nexus worker: %w", err)
@@ -2028,7 +2031,7 @@ func NewWorkflowReplayer(options WorkflowReplayerOptions) (*WorkflowReplayer, er
 		contextPropagators:          options.ContextPropagators,
 		enableLoggingInReplay:       options.EnableLoggingInReplay,
 		disableDeadlockDetection:    options.DisableDeadlockDetection,
-		inboundPayloadVisitor:       extstore.NewExternalRetrievalVisitor(storageParams),
+		inboundPayloadVisitor:       newInboundPayloadVisitor(options.DataConverter, storageParams),
 		storageParams:               storageParams,
 		workflowExecutionResults:    make(map[string]*commonpb.Payloads),
 		workflowReplayerInstanceKey: workflowReplayerInstanceKey,
@@ -2262,6 +2265,7 @@ func (aw *WorkflowReplayer) replayWorkflowHistoryRoot(
 		},
 		inboundVisitor: aw.inboundPayloadVisitor,
 		storageParams:  aw.storageParams,
+		dataConverter:  aw.dataConverter,
 	}
 	cache, cacheLease := newWorkerCache(&sharedWorkerCache{}, &sync.Mutex{}, 0)
 	defer cacheLease.release()
@@ -2292,19 +2296,20 @@ func (aw *WorkflowReplayer) replayWorkflowHistoryRoot(
 	if aw.disableDeadlockDetection {
 		params.DeadlockDetectionTimeout = math.MaxInt64
 	}
-	// Resolve externally stored payloads in the history before passing to the
-	// task handler. This mirrors what processWorkflowTask does for live workers.
-	if err := visitProtoPayloads(context.Background(), aw.inboundPayloadVisitor, task, 0); err != nil {
-		return err
-	}
-
 	taskHandler := newWorkflowTaskHandler(params, nil, aw.registry)
 	wfctx, err := taskHandler.GetOrCreateWorkflowContext(task, iterator)
 	defer wfctx.Unlock(err)
 	if err != nil {
 		return err
 	}
-	resp, err := taskHandler.ProcessWorkflowTask(&workflowTask{task: task, historyIterator: iterator}, wfctx, nil)
+	// Like processWorkflowTask, resolve externally stored payloads once the run's
+	// context is held, so they are decoded with the run's reference contexts.
+	wfTask := &workflowTask{task: task, historyIterator: iterator}
+	if err := resolveWorkflowTaskPayloads(context.Background(), aw.inboundPayloadVisitor, aw.dataConverter, wfTask, wfctx,
+		aw.storageParams.MaxOperationsPerMessage()); err != nil {
+		return err
+	}
+	resp, err := taskHandler.ProcessWorkflowTask(wfTask, wfctx, nil)
 	if err != nil {
 		return err
 	}
@@ -2568,6 +2573,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		EnableLoggingInReplay:            options.EnableLoggingInReplay,
 		BackgroundContext:                backgroundActivityContext,
 		BackgroundContextCancel:          backgroundActivityContextCancel,
+		activityResponseContext:          ctx,
 		StickyScheduleToStartTimeout:     options.StickyScheduleToStartTimeout,
 		TaskQueueActivitiesPerSecond:     options.TaskQueueActivitiesPerSecond,
 		WorkflowPanicPolicy:              options.WorkflowPanicPolicy,
@@ -2599,9 +2605,9 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		workerPollCompleteOnShutdown:     workerPollCompleteOnShutdown,
 		serverSupportsAutoscaling:        &atomic.Bool{},
 		workflowTaskCompletionPagination: &workflowTaskCompletionPaginationConfig{},
-		inboundPayloadVisitor:            extstore.NewExternalRetrievalVisitor(workerStorageParams),
+		inboundPayloadVisitor:            newInboundPayloadVisitor(client.dataConverter, workerStorageParams),
 		outboundPayloadVisitor: newCompositePayloadVisitor(
-			extstore.NewExternalStorageVisitor(workerStorageParams),
+			newOutboundStorageVisitor(client.dataConverter, workerStorageParams),
 			payloadLimitVisitor,
 		),
 		storageParams: workerStorageParams,

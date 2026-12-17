@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +77,7 @@ type (
 		nexusHeader       map[string]string
 		dataConverter     converter.DataConverter
 		failureConverter  converter.FailureConverter
+		storageTarget     *converter.StorageDriverWorkflowInfo
 		eventGroupMarkers []*sdk.EventGroupMarker
 	}
 )
@@ -137,7 +139,8 @@ type (
 			runID string,
 			signalName string,
 			input *commonpb.Payloads,
-			arg any,
+			argType reflect.Type,
+			argConverter converter.DataConverter,
 			header *commonpb.Header,
 			childWorkflowOnly bool,
 			eventGroupMarkers []*sdk.EventGroupMarker,

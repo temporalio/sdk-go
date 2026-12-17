@@ -96,6 +96,57 @@ func TestDispatcherDeadlockedDefer(t *testing.T) {
 	require.Equal(t, false, value.Load())
 }
 
+type sleepySpawnInterceptor struct {
+	WorkflowOutboundInterceptor
+}
+
+func (i sleepySpawnInterceptor) Go(ctx Context, name string, f func(Context)) Context {
+	time.Sleep(2 * time.Second) // outlast the deadlock timeout
+	return i.WorkflowOutboundInterceptor.Go(ctx, name, f)
+}
+
+// TestDispatcherSpawnAcrossDeadlock checks that a coroutine abandoned by the
+// deadlock detector can't register a child coroutine.
+func TestDispatcherSpawnAcrossDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		interceptor, ctx := createRootTestContext()
+		d, _ := newDispatcher(ctx, interceptor, func(ctx Context) {
+			defer close(done)
+			Go(ctx, func(Context) {})
+		}, func() bool { return false })
+		d.interceptor = sleepySpawnInterceptor{interceptor}
+		defer d.Close()
+
+		require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Second), "TMPRL1101")
+		<-done
+		require.True(t, d.IsDone(), "late workflow.Go registered a child after timeout")
+	})
+}
+
+// TestDispatcherPanicAcrossDeadlock is a regression test to make sure that
+// a goroutine abandoned by the deadlock detection timeout can't change the
+// status code from TMPRL1101 by panicking.
+func TestDispatcherPanicAcrossDeadlock(t *testing.T) {
+	stateCh := make(chan *coroutineState, 1)
+	interceptor, ctx := createRootTestContext()
+	d, _ := newDispatcher(ctx, interceptor, func(ctx Context) {
+		state := getCoroutineState(ctx)
+		stateCh <- state
+		ResumeDeadlockDetector(ctx)
+		for !state.closed.Load() {
+			runtime.Gosched()
+		}
+		panic("late panic")
+	}, func() bool { return false })
+	d.deadlockDetector.pause() // start the timeout inside the root coroutine
+	defer d.Close()
+
+	require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Millisecond), "TMPRL1101")
+	state := <-stateCh
+	<-state.aboutToBlock // run closes the coroutine after its recover writes panicError
+}
+
 func TestDispatcherDeferCloseRace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var value atomic.Int32

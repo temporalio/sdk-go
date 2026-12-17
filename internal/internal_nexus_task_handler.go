@@ -677,6 +677,7 @@ func (h *nexusTaskHandler) nexusHandlerErrorToProto(
 type payloadSerializer struct {
 	converter converter.DataConverter
 	payload   *common.Payload
+	decoded   bool
 }
 
 // systemPayloadErrorToHandlerError converts an invalid system envelope error from payload visitation to a Nexus
@@ -702,6 +703,15 @@ func systemPayloadErrorToHandlerError(err *proxy.SystemPayloadError) *nexus.Hand
 }
 
 func (p *payloadSerializer) Deserialize(_ *nexus.Content, v any) error {
+	if p.decoded {
+		// Only the Temporal dynamic handler reads this input, and codecs already ran.
+		raw, ok := v.(*converter.RawValue)
+		if !ok {
+			return fmt.Errorf("dynamic Temporal operation input can only be read as converter.RawValue, got %T", v)
+		}
+		*raw = converter.NewRawValue(p.payload)
+		return nil
+	}
 	dc := p.converter
 	// The poller validates the envelope during payload visitation, before the handler reads the input.
 	if string(p.payload.GetMetadata()[proxy.SystemPayloadMetadataKey]) == "true" {

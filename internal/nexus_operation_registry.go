@@ -21,6 +21,9 @@ type SystemNexusRegistryEntry struct {
 	// system nexus request. The SDK uses that context to encode payloads
 	// inside the request.
 	SerializationContext func(request any) converter.SerializationContext
+	// StorageTarget identifies the execution receiving the request's embedded
+	// payloads.
+	StorageTarget func(request any) converter.StorageDriverWorkflowInfo
 }
 
 // UpdateSystemNexusRegistry merges newEntries into the system nexus registry,

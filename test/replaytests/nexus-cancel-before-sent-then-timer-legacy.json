@@ -1,0 +1,79 @@
+{
+  "events": [
+    {
+      "eventId": "1",
+      "eventTime": "2026-12-01T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+      "workflowExecutionStartedEventAttributes": {
+        "workflowType": {"name": "CancelUnsentNexusThenTimerWorkflow"},
+        "taskQueue": {"name": "replay-test-tq"},
+        "workflowTaskTimeout": "10s",
+        "originalExecutionRunId": "e9475c35-ba0a-4fed-a3ed-05a9a4f7e0f7"
+      }
+    },
+    {
+      "eventId": "2",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {"name": "replay-test-tq"},
+        "startToCloseTimeout": "10s",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "3",
+      "eventTime": "2026-12-01T00:00:00Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "workflowTaskStartedEventAttributes": {"scheduledEventId": "2"}
+    },
+    {
+      "eventId": "4",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "workflowTaskCompletedEventAttributes": {
+        "scheduledEventId": "2",
+        "startedEventId": "3",
+        "sdkMetadata": {"langUsedFlags": [3], "sdkName": "temporal-go", "sdkVersion": "1.53.0"}
+      }
+    },
+    {
+      "eventId": "5",
+      "eventType": "EVENT_TYPE_TIMER_STARTED",
+      "timerStartedEventAttributes": {
+        "timerId": "7",
+        "startToFireTimeout": "1s",
+        "workflowTaskCompletedEventId": "4"
+      }
+    },
+    {
+      "eventId": "6",
+      "eventTime": "2026-12-01T00:00:01Z",
+      "eventType": "EVENT_TYPE_TIMER_FIRED",
+      "timerFiredEventAttributes": {"timerId": "7", "startedEventId": "5"}
+    },
+    {
+      "eventId": "7",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+      "workflowTaskScheduledEventAttributes": {
+        "taskQueue": {"name": "replay-test-tq"},
+        "startToCloseTimeout": "10s",
+        "attempt": 1
+      }
+    },
+    {
+      "eventId": "8",
+      "eventTime": "2026-12-01T00:00:01Z",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+      "workflowTaskStartedEventAttributes": {"scheduledEventId": "7"}
+    },
+    {
+      "eventId": "9",
+      "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+      "workflowTaskCompletedEventAttributes": {"scheduledEventId": "7", "startedEventId": "8"}
+    },
+    {
+      "eventId": "10",
+      "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+      "workflowExecutionCompletedEventAttributes": {"workflowTaskCompletedEventId": "9"}
+    }
+  ]
+}

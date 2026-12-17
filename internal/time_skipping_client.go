@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"fmt"
 	"time"
 )
 
@@ -22,8 +23,9 @@ type (
 		FastForwardConfig *FastForwardConfig
 
 		// DisablePropagation stops the enabled flag from propagating to executions started
-		// by this one — a child workflow, or a workflow started by a schedule. Virtual
-		// start time still propagates.
+		// by this one — a child workflow, or a workflow started by a schedule. It also
+		// stops EnableFastForwardPropagation, which has no effect once propagation is
+		// off. Virtual start time still propagates.
 		DisablePropagation bool
 
 		// MaxSessionSkipCount caps the number of skips within one time skipping session,
@@ -32,8 +34,27 @@ type (
 		MaxSessionSkipCount int32
 	}
 
-	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig]. Both
-	// fields are required.
+	// FastForwardInterruptedError reports a workflow that ended before the
+	// fast-forward reached its target time, or a schedule whose EndAt fell
+	// before that target time, so part of the skipped span had no schedule
+	// left to act.
+	//
+	// Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardInterruptedError]
+	//
+	// NOTE: Experimental
+	FastForwardInterruptedError struct {
+		// FastForwardID is the fast-forward that was interrupted.
+		FastForwardID string
+
+		// TargetID is the workflow ID or schedule ID it was running against.
+		TargetID string
+
+		// Reason says what ended first, in caller terms.
+		Reason string
+	}
+
+	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig]. ID
+	// and Duration are required.
 	//
 	// Exposed as: [go.temporal.io/sdk/client.FastForwardConfig]
 	//
@@ -45,6 +66,12 @@ type (
 		// Duration advances virtual time by this amount. Reaching the resulting target
 		// time completes the fast-forward and disables time skipping.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies this fast-forward's target time to
+		// executions started by this one — a parent's child workflows, or a
+		// schedule's actions. DisablePropagation overrides it: with propagation
+		// off, the target reaches nothing.
+		EnableFastForwardPropagation bool
 	}
 
 	// TimeSkippingInfo is the server's view of time skipping on an execution or a
@@ -105,6 +132,11 @@ type (
 		// at all, time skipping is simply enabled and the call waits for the
 		// execution to end.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies the fast-forward's target time to
+		// this workflow's children too. Needs a non-zero Duration, and has no
+		// effect if the workflow's config sets DisablePropagation.
+		EnableFastForwardPropagation bool
 	}
 
 	// ScheduleFastForwardOptions configures a single fast-forward on a schedule.
@@ -119,6 +151,11 @@ type (
 		// terminal state to skip to, and the server requires a fast-forward
 		// whenever time skipping is enabled on a schedule.
 		Duration time.Duration
+
+		// EnableFastForwardPropagation applies the fast-forward's target time to the
+		// workflows this schedule starts. It has no effect if the schedule's config
+		// sets DisablePropagation.
+		EnableFastForwardPropagation bool
 	}
 
 	// FastForwardPollResult is the outcome of waiting for a fast-forward.
@@ -181,3 +218,9 @@ type (
 		Config *TimeSkippingConfig
 	}
 )
+
+// Error implements the error interface.
+func (e *FastForwardInterruptedError) Error() string {
+	return fmt.Sprintf("fast-forward %q on %q was interrupted: %s",
+		e.FastForwardID, e.TargetID, e.Reason)
+}

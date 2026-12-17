@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,8 +38,9 @@ func (c *FastForwardConfig) toProto() *commonpb.FastForwardConfig {
 		return nil
 	}
 	return &commonpb.FastForwardConfig{
-		Id:       c.ID,
-		Duration: durationpb.New(c.Duration),
+		Id:                           c.ID,
+		Duration:                     durationpb.New(c.Duration),
+		EnableFastForwardPropagation: c.EnableFastForwardPropagation,
 	}
 }
 
@@ -59,8 +61,9 @@ func fastForwardConfigFromProto(p *commonpb.FastForwardConfig) *FastForwardConfi
 		return nil
 	}
 	return &FastForwardConfig{
-		ID:       p.GetId(),
-		Duration: p.GetDuration().AsDuration(),
+		ID:                           p.GetId(),
+		Duration:                     p.GetDuration().AsDuration(),
+		EnableFastForwardPropagation: p.GetEnableFastForwardPropagation(),
 	}
 }
 
@@ -94,9 +97,10 @@ func timeSkippingFastForwardInfoFromProto(p *commonpb.TimeSkippingFastForwardInf
 // With a Duration: bounded — sends a [TimeSkippingConfig] carrying a fresh
 // [FastForwardConfig] and long-polls PollWorkflowExecutionTimeSkipping for
 // completion. Returns (true, nil) on FF completion; (false, nil) when the
-// workflow chain terminates, or the fast-forward is reset or cleared by time
-// skipping being disabled; (false, err) only when a different fast-forward has
-// replaced this one, which it can never recover from.
+// fast-forward is reset or cleared by time skipping being disabled;
+// (false, [FastForwardInterruptedError]) when the workflow chain ends first;
+// (false, err) when a different fast-forward has replaced this one, which it
+// can never recover from.
 //
 // Without a Duration: unbounded — enables time skipping (no bounded FF) and
 // waits for the execution to end, following the chain across retry,
@@ -118,9 +122,14 @@ func FastForwardWorkflow(
 			options.Duration)
 	}
 	if options.Duration == 0 {
+		if options.EnableFastForwardPropagation {
+			return false, errors.New(
+				"FastForwardWorkflow needs a non-zero Duration to set EnableFastForwardPropagation")
+		}
 		return enableUnboundedAndWait(ctx, wc, run)
 	}
-	return doBoundedFastForward(ctx, wc, run, options.Duration)
+	return doBoundedFastForward(
+		ctx, wc, run, options.Duration, options.EnableFastForwardPropagation)
 }
 
 // GetWorkflowTimeSkippingInfo fetches the workflow's [TimeSkippingInfo] via
@@ -200,6 +209,7 @@ const applyTimeSkippingConfigAttempts = 5
 // has been superseded fails with NotFound, and is retried.
 func applyTimeSkippingConfig(
 	ctx context.Context, c Client, run WorkflowRun, firstExecutionRunID, ffID string, d *time.Duration,
+	enablePropagation bool,
 ) error {
 	workflowID := run.GetID()
 	for attempt := 0; attempt < applyTimeSkippingConfigAttempts; attempt++ {
@@ -225,7 +235,11 @@ func applyTimeSkippingConfig(
 			carryOverFrom(live.info.EffectiveConfig, &tsc)
 		}
 		if d != nil {
-			tsc.FastForwardConfig = &FastForwardConfig{ID: ffID, Duration: *d}
+			tsc.FastForwardConfig = &FastForwardConfig{
+				ID:                           ffID,
+				Duration:                     *d,
+				EnableFastForwardPropagation: enablePropagation,
+			}
 		}
 
 		err = updateTimeSkippingConfig(ctx, c, workflowID, live.runID, tsc)
@@ -246,6 +260,8 @@ func applyTimeSkippingConfig(
 			"than it can be configured",
 		workflowID, applyTimeSkippingConfigAttempts)
 }
+
+const executionEndedReason = "the execution ended before the fast-forward completed"
 
 func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 	ctx context.Context, workflowID, fastForwardID string,
@@ -289,15 +305,31 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 		switch resp.GetFastForwardPollingResult() {
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED:
 			return FastForwardPollResult{Completed: true}, nil
+		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE:
+			// The execution ended before the fast-forward reached its target,
+			// so the time that was asked for was never skipped.
+			reason := resp.GetFailedReason()
+			if reason == "" {
+				reason = executionEndedReason
+			}
+			return FastForwardPollResult{}, &FastForwardInterruptedError{
+				FastForwardID: fastForwardID,
+				TargetID:      workflowID,
+				Reason:        reason,
+			}
 		case enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED:
-			// The server's own reason is handed back rather than interpreted. It
-			// distinguishes an id mismatch — a later fast-forward replaced this
-			// one, so it can never complete — from benign endings such as the
-			// execution finishing first, and callers differ on which of those
-			// deserve to be errors.
 			reason := resp.GetFailedReason()
 			if reason == "" {
 				reason = "the server reported the fast-forward as failed without a reason"
+			}
+			// The execution finished before the fast-forward reached its
+			// target, so the time that was asked for was never skipped.
+			if strings.Contains(reason, executionEndedReason) {
+				return FastForwardPollResult{}, &FastForwardInterruptedError{
+					FastForwardID: fastForwardID,
+					TargetID:      workflowID,
+					Reason:        reason,
+				}
 			}
 			return FastForwardPollResult{
 				FailedReason:    reason,
@@ -317,10 +349,11 @@ func (wc *WorkflowClient) pollWorkflowTimeSkipping(
 // execution to complete.
 //
 // Returns a [FastForwardPollResult] with Completed true once it reaches its
-// target. A fast-forward that stops without completing — the workflow chain
-// terminated, or it was superseded, reset, or time skipping disabled — reports
-// Completed false with the server's FailedReason, not an error. An error means
-// the call itself failed.
+// target. A fast-forward that stops without completing — superseded, reset, or
+// time skipping disabled — reports Completed false with the server's
+// FailedReason, not an error. A workflow chain that ends before the target is
+// reached returns a [FastForwardInterruptedError]; any other error means the
+// call itself failed.
 //
 // The wait is a server long poll, bounded by the caller's context.
 //
@@ -373,13 +406,16 @@ func verifyPollOutcome(
 
 func doBoundedFastForward(
 	ctx context.Context, wc *WorkflowClient, run WorkflowRun, d time.Duration,
+	enablePropagation bool,
 ) (bool, error) {
 	firstExecutionRunID, err := executionChainOf(ctx, wc, run)
 	if err != nil {
 		return false, err
 	}
 	ffID := uuid.NewString()
-	if err := applyTimeSkippingConfig(ctx, wc, run, firstExecutionRunID, ffID, &d); err != nil {
+	if err := applyTimeSkippingConfig(
+		ctx, wc, run, firstExecutionRunID, ffID, &d, enablePropagation,
+	); err != nil {
 		return false, err
 	}
 	res, err := wc.pollWorkflowTimeSkipping(ctx, run.GetID(), ffID)
@@ -406,7 +442,9 @@ func enableUnboundedAndWait(
 	if err != nil {
 		return false, err
 	}
-	if err := applyTimeSkippingConfig(ctx, wc, run, firstExecutionRunID, "", nil); err != nil {
+	if err := applyTimeSkippingConfig(
+		ctx, wc, run, firstExecutionRunID, "", nil, false,
+	); err != nil {
 		return false, err
 	}
 	// Watch history until the full execution chain ends.
@@ -490,8 +528,9 @@ func SetScheduleTimeSkippingConfig(
 //
 // Returns (true, nil) once the fast-forward completes, and (false, nil) if it
 // stopped first — time skipping switched off, or the session's skip budget
-// spent. A fast-forward that a later one replaced returns an error, since it
-// can never complete.
+// spent. A schedule whose EndAt falls before the fast-forward's target time
+// returns a [FastForwardInterruptedError], and a fast-forward that a later one
+// replaced returns an error, since it can never complete.
 //
 // Exposed as: [go.temporal.io/sdk/timeskipping.FastForwardSchedule]
 //
@@ -508,8 +547,12 @@ func FastForwardSchedule(
 
 	ffID := uuid.NewString()
 	tsc := TimeSkippingConfig{
-		Enabled:           true,
-		FastForwardConfig: &FastForwardConfig{ID: ffID, Duration: options.Duration},
+		Enabled: true,
+		FastForwardConfig: &FastForwardConfig{
+			ID:                           ffID,
+			Duration:                     options.Duration,
+			EnableFastForwardPropagation: options.EnableFastForwardPropagation,
+		},
 	}
 	cur, err := GetScheduleTimeSkippingInfo(ctx, handle)
 	if err != nil {
@@ -571,8 +614,26 @@ func GetScheduleCurrentTime(
 	return currentTimeFrom(tsi), nil
 }
 
+// scheduleExpiredBeforeTarget reports why a schedule stopped acting inside the
+// span a fast-forward skipped, or the empty string if it did not.
+func scheduleExpiredBeforeTarget(desc *ScheduleDescription, targetTime time.Time) string {
+	spec := desc.Schedule.Spec
+	if spec == nil || spec.EndAt.IsZero() || targetTime.IsZero() {
+		return ""
+	}
+	if !spec.EndAt.Before(targetTime) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"the schedule passed its EndAt (%v) before the fast-forward reached its "+
+			"target time (%v)", spec.EndAt, targetTime)
+}
+
 // PollScheduleFastForward waits for the identified fast-forward on a schedule to
 // complete, returning (true, nil) when it does.
+//
+// A schedule whose EndAt falls before the fast-forward's target time returns a
+// [FastForwardInterruptedError].
 //
 // "Poll" here is client-side, unlike for workflows.
 //
@@ -624,6 +685,16 @@ func PollScheduleFastForward(
 			switch {
 			case ffi.ID == ffID:
 				if ffi.HasCompleted {
+					// The clock reached the target, but the schedule may have
+					// expired partway: the rest was skipped with nothing left
+					// to fire into.
+					if reason := scheduleExpiredBeforeTarget(desc, ffi.TargetTime); reason != "" {
+						return FastForwardPollResult{}, &FastForwardInterruptedError{
+							FastForwardID: ffID,
+							TargetID:      handle.GetID(),
+							Reason:        reason,
+						}
+					}
 					return FastForwardPollResult{Completed: true}, nil
 				}
 			case ffi.ID != "":

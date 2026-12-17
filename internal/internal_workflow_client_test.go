@@ -3301,3 +3301,66 @@ func TestUpdateResultRetrievalTimeout(t *testing.T) {
 		require.False(t, errors.As(err, &timeoutErr))
 	})
 }
+
+// The run returned by an Update-with-Start operation must retrieve a workflow result that was
+// stored externally, like a run from ExecuteWorkflow does.
+func TestUpdateWithStartRunRetrievesStoredResult(t *testing.T) {
+	driver := newCountingStorageDriver()
+	storage := converter.ExternalStorage{
+		Drivers:              []converter.StorageDriver{driver},
+		PayloadSizeThreshold: 1,
+	}
+	params, err := extstore.ExternalStorageToParams(storage)
+	require.NoError(t, err)
+	result, err := converter.GetDefaultDataConverter().ToPayload("result")
+	require.NoError(t, err)
+	ref, err := visitPayload(t.Context(), extstore.NewExternalStorageVisitor(params), result)
+	require.NoError(t, err)
+	require.True(t, extstore.IsStorageReference(ref))
+
+	svc := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+	client := NewServiceClient(svc, nil, ClientOptions{ExternalStorage: storage})
+	svc.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any()).AnyTimes().
+		Return(&workflowservice.GetSystemInfoResponse{}, nil)
+	svc.EXPECT().ExecuteMultiOperation(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.ExecuteMultiOperationResponse{
+			Responses: []*workflowservice.ExecuteMultiOperationResponse_Response{
+				{Response: &workflowservice.ExecuteMultiOperationResponse_Response_StartWorkflow{
+					StartWorkflow: &workflowservice.StartWorkflowExecutionResponse{RunId: "run-1"},
+				}},
+				{Response: &workflowservice.ExecuteMultiOperationResponse_Response_UpdateWorkflow{
+					UpdateWorkflow: &workflowservice.UpdateWorkflowExecutionResponse{
+						Stage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+					},
+				}},
+			},
+		}, nil)
+	svc.EXPECT().GetWorkflowExecutionHistory(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.GetWorkflowExecutionHistoryResponse{
+			History: &historypb.History{Events: []*historypb.HistoryEvent{{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
+					WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{
+						Result: &commonpb.Payloads{Payloads: []*commonpb.Payload{ref}},
+					},
+				},
+			}}},
+		}, nil)
+
+	startOp := client.NewWithStartWorkflowOperation(StartWorkflowOptions{
+		ID:                       "wf-update-with-start",
+		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		TaskQueue:                "tq",
+	}, "myWorkflow")
+	_, err = client.UpdateWithStartWorkflow(t.Context(), UpdateWithStartWorkflowOptions{
+		UpdateOptions:          UpdateWorkflowOptions{UpdateName: "my-update", WaitForStage: WorkflowUpdateStageCompleted},
+		StartWorkflowOperation: startOp,
+	})
+	require.NoError(t, err)
+	run, err := startOp.Get(t.Context())
+	require.NoError(t, err)
+
+	var got string
+	require.NoError(t, run.Get(t.Context(), &got))
+	require.Equal(t, "result", got)
+}

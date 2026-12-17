@@ -37,6 +37,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/cache"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/internal/protocol"
 	"go.temporal.io/sdk/log"
@@ -692,6 +693,126 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkerControlTaskQueue() {
 func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkflowExecutionStarted() {
 	params := t.getTestWorkerExecutionParams()
 	t.testWorkflowTaskWorkflowExecutionStartedHelper(params)
+}
+
+func (t *TaskHandlersTestSuite) TestReplayFlagAfterDeadlock() {
+	synctest.Test(t.T(), func(st *testing.T) {
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		registry := newRegistry()
+		const name = "ReplayFlagAfterDeadlock"
+		registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+			defer close(done)
+			logger := GetLogger(ctx)
+			counter := GetMetricsHandler(ctx).Counter("after_timeout")
+			<-resume
+			logger.Info("after timeout")
+			counter.Inc(1)
+			return nil
+		}, RegisterWorkflowOptions{Name: name})
+
+		params := t.getTestWorkerExecutionParams()
+		params.DeadlockDetectionTimeout = time.Second
+		handler := newWorkflowTaskHandler(params, nil, registry)
+		task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+		}, 0, name)}
+		wfctx := t.mustWorkflowContextImpl(&task, handler)
+		_, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+		close(resume) // let the timed-out workflow use its handles concurrently with cleanup
+		wfctx.Unlock(err)
+		require.ErrorContains(st, err, "TMPRL1101")
+		<-done
+	})
+}
+
+// TestFailWorkflowTaskOutput checks that under FailWorkflow, a deadlock timeout sends only the
+// workflow failure and fails queries without running their handlers, while an ordinary panic
+// still sends queued commands and answers queries.
+func (t *TaskHandlersTestSuite) TestFailWorkflowTaskOutput() {
+	for _, tc := range []struct {
+		name      string
+		deadlock  bool
+		queryTask bool
+	}{{"Deadlock", true, false}, {"DeadlockQueryTask", true, true}, {"OrdinaryPanic", false, false}} {
+		t.Run(tc.name, func() {
+			// The fake clock only advances when every goroutine is blocked, so the deadlock
+			// timeout can't fire before the ordinary panic, however slow the machine is.
+			synctest.Test(t.T(), func(st *testing.T) {
+				r := require.New(st)
+				done := make(chan struct{})
+				queryRan := false
+				registry := newRegistry()
+				registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+					defer close(done)
+					if err := SetQueryHandler(ctx, "state", func() (int, error) {
+						queryRan = true
+						return 1, nil
+					}); err != nil {
+						return err
+					}
+					NewTimer(ctx, time.Hour)
+					if !tc.deadlock {
+						panic("[TMPRL1101] user panic, not a detector timeout")
+					}
+					time.Sleep(2 * time.Second) // outlast the deadlock timeout
+					return nil
+				}, RegisterWorkflowOptions{Name: tc.name})
+
+				params := t.getTestWorkerExecutionParams()
+				params.WorkflowPanicPolicy = FailWorkflow
+				params.DeadlockDetectionTimeout = time.Second
+				handler := newWorkflowTaskHandler(params, nil, registry)
+				events := []*historypb.HistoryEvent{
+					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+					}),
+				}
+				task := workflowTask{task: createWorkflowTaskWithQueries(
+					events, 0, tc.name, map[string]*querypb.WorkflowQuery{"q": {QueryType: "state"}}, true)}
+				if tc.queryTask {
+					events = append(events,
+						createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{
+							TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+						}),
+						createTestEventWorkflowTaskStarted(3),
+						createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+					)
+					task = workflowTask{task: createQueryTask(events, 3, tc.name, "state")}
+				}
+				wfctx := t.mustWorkflowContextImpl(&task, handler)
+				completion, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+				<-done
+				wfctx.Unlock(err)
+				if tc.queryTask {
+					r.Nil(completion)
+					r.ErrorContains(err, "TMPRL1101")
+					r.False(queryRan)
+					return
+				}
+				r.NoError(err)
+				resp := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+				if tc.deadlock {
+					r.Len(resp.Commands, 1)
+					r.Nil(resp.MeteringMetadata)
+					r.Nil(resp.SdkMetadata)
+					r.False(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_FAILED, resp.QueryResults["q"].GetResultType())
+					r.Contains(resp.QueryResults["q"].GetErrorMessage(), "TMPRL1101")
+				} else {
+					r.Len(resp.Commands, 2)
+					r.Equal(enumspb.COMMAND_TYPE_START_TIMER, resp.Commands[0].GetCommandType())
+					r.True(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_ANSWERED, resp.QueryResults["q"].GetResultType())
+				}
+				last := resp.Commands[len(resp.Commands)-1]
+				r.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, last.GetCommandType())
+				r.Contains(last.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
+			})
+		})
+	}
 }
 
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ReleasedCacheRunsUncached() {
@@ -3193,7 +3314,7 @@ func TestHeartBeat_NoError(t *testing.T) {
 			Times(2)
 
 		temporalInvoker := newServiceInvoker(
-			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
+			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
 			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, nil, 0,
 		)
 		defer temporalInvoker.Close(t.Context(), false)
@@ -3228,7 +3349,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, func(err error) {}, 0,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(err error) {}, 0,
 		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
@@ -3251,7 +3372,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_DeadlineDoesNotCancelActivity() {
 	ctx, cancel := context.WithCancelCause(t.T().Context())
 	defer cancel(nil)
 	invoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancel,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancel,
 		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 	defer invoker.Close(t.T().Context(), false)
 	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
@@ -3273,7 +3394,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 	cancelHandler := func(err error) { called = true }
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, cancelHandler,
+		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancelHandler,
 		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
@@ -3440,24 +3561,18 @@ func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() 
 	wep := t.getTestWorkerExecutionParams()
 	wep.BackgroundContext = ctx
 	wep.BackgroundContextCancel = cancel
-	visited := false
-	// Behaves like a driver doing I/O: it fails if its context is already canceled.
-	wep.inboundPayloadVisitor = visitorFunc(
-		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-			visited = true
-			if err := vpc.Context.Err(); err != nil {
-				return nil, err
-			}
-			return payloads, nil
-		},
-	)
+	driver := &contextCheckingRetrieveDriver{}
+	storageParams, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
+		Drivers: []converter.StorageDriver{driver},
+	})
+	t.NoError(err)
+	wep.storageParams = storageParams
 
 	mockCtrl := gomock.NewController(t.T())
 	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
 	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
 	now := time.Now()
-	input, err := converter.GetDefaultDataConverter().ToPayloads("input")
-	t.NoError(err)
+	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t.T(), passThroughCodec{})}}
 	res, err := activityHandler.Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
 		Attempt:   1,
 		TaskToken: []byte("token"),
@@ -3476,9 +3591,158 @@ func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() 
 		WorkflowNamespace:      "namespace",
 	})
 	t.NoError(err)
-	t.True(visited)
+	t.True(driver.retrieved)
 	t.NoError(res.failureErr)
 	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityFailurePreservedWhenWorkerShutsDownBeforePostprocess() {
+	t.Run("worker shutdown", func() { t.testActivityPostprocessContext(false) })
+	t.Run("caller cancellation", func() { t.testActivityPostprocessContext(true) })
+}
+
+func (t *TaskHandlersTestSuite) testActivityPostprocessContext(cancelCallerDuringVisit bool) {
+	activityName := "activityFailureDuringWorkerShutdown"
+	tt := t.T()
+	type contextKey struct{}
+	deadline := time.Now().Add(time.Hour)
+	deadlineCtx, stopDeadline := context.WithDeadline(context.WithValue(tt.Context(), contextKey{}, "caller"), deadline)
+	defer stopDeadline()
+	callerCtx, cancelCaller := context.WithCancelCause(deadlineCtx)
+	defer cancelCaller(nil)
+	callerCause := errors.New("caller canceled")
+	ctx, cancelWorker := context.WithCancelCause(callerCtx)
+	defer cancelWorker(nil)
+	shutdownActivity := func(context.Context) error {
+		cancelWorker(ErrWorkerShutdown)
+		return NewApplicationErrorWithOptions(
+			"session failed due to worker shutdown",
+			"SessionWorkerShutdown",
+			ApplicationErrorOptions{NonRetryable: true, Details: []any{"detail"}},
+		)
+	}
+	t.registry.RegisterActivityWithOptions(
+		shutdownActivity,
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	wep := t.getTestWorkerExecutionParams()
+	wep.BackgroundContext = ctx
+	wep.BackgroundContextCancel = cancelWorker
+	wep.activityResponseContext = callerCtx
+	var visited atomic.Bool
+	// Behaves like a visitor doing I/O: it fails if its context is already canceled.
+	wep.outboundPayloadVisitor = visitorFunc(
+		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			visited.Store(true)
+			if err := vpc.Context.Err(); err != nil {
+				return nil, err
+			}
+			if got, ok := vpc.Context.Deadline(); !ok || !got.Equal(deadline) {
+				tt.Errorf("outbound deadline = %v, %t, want %v, true", got, ok, deadline)
+			}
+			if got := vpc.Context.Value(contextKey{}); got != "caller" {
+				tt.Errorf("outbound context value = %v, want caller", got)
+			}
+			target := converter.StorageDriverWorkflowInfo{
+				Namespace: wep.Namespace, WorkflowID: "wID", RunID: "rID", WorkflowType: "wType",
+			}
+			if got := extstore.StorageTargetFromContext(vpc.Context); got != target {
+				tt.Errorf("outbound storage target = %#v, want %#v", got, target)
+			}
+			if cancelCallerDuringVisit {
+				cancelCaller(callerCause)
+				if got := context.Cause(vpc.Context); got != callerCause {
+					tt.Errorf("outbound context cause = %v, want %v", got, callerCause)
+				}
+				return nil, vpc.Context.Err()
+			}
+			return payloads, nil
+		},
+	)
+
+	mockCtrl := gomock.NewController(t.T())
+	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	pats := &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Minute),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      "namespace",
+	}
+
+	res, err := activityHandler.Execute(taskqueue, pats)
+	if err != nil {
+		tt.Fatalf("Execute() error = %v", err)
+	}
+	if !visited.Load() {
+		tt.Fatal("outbound payload visitor was not called")
+	}
+	if cancelCallerDuringVisit {
+		if !errors.Is(res.failureErr, context.Canceled) {
+			tt.Errorf("Execute() failureErr = %v, want context.Canceled", res.failureErr)
+		}
+		return
+	}
+	if res.failureErr != nil {
+		tt.Fatalf("Execute() failureErr = %v, want nil", res.failureErr)
+	}
+	failed, ok := res.response.(*workflowservice.RespondActivityTaskFailedRequest)
+	if !ok {
+		tt.Fatalf("Execute() response type = %T, want *RespondActivityTaskFailedRequest", res.response)
+	}
+	appInfo := failed.Failure.GetApplicationFailureInfo()
+	if got, want := appInfo.GetType(), "SessionWorkerShutdown"; got != want {
+		tt.Errorf("failure type = %q, want %q", got, want)
+	}
+	if !appInfo.GetNonRetryable() {
+		tt.Error("failure is retryable, want non-retryable")
+	}
+}
+
+// contextCheckingRetrieveDriver behaves like a driver doing I/O: it fails if its
+// context is already canceled.
+type contextCheckingRetrieveDriver struct {
+	retrieved bool
+}
+
+func (*contextCheckingRetrieveDriver) Name() string { return "d" }
+func (*contextCheckingRetrieveDriver) Type() string { return "test" }
+
+func (*contextCheckingRetrieveDriver) Store(converter.StorageDriverStoreContext, []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (d *contextCheckingRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	d.retrieved = true
+	if err := ctx.Context.Err(); err != nil {
+		return nil, err
+	}
+	payloads, err := converter.GetDefaultDataConverter().ToPayloads(make([]any, len(claims))...)
+	if err != nil {
+		return nil, err
+	}
+	return payloads.Payloads, nil
+}
+
+type passThroughCodec struct{}
+
+func (passThroughCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+func (passThroughCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
 }
 
 func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {

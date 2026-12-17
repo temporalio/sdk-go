@@ -447,12 +447,6 @@ func (a *Activities) invoked() []string {
 	return result
 }
 
-func (a *Activities) clearInvoked() {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.invocations = []string{}
-}
-
 func (a *Activities2) ToUpper(_ context.Context, arg string) (string, error) {
 	a.impl.append("toUpper")
 	return strings.ToUpper(arg), nil

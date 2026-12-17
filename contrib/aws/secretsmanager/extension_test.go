@@ -337,20 +337,24 @@ server_ca_cert_id = "ca"
 	})
 
 	t.Run("refreshes cert", func(t *testing.T) {
+		const refreshInterval = time.Minute
+
 		fake := newFakeClient(map[string]string{"bundle": certPEM + keyPEM})
-		opts, err := loadOptions(t, Extension{SecretsClient: fake, RefreshInterval: time.Nanosecond}, "", mapEnv{
+		now := time.Unix(1000, 0)
+		opts, err := loadOptions(t, Extension{SecretsClient: fake, RefreshInterval: refreshInterval}, "", mapEnv{
 			envClientCertID: "bundle",
 			envClientKeyID:  "bundle",
 		})
 		require.NoError(t, err)
+		opts.Plugins[0].(*plugin).cache.now = func() time.Time { return now }
 		require.NoError(t, configure(t, &opts))
 		newCertPEM, newKeyPEM := generateCert(t, "client2")
 		fake.mu.Lock()
 		fake.secrets["bundle"] = newCertPEM + newKeyPEM
 		fake.mu.Unlock()
+		now = now.Add(refreshInterval)
 		requireClientCert(t, opts.ConnectionOptions.TLS, newCertPEM)
-		// Every get refreshes at this interval, so this checks the bundle is fetched once per cert load, not once
-		// each for cert and key
+		// This also checks the bundle is fetched once per cert load, not once each for cert and key.
 		require.Equal(t, 2, fake.callCount("bundle"))
 	})
 
@@ -393,13 +397,17 @@ server_ca_cert_id = "ca"
 }
 
 func TestTelemetryFromClientOptions(t *testing.T) {
+	const refreshInterval = time.Minute
+
 	certPEM, keyPEM := generateCert(t, "client")
 	fake := newFakeClient(map[string]string{"bundle": certPEM + keyPEM})
-	opts, err := loadOptions(t, Extension{SecretsClient: fake, RefreshInterval: time.Nanosecond}, "", mapEnv{
+	now := time.Unix(1000, 0)
+	opts, err := loadOptions(t, Extension{SecretsClient: fake, RefreshInterval: refreshInterval}, "", mapEnv{
 		envClientCertID: "bundle",
 		envClientKeyID:  "bundle",
 	})
 	require.NoError(t, err)
+	opts.Plugins[0].(*plugin).cache.now = func() time.Time { return now }
 	logger := &recordingLogger{}
 	metrics := newRecordingMetrics()
 	// Only set in the options NewClient sees, like SDK defaults
@@ -417,6 +425,7 @@ func TestTelemetryFromClientOptions(t *testing.T) {
 	fake.mu.Lock()
 	fake.secrets["bundle"] = newCertPEM + newKeyPEM
 	fake.mu.Unlock()
+	now = now.Add(refreshInterval)
 	requireClientCert(t, opts.ConnectionOptions.TLS, newCertPEM)
 	require.Equal(t, []string{
 		"INFO Fetched updated AWS Secrets Manager secret SecretID=bundle SecretType=tls_client_cert " +

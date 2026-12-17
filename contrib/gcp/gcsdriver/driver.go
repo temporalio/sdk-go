@@ -235,28 +235,35 @@ func (d *gcsStorageDriver) Retrieve(
 	return payloads, nil
 }
 
-// objectName uses namespace only when target carries no namespace of its own.
+// objectName scopes a name by the target's namespace or by a Nexus target's
+// endpoint. Without either, it uses namespace.
 func objectName(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
-	ns := namespace
+	prefix := objectNameVersion + "/ns/" + encodeObjectNameSegment(namespace)
 	var contextSegments string
 	switch t := target.(type) {
 	case converter.StorageDriverWorkflowInfo:
-		ns = t.Namespace
+		prefix = objectNameVersion + "/ns/" + encodeObjectNameSegment(t.Namespace)
 		contextSegments = "/wt/" + encodeObjectNameSegment(t.WorkflowType) +
 			"/wi/" + encodeObjectNameSegment(t.WorkflowID) +
 			"/ri/" + encodeObjectNameSegment(t.RunID)
 	case converter.StorageDriverActivityInfo:
-		ns = t.Namespace
+		prefix = objectNameVersion + "/ns/" + encodeObjectNameSegment(t.Namespace)
 		contextSegments = "/at/" + encodeObjectNameSegment(t.ActivityType) +
 			"/ai/" + encodeObjectNameSegment(t.ActivityID) +
 			"/ri/" + encodeObjectNameSegment(t.RunID)
+	case converter.StorageDriverNexusInfo:
+		// Without an endpoint there is no authorization scope to key by.
+		if t.Endpoint != "" {
+			prefix = objectNameVersion + "/ep/" + encodeObjectNameSegment(t.Endpoint)
+			contextSegments = "/sv/" + encodeObjectNameSegment(t.Service) +
+				"/op/" + encodeObjectNameSegment(t.Operation)
+		}
 	}
-	prefix := objectNameVersion + "/ns/" + encodeObjectNameSegment(ns)
 	if name := prefix + contextSegments + digestSegment; len(name) <= maxGCSObjectNameBytes {
 		return name
 	}
-	// Preserve namespace scope for authorization policies.
+	// Keep the namespace or endpoint scope for authorization policies.
 	return prefix + digestSegment
 }
 

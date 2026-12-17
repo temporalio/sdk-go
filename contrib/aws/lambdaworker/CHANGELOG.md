@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- **Experimental**: Added idle shutdown. Set `Options.IdleTimeout` or the `TEMPORAL_SERVERLESS_WORKER_IDLE_TIMEOUT` environment variable to end an invocation early once the worker has been idle that long. Disabled by default.
+
 ## [0.2.0] - 2026-11-12
 
 ### Added
