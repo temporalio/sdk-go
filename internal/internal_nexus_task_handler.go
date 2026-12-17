@@ -717,7 +717,8 @@ func (h *nexusTaskHandler) usesCallbackCompletionSource(req *nexuspb.StartOperat
 }
 
 func callbackSourceSerializationContext(notification *notificationservice.OnCompleteRequest) (converter.NexusSerializationContext, error) {
-	source := notification.GetSource().GetNexus()
+	descriptor, _ := systemnexus_onCompleteRequestCompletionSource(notification).(*notificationservice.CompletionSource)
+	source := descriptor.GetNexus()
 	if source.GetEndpoint() == "" || source.GetService() == "" || source.GetOperation() == "" {
 		return converter.NexusSerializationContext{}, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "worker callback requires the original Nexus endpoint, service and operation")
 	}
@@ -732,11 +733,8 @@ func callbackNotificationContext(base, receiving converter.DataConverter, notifi
 		return nil, err
 	}
 	return &commonconverter.SystemNexusContext{
-		DataConverter: receiving,
-		DecodeContexts: map[string]converter.DataConverter{
-			callbackSourceOperationContext:    converter.WithDataConverterSerializationContext(base, source),
-			callbackReceivingOperationContext: receiving,
-		},
+		DataConverter:       receiving,
+		SourceDataConverter: converter.WithDataConverterSerializationContext(base, source),
 	}, nil
 }
 

@@ -306,7 +306,7 @@ func systemnexus_onCompleteRequestToProto[OutputT any, SourceContextT any](cfg *
 func systemnexus_onCompleteRequestFromProto[OutputT any, SourceContextT any](cfg *commonconverter.SystemNexusContext, proto *notificationservice.OnCompleteRequest, out *SystemNexus_OnCompleteRequest[OutputT, SourceContextT]) error {
 	*out = SystemNexus_OnCompleteRequest[OutputT, SourceContextT]{}
 	{
-		cfg := cfg.WithDecodeContext("source-operation")
+		cfg := cfg.WithSourceDecodeContext()
 		switch value := proto.GetResult().(type) {
 		case *notificationservice.OnCompleteRequest_Success:
 			if value == nil {
@@ -342,15 +342,12 @@ func systemnexus_onCompleteRequestFromProto[OutputT any, SourceContextT any](cfg
 			return fmt.Errorf("invalid oneof field OnCompleteRequest.Result: %T", value)
 		}
 	}
-	{
-		cfg := cfg.WithDecodeContext("receiving-operation")
-		if proto.GetSourceContext() != nil {
-			var decoded SourceContextT
-			if err := cfg.DataConverter.FromPayload(proto.GetSourceContext(), &decoded); err != nil {
-				return err
-			}
-			out.SourceContext = &decoded
+	if proto.GetSourceContext() != nil {
+		var decoded SourceContextT
+		if err := cfg.DataConverter.FromPayload(proto.GetSourceContext(), &decoded); err != nil {
+			return err
 		}
+		out.SourceContext = &decoded
 	}
 	if proto.GetSource() != nil {
 		out.Source = new(SystemNexus_CompletionSource)
@@ -361,16 +358,17 @@ func systemnexus_onCompleteRequestFromProto[OutputT any, SourceContextT any](cfg
 	return nil
 }
 
-func systemnexus_onCompleteRequestVisitDecodeContextFields(message *notificationservice.OnCompleteRequest, visit func(string, proto.Message)) {
+func systemnexus_onCompleteRequestVisitSourcePayloadFields(message *notificationservice.OnCompleteRequest, visit func(proto.Message)) {
 	if field := message.GetSuccess(); field != nil {
-		visit("source-operation", field)
+		visit(field)
 	}
 	if field := message.GetFailure(); field != nil {
-		visit("source-operation", field)
+		visit(field)
 	}
-	if field := message.GetSourceContext(); field != nil {
-		visit("receiving-operation", field)
-	}
+}
+
+func systemnexus_onCompleteRequestCompletionSource(message *notificationservice.OnCompleteRequest) proto.Message {
+	return message.GetSource()
 }
 
 func (SystemNexus_OnCompleteRequest[OutputT, SourceContextT]) TransferTypeConverter() (converter.TransferTypeConverter, error) {

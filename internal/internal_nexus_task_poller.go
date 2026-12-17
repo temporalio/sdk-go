@@ -180,7 +180,6 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 		inboundCtx = withReferenceSerializationContext(inboundCtx, nctx.nexusSerializationContext)
 		inboundPayloadVisitor = &nexusCallbackReferenceVisitor{
 			compositePayloadVisitor: newInboundPayloadVisitor(ntp.taskHandler.dataConverter, ntp.storageParams),
-			receiving:               nctx.nexusSerializationContext,
 		}
 	} else {
 		inboundPayloadVisitor = newInboundPayloadVisitor(
