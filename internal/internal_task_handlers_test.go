@@ -728,6 +728,93 @@ func (t *TaskHandlersTestSuite) TestReplayFlagAfterDeadlock() {
 	})
 }
 
+// TestFailWorkflowTaskOutput checks that under FailWorkflow, a deadlock timeout sends only the
+// workflow failure and fails queries without running their handlers, while an ordinary panic
+// still sends queued commands and answers queries.
+func (t *TaskHandlersTestSuite) TestFailWorkflowTaskOutput() {
+	for _, tc := range []struct {
+		name      string
+		deadlock  bool
+		queryTask bool
+	}{{"Deadlock", true, false}, {"DeadlockQueryTask", true, true}, {"OrdinaryPanic", false, false}} {
+		t.Run(tc.name, func() {
+			// The fake clock only advances when every goroutine is blocked, so the deadlock
+			// timeout can't fire before the ordinary panic, however slow the machine is.
+			synctest.Test(t.T(), func(st *testing.T) {
+				r := require.New(st)
+				done := make(chan struct{})
+				queryRan := false
+				registry := newRegistry()
+				registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+					defer close(done)
+					if err := SetQueryHandler(ctx, "state", func() (int, error) {
+						queryRan = true
+						return 1, nil
+					}); err != nil {
+						return err
+					}
+					NewTimer(ctx, time.Hour)
+					if !tc.deadlock {
+						panic("[TMPRL1101] user panic, not a detector timeout")
+					}
+					time.Sleep(2 * time.Second) // outlast the deadlock timeout
+					return nil
+				}, RegisterWorkflowOptions{Name: tc.name})
+
+				params := t.getTestWorkerExecutionParams()
+				params.WorkflowPanicPolicy = FailWorkflow
+				params.DeadlockDetectionTimeout = time.Second
+				handler := newWorkflowTaskHandler(params, nil, registry)
+				events := []*historypb.HistoryEvent{
+					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+					}),
+				}
+				task := workflowTask{task: createWorkflowTaskWithQueries(
+					events, 0, tc.name, map[string]*querypb.WorkflowQuery{"q": {QueryType: "state"}}, true)}
+				if tc.queryTask {
+					events = append(events,
+						createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{
+							TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+						}),
+						createTestEventWorkflowTaskStarted(3),
+						createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+					)
+					task = workflowTask{task: createQueryTask(events, 3, tc.name, "state")}
+				}
+				wfctx := t.mustWorkflowContextImpl(&task, handler)
+				completion, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+				<-done
+				wfctx.Unlock(err)
+				if tc.queryTask {
+					r.Nil(completion)
+					r.ErrorContains(err, "TMPRL1101")
+					r.False(queryRan)
+					return
+				}
+				r.NoError(err)
+				resp := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+				if tc.deadlock {
+					r.Len(resp.Commands, 1)
+					r.Nil(resp.MeteringMetadata)
+					r.Nil(resp.SdkMetadata)
+					r.False(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_FAILED, resp.QueryResults["q"].GetResultType())
+					r.Contains(resp.QueryResults["q"].GetErrorMessage(), "TMPRL1101")
+				} else {
+					r.Len(resp.Commands, 2)
+					r.Equal(enumspb.COMMAND_TYPE_START_TIMER, resp.Commands[0].GetCommandType())
+					r.True(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_ANSWERED, resp.QueryResults["q"].GetResultType())
+				}
+				last := resp.Commands[len(resp.Commands)-1]
+				r.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, last.GetCommandType())
+				r.Contains(last.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
+			})
+		})
+	}
+}
+
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ReleasedCacheRunsUncached() {
 	testEvents := []*historypb.HistoryEvent{
 		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
