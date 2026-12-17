@@ -53,6 +53,22 @@ func TestReplicationHeader_RoundTripAndWireFormat(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, none)
 
+	// FailDispatchAfter: encoded only for activities, omitted when zero (= hold), never for starts.
+	act, err := withActivityReplicationHeader(nil, &ReplicationOptions{FailDispatchAfter: 45 * time.Second})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":0,"failDispatchAfterMs":45000}`, string(act.Fields[ReplicationHeaderKey].Data))
+	gotAct, err := decodeReplicationHeader(act)
+	require.NoError(t, err)
+	require.Equal(t, 45*time.Second, gotAct.FailDispatchAfter)
+	actHold, err := withActivityReplicationHeader(nil, &ReplicationOptions{})
+	require.NoError(t, err)
+	require.NotContains(t, string(actHold.Fields[ReplicationHeaderKey].Data), "failDispatchAfterMs")
+	start, err := withReplicationHeader(nil, &ReplicationOptions{FailDispatchAfter: 45 * time.Second})
+	require.NoError(t, err)
+	require.NotContains(t, string(start.Fields[ReplicationHeaderKey].Data), "failDispatchAfterMs")
+	_, err = withActivityReplicationHeader(nil, &ReplicationOptions{FailDispatchAfter: -time.Second})
+	require.Error(t, err)
+
 	// Validation.
 	_, err = withReplicationHeader(nil, &ReplicationOptions{Timeout: -time.Second})
 	require.Error(t, err)
@@ -193,6 +209,13 @@ func TestSyncStart_Confirmed_SendsHeaderAndReadsStatus(t *testing.T) {
 	opts, err := decodeReplicationHeader(reqs[0].Header)
 	require.NoError(t, err)
 	require.Equal(t, &ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: time.Second}, opts)
+
+	// FailDispatchAfter is activity-only: setting it on a start must not change the start header.
+	o := syncStartOptions("wf-1b")
+	o.Replication.FailDispatchAfter = time.Minute
+	_, err = c.ExecuteWorkflow(context.Background(), o, "Wf")
+	require.NoError(t, err)
+	require.NotContains(t, string(f.startRequests()[1].Header.Fields[ReplicationHeaderKey].Data), "failDispatchAfterMs")
 }
 
 func TestSyncStart_AsyncFallbackStatus(t *testing.T) {

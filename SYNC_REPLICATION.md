@@ -67,12 +67,10 @@ func PaymentWorkflow(ctx workflow.Context, req PaymentRequest) error {
     // Everything issued with rctx is sync + hold (activities and children; explicit options win).
     rctx := workflow.WithReplication(ctx, workflow.ReplicationOptions{OnUnavailable: workflow.ReplicationFail})
 
+    // Default: if the passive can't confirm yet, ChargeCard is simply HELD (not dispatched) until it can.
+    // The workflow just waits — nothing new to handle.
     var charge ChargeResult
     if err := workflow.ExecuteActivity(rctx, ChargeCard, req).Get(ctx, &charge); err != nil {
-        var appErr *temporal.ApplicationError
-        if errors.As(err, &appErr) && appErr.Type() == temporal.ReplicationUnavailableFailureType {
-            // Dispatch could not be confirmed (ReplicationFail): the activity never ran. Decide: sleep+retry/fail.
-        }
         return err
     }
 
@@ -85,12 +83,51 @@ func PaymentWorkflow(ctx workflow.Context, req PaymentRequest) error {
 }
 ```
 
+### Activity dispatch: hold (default) vs. fail fast (opt-in)
+
+When the passive cannot confirm a replicated activity's scheduling (degraded, partitioned, slow), what happens is
+controlled by `ReplicationOptions.FailDispatchAfter`:
+
+| `FailDispatchAfter` | Behavior | Use when |
+|---|---|---|
+| `0` (**default**) | The activity is **held** — not dispatched — until the passive confirms, bounded only by the activity's own `ScheduleToStartTimeout` / `ScheduleToCloseTimeout` (an ordinary activity timeout if they fire). The workflow just waits. | Correctness over latency; the workflow has nothing better to do than wait. No new error to handle. |
+| `> 0` (**opt-in fail fast**) | If still unconfirmed that long after scheduling, the server fails the activity — **never dispatched** — with a non-retryable `ApplicationError` of type `temporal.ReplicationUnavailableFailureType`. | The workflow can do something useful instead (alert, fallback path, compensate) **and** handles that error explicitly. |
+
+```go
+ffCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+    StartToCloseTimeout: time.Minute,
+    Replication: &workflow.ReplicationOptions{
+        OnUnavailable:     workflow.ReplicationFail,
+        FailDispatchAfter: 30 * time.Second, // opt in: give up after 30s unconfirmed
+    },
+})
+err := workflow.ExecuteActivity(ffCtx, ChargeCard, req).Get(ctx, &charge)
+var appErr *temporal.ApplicationError
+if errors.As(err, &appErr) && appErr.Type() == temporal.ReplicationUnavailableFailureType {
+    // Never dispatched: ChargeCard did NOT run. Take the fallback path.
+}
+```
+
+Notes:
+- **Starts and child starts ignore it.** `FailDispatchAfter` is only sent for activities and the `AwaitReplicated`
+  barrier.
+- **`ReplicationAsync` activities** are released asynchronously after `Timeout` instead of being held.
+- **Context default:** `FailDispatchAfter` set via `workflow.WithReplication` is inherited by every activity issued
+  with that ctx. An explicit `ActivityOptions.Replication` replaces the whole default, so leaving the field zero there
+  means hold.
+
 Barrier at an arbitrary point:
 
 ```go
-if err := workflow.AwaitReplicated(ctx, workflow.ReplicationOptions{Timeout: 5 * time.Second}); err != nil {
+// Default: waits here until the passive confirms, however long that takes.
+if err := workflow.AwaitReplicated(ctx, workflow.ReplicationOptions{}); err != nil {
+    return err
+}
+
+// Opt-in fail fast: give up after 30s unconfirmed.
+if err := workflow.AwaitReplicated(ctx, workflow.ReplicationOptions{FailDispatchAfter: 30 * time.Second}); err != nil {
     var u *temporal.ReplicationUnavailableError
-    if errors.As(err, &u) { /* passive could not confirm (ReplicationFail) */ }
+    if errors.As(err, &u) { /* not confirmed within 30s (ReplicationFail) */ }
     return err
 }
 ```
@@ -113,8 +150,13 @@ history, so replay is deterministic. A barrier protects what came **before** it.
   tagged activities.
 - **Workers with `LocalActivityWorkerOnly`** do not register the barrier activity. `AwaitReplicated` needs an
   activity poller on the workflow's task queue.
+  - With `FailDispatchAfter > 0`, a missing poller surfaces as an explained schedule-to-start error a minute after
+    `FailDispatchAfter`.
+  - In the default hold mode, the barrier deliberately has no schedule-to-start bound, because held time counts toward
+    it. A missing poller then looks like a long hold.
 - **Transport** is a reserved header (`__temporal_replication`, json/plain
-  `{"mode":"sync","onUnavailable":"fail|async","timeoutMs":N}`), a gRPC response header
+  `{"mode":"sync","onUnavailable":"fail|async","timeoutMs":N[,"failDispatchAfterMs":M]}`, where
+  `failDispatchAfterMs` is only present for activities and only when > 0), a gRPC response header
   (`temporal-replication-status`), and error message prefixes (`ReplicationUnavailable:` / `ReplicationUnconfirmed:`).
   The production design replaces these with first-class proto fields and typed failures.
 - **`TestWorkflowEnvironment`** accepts all replication options and treats them as no-ops (`AwaitReplicated` succeeds

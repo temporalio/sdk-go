@@ -170,8 +170,10 @@ type (
 		// idempotency keys) but it is never forgotten and re-issued as a new activity. Eager execution is disabled
 		// for replicated activities. Overrides the workflow.WithReplication context default.
 		//
-		// With ReplicationFail, an activity whose dispatch cannot be confirmed fails with an ApplicationError of type
-		// temporal.ReplicationUnavailableFailureType.
+		// By default an activity whose scheduling is not yet confirmed is HELD (not dispatched) until the passive
+		// confirms it, bounded only by this activity's ScheduleToStart/ScheduleToClose timeouts. Opt in to fail-fast
+		// with Replication.FailDispatchAfter: then, with ReplicationFail, an activity unconfirmed for that long fails
+		// (never dispatched) with an ApplicationError of type temporal.ReplicationUnavailableFailureType.
 		//
 		// Optional: defaults to the context default (workflow.WithReplication), else asynchronous replication.
 		//

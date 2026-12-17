@@ -208,8 +208,59 @@ func TestAwaitReplicated_FirstTaskSchedulesBarrierActivity(t *testing.T) {
 	require.Equal(t, &ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: 2 * time.Second}, decodeCmdReplication(t, a.Header))
 	require.False(t, a.RequestEagerExecution)
 	require.NotNil(t, a.StartToCloseTimeout)
-	require.NotNil(t, a.ScheduleToStartTimeout, "no poller on the task queue must not hang the workflow silently")
-	require.Equal(t, 2*time.Second+time.Minute, a.ScheduleToStartTimeout.AsDuration())
+	require.Zero(t, a.ScheduleToStartTimeout.AsDuration(),
+		"default HOLD: the barrier waits for confirmation as long as it takes (held time counts toward schedule-to-start)")
+}
+
+// Opt-in fail-fast barrier: failDispatchAfterMs on the wire, and the no-poller guard sits a minute after it.
+func TestAwaitReplicated_FailDispatchAfterOptIn(t *testing.T) {
+	wf := func(ctx Context) error {
+		return AwaitReplicated(ctx, ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: 2 * time.Second, FailDispatchAfter: 30 * time.Second})
+	}
+	resp, err := processTask(t, "AwaitFFWf", wf, replStartedEvents(), 0)
+	require.NoError(t, err)
+	require.Len(t, resp.Commands, 1)
+	a := resp.Commands[0].GetScheduleActivityTaskCommandAttributes()
+	require.Equal(t, ReplicationBarrierActivityName, a.ActivityType.Name)
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":2000,"failDispatchAfterMs":30000}`,
+		string(a.Header.Fields[ReplicationHeaderKey].Data))
+	require.Equal(t, 30*time.Second+time.Minute, a.ScheduleToStartTimeout.AsDuration(),
+		"no-poller guard fires only after the server's fail-fast deadline")
+}
+
+// FailDispatchAfter applies to activities only: ctx default vs explicit, and never on (child) starts.
+func TestReplication_FailDispatchAfterPropagation(t *testing.T) {
+	wf := func(ctx Context) error {
+		ctx = WithReplication(baseActCtx(ctx), ReplicationOptions{OnUnavailable: ReplicationFail, FailDispatchAfter: 10 * time.Second})
+		ExecuteActivity(ctx, "UsesDefault") // inherits fail-fast from ctx default
+		hold := WithActivityOptions(ctx, ActivityOptions{
+			StartToCloseTimeout: time.Minute,
+			Replication:         &ReplicationOptions{OnUnavailable: ReplicationFail}, // explicit wins -> hold
+		})
+		ExecuteActivity(hold, "ExplicitHold")
+		explicitFF := WithActivityOptions(ctx, ActivityOptions{
+			StartToCloseTimeout: time.Minute,
+			Replication:         &ReplicationOptions{FailDispatchAfter: 1500 * time.Millisecond},
+		})
+		ExecuteActivity(explicitFF, "ExplicitFailFast")
+		ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{WorkflowID: "c"}), "ChildWf")
+		return nil
+	}
+	resp, err := processTask(t, "FDAWf", wf, replStartedEvents(), 0)
+	require.NoError(t, err)
+	require.Len(t, resp.Commands, 5)
+	hdr := func(i int) string {
+		c := resp.Commands[i]
+		if a := c.GetScheduleActivityTaskCommandAttributes(); a != nil {
+			return string(a.Header.Fields[ReplicationHeaderKey].Data)
+		}
+		return string(c.GetStartChildWorkflowExecutionCommandAttributes().Header.Fields[ReplicationHeaderKey].Data)
+	}
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":0,"failDispatchAfterMs":10000}`, hdr(0))
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":0}`, hdr(1), "zero = hold = field omitted")
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":0,"failDispatchAfterMs":1500}`, hdr(2))
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":0}`, hdr(3), "never encoded for child starts")
+	require.Equal(t, 10*time.Second, decodeCmdReplication(t, resp.Commands[0].GetScheduleActivityTaskCommandAttributes().Header).FailDispatchAfter)
 }
 
 func barrierHistory(result *historypb.HistoryEvent) []*historypb.HistoryEvent {

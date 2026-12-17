@@ -987,7 +987,7 @@ func (wc *workflowEnvironmentInterceptor) ExecuteActivity(ctx Context, typeName 
 		Header:                 header,
 	}
 	if repl := resolveReplication(ctx, options.Replication); repl != nil {
-		if params.Header, err = withReplicationHeader(params.Header, repl); err != nil {
+		if params.Header, err = withActivityReplicationHeader(params.Header, repl); err != nil {
 			settable.Set(nil, err)
 			return future
 		}

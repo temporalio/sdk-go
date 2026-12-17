@@ -64,8 +64,11 @@ const (
 	//   - Start committed but not confirmed in time: ReplicationUnconfirmedError — outcome UNKNOWN (the run exists on
 	//     the active cluster and is held; it runs only once the passive has it). Retry with the same workflow ID and
 	//     request ID, or describe the workflow, to resolve.
-	//   - Activity whose dispatch cannot be confirmed: the activity fails with an ApplicationError of type
-	//     ReplicationUnavailableFailureType (recorded in history, so replay is deterministic).
+	//   - Activity whose scheduling cannot be confirmed: by DEFAULT the activity is HELD (not dispatched) until the
+	//     passive confirms it, bounded only by the activity's own ScheduleToStart/ScheduleToClose timeouts. Only if
+	//     ReplicationOptions.FailDispatchAfter > 0 (opt-in fail-fast) does the server instead fail it, never dispatched,
+	//     with an ApplicationError of type ReplicationUnavailableFailureType once it has been unconfirmed that long
+	//     (recorded in history, so replay is deterministic).
 	//
 	// Exposed as: [go.temporal.io/sdk/client.ReplicationFail], [go.temporal.io/sdk/workflow.ReplicationFail]
 	ReplicationFail ReplicationOnUnavailable = iota
@@ -106,8 +109,25 @@ func (o ReplicationOnUnavailable) String() string {
 type ReplicationOptions struct {
 	// OnUnavailable selects fail vs. fall back to async. Default: ReplicationFail.
 	OnUnavailable ReplicationOnUnavailable
-	// Timeout bounds how long the server waits for the passive to confirm. Zero uses the server default.
+	// Timeout bounds how long the server waits for the passive to confirm one barrier attempt. For starts it is the
+	// deadline after which the start is reported unconfirmed (ReplicationFail) or falls back (ReplicationAsync). For
+	// activities with ReplicationAsync it is how long an unconfirmed activity is held before being released
+	// asynchronously; with ReplicationFail it only bounds each confirmation attempt (the hold itself is governed by
+	// FailDispatchAfter). Zero uses the server default.
 	Timeout time.Duration
+	// FailDispatchAfter - OPT-IN fail-fast for replicated activities (and the AwaitReplicated barrier) with
+	// ReplicationFail. Ignored for workflow and child-workflow starts.
+	//
+	// Zero (default): a replicated activity whose scheduling the passive has not yet confirmed is HELD — not
+	// dispatched — until confirmation arrives, bounded only by the activity's own ScheduleToStart / ScheduleToClose
+	// timeouts (which, if they fire, produce an ordinary activity timeout). The workflow simply waits; no new error
+	// to handle. Choose this when correctness matters more than latency and the workflow has nothing better to do.
+	//
+	// >0: if the scheduling is still unconfirmed this long after the activity was scheduled, the server fails the
+	// activity — it is never dispatched — with a non-retryable ApplicationError of type
+	// temporal.ReplicationUnavailableFailureType. Choose this when the workflow can do something useful instead
+	// (alert, take a fallback path, compensate) and must handle that error explicitly.
+	FailDispatchAfter time.Duration
 }
 
 // ReplicationStatus reports how a replicated start was acknowledged.
@@ -202,9 +222,10 @@ func (e *ReplicationUnconfirmedError) Unwrap() error { return e.cause }
 // ---------------------------------------------------------------- header encoding
 
 type replicationHeaderPayload struct {
-	Mode          string `json:"mode"`
-	OnUnavailable string `json:"onUnavailable"`
-	TimeoutMs     int64  `json:"timeoutMs"`
+	Mode                string `json:"mode"`
+	OnUnavailable       string `json:"onUnavailable"`
+	TimeoutMs           int64  `json:"timeoutMs"`
+	FailDispatchAfterMs int64  `json:"failDispatchAfterMs,omitempty"` // activities/barrier only; omitted = hold
 }
 
 func validateReplicationOptions(opts *ReplicationOptions) error {
@@ -214,30 +235,47 @@ func validateReplicationOptions(opts *ReplicationOptions) error {
 	if opts.Timeout < 0 {
 		return errors.New("ReplicationOptions.Timeout must not be negative")
 	}
+	if opts.FailDispatchAfter < 0 {
+		return errors.New("ReplicationOptions.FailDispatchAfter must not be negative")
+	}
 	if opts.OnUnavailable != ReplicationFail && opts.OnUnavailable != ReplicationAsync {
 		return fmt.Errorf("invalid ReplicationOptions.OnUnavailable: %v", opts.OnUnavailable)
 	}
 	return nil
 }
 
-func encodeReplicationPayload(opts *ReplicationOptions) (*commonpb.Payload, error) {
-	return converter.GetDefaultDataConverter().ToPayload(replicationHeaderPayload{
+func encodeReplicationPayload(opts *ReplicationOptions, forActivity bool) (*commonpb.Payload, error) {
+	v := replicationHeaderPayload{
 		Mode:          "sync",
 		OnUnavailable: opts.OnUnavailable.String(),
 		TimeoutMs:     opts.Timeout.Milliseconds(),
-	})
+	}
+	if forActivity {
+		v.FailDispatchAfterMs = opts.FailDispatchAfter.Milliseconds()
+	}
+	return converter.GetDefaultDataConverter().ToPayload(v)
 }
 
-// withReplicationHeader returns a header carrying opts, copying the field map so shared maps are never mutated.
-// A nil opts returns h unchanged.
+// withReplicationHeader returns a header carrying opts for a START (workflow or child): FailDispatchAfter is not
+// encoded. Copies the field map so shared maps are never mutated. A nil opts returns h unchanged.
 func withReplicationHeader(h *commonpb.Header, opts *ReplicationOptions) (*commonpb.Header, error) {
+	return withReplicationHeaderFor(h, opts, false)
+}
+
+// withActivityReplicationHeader is withReplicationHeader for activities (incl. the AwaitReplicated barrier):
+// FailDispatchAfter is encoded as failDispatchAfterMs when > 0.
+func withActivityReplicationHeader(h *commonpb.Header, opts *ReplicationOptions) (*commonpb.Header, error) {
+	return withReplicationHeaderFor(h, opts, true)
+}
+
+func withReplicationHeaderFor(h *commonpb.Header, opts *ReplicationOptions, forActivity bool) (*commonpb.Header, error) {
 	if opts == nil {
 		return h, nil
 	}
 	if err := validateReplicationOptions(opts); err != nil {
 		return nil, err
 	}
-	p, err := encodeReplicationPayload(opts)
+	p, err := encodeReplicationPayload(opts, forActivity)
 	if err != nil {
 		return nil, fmt.Errorf("encoding replication header: %w", err)
 	}
@@ -262,7 +300,10 @@ func decodeReplicationHeader(h *commonpb.Header) (*ReplicationOptions, error) {
 	if v.Mode != "sync" {
 		return nil, fmt.Errorf("unknown replication mode %q", v.Mode)
 	}
-	opts := &ReplicationOptions{Timeout: time.Duration(v.TimeoutMs) * time.Millisecond}
+	opts := &ReplicationOptions{
+		Timeout:           time.Duration(v.TimeoutMs) * time.Millisecond,
+		FailDispatchAfter: time.Duration(v.FailDispatchAfterMs) * time.Millisecond,
+	}
 	switch v.OnUnavailable {
 	case "fail":
 		opts.OnUnavailable = ReplicationFail
@@ -376,15 +417,20 @@ func resolveReplication(ctx Context, explicit *ReplicationOptions) *ReplicationO
 // the workflow's own task queue with opts; the server holds the barrier's result until the passive confirms it, and a
 // confirmed result implies every earlier transition of the run is confirmed too.
 //
+// By default (opts.FailDispatchAfter == 0) the barrier simply waits — the workflow blocks here until the passive
+// confirms, however long that takes. With opts.FailDispatchAfter > 0 (opt-in) it gives up after that long.
+//
 // Returns nil once confirmed (or once the server fell back to async under ReplicationAsync — not distinguishable
-// here), *ReplicationUnavailableError if the server could not confirm under ReplicationFail, or the activity/
-// cancellation error otherwise. The outcome is recorded in history, so replay is deterministic.
+// here), *ReplicationUnavailableError if FailDispatchAfter elapsed without confirmation under ReplicationFail, or the
+// activity/cancellation error otherwise. The outcome is recorded in history, so replay is deterministic.
 //
 // What it does NOT cover: commands issued AFTER the barrier. To make a later side effect safe from failover
 // re-issue, set ActivityOptions.Replication on that activity (or use WithReplication).
 //
 // Requires a worker polling activities on the workflow's task queue (the default worker does; LocalActivityWorkerOnly
-// workers do not).
+// workers do not). With FailDispatchAfter > 0 a missing poller surfaces as an explained schedule-to-start error a
+// minute after FailDispatchAfter; in the default hold mode the barrier (deliberately) has no schedule-to-start bound,
+// so a missing poller looks like a long hold.
 //
 // Exposed as: [go.temporal.io/sdk/workflow.AwaitReplicated]
 func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
@@ -392,13 +438,19 @@ func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 		return err
 	}
 	stc := opts.Timeout + time.Minute
+	// Schedule-to-start guard (no activity poller on the task queue -> explained error instead of a silent hang).
+	// Held time counts toward schedule-to-start, so the guard can only be applied when the caller opted in to
+	// fail-fast: then the server fails the barrier at FailDispatchAfter and the guard fires a minute later only if
+	// nobody polls activities. In the default HOLD mode the barrier must be allowed to wait for confirmation as long
+	// as it takes, so no schedule-to-start bound is set (the no-poller case then waits too — see the doc above).
+	var sts time.Duration
+	if opts.FailDispatchAfter > 0 {
+		sts = opts.FailDispatchAfter + time.Minute
+	}
 	actCtx := WithActivityOptions(ctx, ActivityOptions{
-		TaskQueue:           "", // workflow's own task queue
-		StartToCloseTimeout: stc,
-		// The server releases or fails the barrier by its deadline (opts.Timeout), so a barrier still not picked up a
-		// minute later means no activity worker polls this task queue (e.g. only LocalActivityWorkerOnly workers).
-		// Without this the workflow would hang silently.
-		ScheduleToStartTimeout: stc,
+		TaskQueue:              "", // workflow's own task queue
+		StartToCloseTimeout:    stc,
+		ScheduleToStartTimeout: sts,
 		Replication:            &opts,
 		Summary:                "await replicated",
 	})

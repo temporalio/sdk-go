@@ -40,7 +40,7 @@ func TestGetChildWorkflowOptions(t *testing.T) {
 		StaticSummary:     "child workflow summary",
 		StaticDetails:     "child workflow details",
 		Priority:          newPriority(),
-		Replication:       &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second},
+		Replication:       &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second, FailDispatchAfter: time.Minute},
 	}
 
 	// Require test options to have non-zero value for each field. This ensures that we update tests (and the
@@ -64,7 +64,7 @@ func TestGetActivityOptions(t *testing.T) {
 		VersioningIntent:       VersioningIntentDefault,
 		Summary:                "activity summary",
 		Priority:               newPriority(),
-		Replication:            &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second},
+		Replication:            &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second, FailDispatchAfter: time.Minute},
 	}
 
 	assertNonZero(t, opts)
@@ -77,7 +77,7 @@ func TestGetLocalActivityOptions(t *testing.T) {
 		StartToCloseTimeout:    time.Hour,
 		RetryPolicy:            newTestRetryPolicy(),
 		Summary:                "local activity summary",
-		Replication:            &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second},
+		Replication:            &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second, FailDispatchAfter: time.Minute},
 	}
 
 	assertNonZero(t, opts)
