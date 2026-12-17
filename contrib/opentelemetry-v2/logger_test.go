@@ -3,14 +3,19 @@ package opentelemetry
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
 	sdkactivity "go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/workflow"
 )
@@ -116,4 +121,103 @@ func (s *loggerTestSuite) TestGetLoggerTraceFields() {
 		sdkSpan := s.requireSpanNamed(spans, "RunWorkflow:customSpanLoggerWorkflow")
 		s.Require().NotContains(line, sdkSpan.SpanContext().SpanID().String())
 	})
+}
+
+type logRecorder struct {
+	mu      sync.Mutex
+	records []sdklog.Record
+}
+
+func (r *logRecorder) Enabled(context.Context, sdklog.EnabledParameters) bool { return true }
+
+func (r *logRecorder) OnEmit(_ context.Context, record *sdklog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, record.Clone())
+	return nil
+}
+
+func (r *logRecorder) Shutdown(context.Context) error   { return nil }
+func (r *logRecorder) ForceFlush(context.Context) error { return nil }
+
+func (r *logRecorder) Records() []sdklog.Record {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]sdklog.Record(nil), r.records...)
+}
+
+func (s *loggerTestSuite) newOTelLogger() (*temporalLogger, *logRecorder) {
+	s.T().Helper()
+	recorder := &logRecorder{}
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(recorder))
+	s.T().Cleanup(func() { s.Require().NoError(provider.Shutdown(context.Background())) })
+	return newTemporalLogger(LoggerOptions{Logger: provider.Logger("test")}), recorder
+}
+
+func recordAttributes(record sdklog.Record) map[string]attribute.Value {
+	attrs := map[string]attribute.Value{}
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
+		return true
+	})
+	return attrs
+}
+
+func (s *loggerTestSuite) TestOTelLoggerEmitsRecords() {
+	logger, recorder := s.newOTelLogger()
+
+	logger.With("WorkflowID", "wf-1").Info("hello", "Attempt", 2, "Done", true)
+	logger.Debug("debug")
+	logger.Warn("warn")
+	logger.Error("error")
+	logger.Info("odd", "lonely")
+
+	records := recorder.Records()
+	s.Require().Len(records, 5)
+
+	s.Require().Equal("hello", records[0].Body().AsString())
+	s.Require().Equal(otellog.SeverityInfo, records[0].Severity())
+	s.Require().Equal("INFO", records[0].SeverityText())
+	s.Require().Equal(map[string]attribute.Value{
+		"WorkflowID": attribute.StringValue("wf-1"),
+		"Attempt":    attribute.IntValue(2),
+		"Done":       attribute.BoolValue(true),
+	}, recordAttributes(records[0]))
+	s.Require().False(records[0].TraceID().IsValid())
+
+	s.Require().Equal(otellog.SeverityDebug, records[1].Severity())
+	s.Require().Equal(otellog.SeverityWarn, records[2].Severity())
+	s.Require().Equal(otellog.SeverityError, records[3].Severity())
+	s.Require().Equal(map[string]attribute.Value{
+		"!BADKEY": attribute.StringValue("lonely"),
+	}, recordAttributes(records[4]))
+}
+
+func (s *loggerTestSuite) TestOTelLoggerUsesSpanFromGetLogger() {
+	logger, recorder := s.newOTelLogger()
+	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID: trace.TraceID{1},
+		SpanID:  trace.SpanID{2},
+	})
+	span := &tracerSpan{Span: trace.SpanFromContext(trace.ContextWithSpanContext(context.Background(), spanContext))}
+
+	(&interceptorTracerBase{}).GetLogger(logger, span).Info("in span")
+
+	records := recorder.Records()
+	s.Require().Len(records, 1)
+	s.Require().Equal(spanContext.TraceID(), records[0].TraceID())
+	s.Require().Equal(spanContext.SpanID(), records[0].SpanID())
+	s.Require().Empty(recordAttributes(records[0]), "trace keyvals should not be duplicated as attributes")
+}
+
+func (s *loggerTestSuite) TestPluginLoggerOptionsReplaceClientLogger() {
+	s.newSpanRecorder()
+	logger, _ := s.newOTelLogger()
+	plugin, err := NewPlugin(PluginOptions{LoggerOptions: &LoggerOptions{Logger: logger.logger}})
+	s.Require().NoError(err)
+
+	options := client.Options{Logger: ilog.NewMemoryLogger()}
+	s.Require().NoError(plugin.ConfigureClient(context.Background(), client.PluginConfigureClientOptions{ClientOptions: &options}))
+	s.Require().IsType(&temporalLogger{}, options.Logger)
+	s.Require().Nil(options.MetricsHandler)
 }

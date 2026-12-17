@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/interceptor/tracing"
+	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 )
 
@@ -30,6 +31,12 @@ type PluginOptions struct {
 
 	// MetricsHandlerOptions replaces the client's metrics handler when set.
 	MetricsHandlerOptions *MetricsHandlerOptions
+
+	// LoggerOptions replaces the client's logger with one that emits
+	// OpenTelemetry log records when set. Workflow log records are not emitted
+	// during replay, and records logged within a span carry its trace and span
+	// IDs.
+	LoggerOptions *LoggerOptions
 }
 
 // NewPlugin configures OpenTelemetry tracing for a client and workers.
@@ -46,10 +53,22 @@ func NewPlugin(options PluginOptions) (*temporal.SimplePlugin, error) {
 		WorkerInterceptors: []interceptor.WorkerInterceptor{workerInterceptor},
 	}
 
-	if options.MetricsHandlerOptions != nil {
-		handler := NewMetricsHandler(*options.MetricsHandlerOptions)
+	if options.MetricsHandlerOptions != nil || options.LoggerOptions != nil {
+		var handler client.MetricsHandler
+		if options.MetricsHandlerOptions != nil {
+			handler = NewMetricsHandler(*options.MetricsHandlerOptions)
+		}
+		var logger log.Logger
+		if options.LoggerOptions != nil {
+			logger = newTemporalLogger(*options.LoggerOptions)
+		}
 		simpleOptions.ConfigureClient = func(ctx context.Context, configureOptions client.PluginConfigureClientOptions) error {
-			configureOptions.ClientOptions.MetricsHandler = handler
+			if handler != nil {
+				configureOptions.ClientOptions.MetricsHandler = handler
+			}
+			if logger != nil {
+				configureOptions.ClientOptions.Logger = logger
+			}
 			return nil
 		}
 	}

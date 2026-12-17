@@ -84,6 +84,14 @@ start times accurate across retries and replays.
 Matches v1. Set `PluginOptions.MetricsHandlerOptions` to have the plugin install
 a metrics handler.
 
+## Logs
+
+Set `PluginOptions.LoggerOptions` to have the plugin replace the client's logger
+with one that emits OpenTelemetry log records. If `LoggerOptions.Logger` is not
+set, the logger comes from the global logger provider. Logs from
+`workflow.GetLogger` are not emitted again during replay. Records logged within a
+span carry its trace and span IDs.
+
 ## Tests
 
 Unit tests live in this module. Server-backed integration tests live in the

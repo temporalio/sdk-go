@@ -2,12 +2,16 @@ package opentelemetry_test
 
 import (
 	"context"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/log"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
@@ -112,4 +116,80 @@ func (s *loggerTestSuite) TestNexusHandlerLoggerTraceFields() {
 
 	s.requireLogSpan(logger, recorder.Ended(), "logging nexus handler",
 		"RunStartNexusOperationHandler:"+nexusLoggerServiceName+"/"+nexusLoggerOperationName)
+}
+
+type logRecorder struct {
+	mu      sync.Mutex
+	records []sdklog.Record
+}
+
+func (r *logRecorder) Enabled(context.Context, sdklog.EnabledParameters) bool { return true }
+
+func (r *logRecorder) OnEmit(_ context.Context, record *sdklog.Record) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, record.Clone())
+	return nil
+}
+
+func (r *logRecorder) Shutdown(context.Context) error   { return nil }
+func (r *logRecorder) ForceFlush(context.Context) error { return nil }
+
+func (r *logRecorder) withBody(body string) []sdklog.Record {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(r.records), func(record sdklog.Record) bool {
+		return record.Body().AsString() != body
+	})
+}
+
+func replayLoggerWorkflow(ctx workflow.Context) error {
+	workflow.GetLogger(ctx).Info("before signal")
+	workflow.GetSignalChannel(ctx, "proceed").Receive(ctx, nil)
+	workflow.GetLogger(ctx).Info("after signal")
+	return nil
+}
+
+func (s *loggerTestSuite) TestPluginLoggerSkipsReplayAndAddsTraceContext() {
+	spanRecorder := s.newSpanRecorder()
+	logRecorder := &logRecorder{}
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(logRecorder))
+	s.T().Cleanup(func() { s.Require().NoError(provider.Shutdown(context.Background())) })
+
+	plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{
+		TracerOptions: tracing.TracerOptions{AddTemporalSpans: true},
+		LoggerOptions: &temporalotel.LoggerOptions{Logger: provider.Logger("test")},
+	})
+	s.Require().NoError(err)
+	c := s.newDevServerClient(client.Options{Plugins: []client.Plugin{plugin}}, testsuite.DevServerOptions{})
+
+	taskQueue := "opentelemetry-v2-replay-logger"
+	w := worker.New(c, taskQueue, worker.Options{})
+	w.RegisterWorkflow(replayLoggerWorkflow)
+	s.Require().NoError(w.Start())
+	defer w.Stop()
+
+	ctx := context.Background()
+	run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        "otel-replay-logger",
+		TaskQueue: taskQueue,
+	}, replayLoggerWorkflow)
+	s.Require().NoError(err)
+
+	// The suite disables the sticky cache, so the task that handles the signal
+	// replays the workflow from the start and runs the first log call again.
+	s.Require().Eventually(func() bool {
+		return len(logRecorder.withBody("before signal")) > 0
+	}, 10*time.Second, 50*time.Millisecond)
+	s.Require().NoError(c.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "proceed", nil))
+	s.Require().NoError(run.Get(ctx, nil))
+
+	s.Require().Len(logRecorder.withBody("before signal"), 1)
+	s.Require().Len(logRecorder.withBody("after signal"), 1)
+
+	record := logRecorder.withBody("before signal")[0]
+	s.Require().Equal(log.SeverityInfo, record.Severity())
+	span := s.requireSpanNamed(spanRecorder.Ended(), "RunWorkflow:replayLoggerWorkflow")
+	s.Require().Equal(span.SpanContext().TraceID(), record.TraceID())
+	s.Require().Equal(span.SpanContext().SpanID(), record.SpanID())
 }
