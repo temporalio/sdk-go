@@ -3,6 +3,8 @@ package internal
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -292,8 +294,17 @@ func (hw *sharedNamespaceWorker) sendHeartbeats() error {
 
 const maxWorkerCommandSlots = 5
 
-func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
-	slots := semaphore.NewWeighted(maxWorkerCommandSlots)
+func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {  
+	workerMetrics := metrics.NopHandler
+	if strings.EqualFold(os.Getenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS"), "true") {
+		workerMetrics = hw.metricsHandler.
+			WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue)).
+			WithTags(metrics.WorkerTags("NexusWorker"))
+	}
+	workerMetrics.Counter(metrics.WorkerStartCounter).Inc(1)
+	workerMetrics.Counter(metrics.PollerStartCounter).Inc(1)
+	numPollers := newNumPollerMetric(workerMetrics, metrics.PollerTypeNexusTask)
+
 	pollerRunner := newAutoscalingTaskPollerRunner(
 		newPollerAutoscaler(pollerAutoscalerOptions{
 			initialPollerCount: 1,
@@ -306,6 +317,8 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 	defer commandWG.Wait()
 	hw.workerCommandsRunning.Store(true)
 	defer hw.workerCommandsRunning.Store(false)
+  
+  slots := semaphore.NewWeighted(maxWorkerCommandSlots)
 
 	for {
 		if err := slots.Acquire(hw.workerCtx, 1); err != nil {
@@ -326,11 +339,13 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 				admission.release()
 				return
 			}
+			numPollers.increment()
 			task, err := hw.pollWorkerCommand(pollCtx, admission.groupLease)
+			numPollers.decrement()
 			if err != nil {
 				defer admission.finish()
 				if hw.workerCtx.Err() == nil {
-					hw.logger.Warn("Failed polling worker command task", "Error", err)
+					hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 				}
 				timer := time.NewTimer(time.Second)
 				defer timer.Stop()
@@ -347,8 +362,8 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 				return
 			}
 
-			if err := hw.handleWorkerCommandTask(task); err != nil {
-				hw.logger.Warn("Failed handling worker command task", "Error", err)
+			if err := hw.handleWorkerCommandTask(task, workerMetrics); err != nil {
+				hw.logger.Warn("Failed handling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 			}
 		})
 	}
@@ -382,11 +397,11 @@ func (hw *sharedNamespaceWorker) pollWorkerCommandTask(
 	ctx context.Context,
 	pollerGroupID string,
 ) (*workflowservice.PollNexusTaskQueueResponse, error) {
-	rpcMetricsHandler := hw.metricsHandler.WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue))
 	grpcCtx, cancel := newGRPCContext(
 		ctx,
 		hw.client.rpcTimeout,
-		grpcMetricsHandler(rpcMetricsHandler),
+		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		grpcLongPoll(true),
 		grpcTimeout(pollTaskServiceTimeOut),
 		defaultGrpcRetryParameters(ctx),
@@ -409,7 +424,8 @@ func (hw *sharedNamespaceWorker) pollWorkerCommandTask(
 	})
 }
 
-func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.PollNexusTaskQueueResponse) error {
+func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.PollNexusTaskQueueResponse, workerMetrics metrics.Handler) error {
+	executionStart := time.Now()
 	req := task.GetRequest()
 	startOp := req.GetStartOperation()
 	if startOp == nil {
@@ -440,6 +456,8 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	}
 
 	responsePayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsResponse{Results: results})
+	workerMetrics.WithTags(metrics.NexusTags(startOp.GetService(), startOp.GetOperation(), hw.workerControlTaskQueue)).
+		Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStart))
 	if err != nil {
 		return fmt.Errorf("encode ExecuteCommandsResponse: %w", err)
 	}
@@ -448,6 +466,7 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 		context.Background(),
 		hw.client.rpcTimeout,
 		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		defaultGrpcRetryParameters(context.Background()),
 	)
 	defer cancel()
