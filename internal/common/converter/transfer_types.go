@@ -113,18 +113,18 @@ func (tc *transferTypeConverterImpl[ModelType, TransferType]) fromTransferType(t
 
 type SystemNexusContext struct {
 	DataConverter          DataConverter
-	DecodeContexts         map[string]DataConverter
+	SourceDataConverter    DataConverter
 	resolveTransferContext func(any) (*SystemNexusContext, error)
 }
 
-// WithDecodeContext scopes a generated field decoder to a named converter.
-func (cfg *SystemNexusContext) WithDecodeContext(name string) *SystemNexusContext {
-	dc := cfg.DecodeContexts[name]
-	if dc == nil {
+// WithSourceDecodeContext uses the converter for the operation that produced the outcome.
+// Legacy handlers use the receiving converter for the entire notification.
+func (cfg *SystemNexusContext) WithSourceDecodeContext() *SystemNexusContext {
+	if cfg.SourceDataConverter == nil {
 		return cfg
 	}
 	scoped := *cfg
-	scoped.DataConverter = dc
+	scoped.DataConverter = cfg.SourceDataConverter
 	return &scoped
 }
 

@@ -10,11 +10,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const (
-	callbackSourceOperationContext    = "source-operation"
-	callbackReceivingOperationContext = "receiving-operation"
-)
-
 type callbackReferenceContextKey struct{}
 
 type callbackReferenceContexts map[proto.Message]converter.NexusSerializationContext
@@ -23,7 +18,6 @@ type callbackReferenceContexts map[proto.Message]converter.NexusSerializationCon
 // reference decoder fetches the payloads that NexGen will deserialize.
 type nexusCallbackReferenceVisitor struct {
 	*compositePayloadVisitor
-	receiving converter.NexusSerializationContext
 }
 
 func (v *nexusCallbackReferenceVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
@@ -33,13 +27,8 @@ func (v *nexusCallbackReferenceVisitor) ContextHook(ctx context.Context, msg pro
 			return nil, err
 		}
 		fields := make(callbackReferenceContexts)
-		systemnexus_onCompleteRequestVisitDecodeContextFields(notification, func(role string, field proto.Message) {
-			switch role {
-			case callbackSourceOperationContext:
-				fields[field] = source
-			case callbackReceivingOperationContext:
-				fields[field] = v.receiving
-			}
+		systemnexus_onCompleteRequestVisitSourcePayloadFields(notification, func(field proto.Message) {
+			fields[field] = source
 		})
 		ctx = context.WithValue(ctx, callbackReferenceContextKey{}, fields)
 	}

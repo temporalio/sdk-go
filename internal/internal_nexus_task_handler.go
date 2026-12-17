@@ -732,11 +732,8 @@ func callbackNotificationContext(base, receiving converter.DataConverter, notifi
 		return nil, err
 	}
 	return &commonconverter.SystemNexusContext{
-		DataConverter: receiving,
-		DecodeContexts: map[string]converter.DataConverter{
-			callbackSourceOperationContext:    converter.WithDataConverterSerializationContext(base, source),
-			callbackReceivingOperationContext: receiving,
-		},
+		DataConverter:       receiving,
+		SourceDataConverter: converter.WithDataConverterSerializationContext(base, source),
 	}, nil
 }
 

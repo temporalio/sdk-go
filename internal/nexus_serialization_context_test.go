@@ -1542,8 +1542,7 @@ func TestNexusWorkerCallbackNotificationCompletionSource(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, dc, got.DataConverter)
-			require.Equal(t, dc, got.DecodeContexts[callbackSourceOperationContext])
-			require.Equal(t, dc, got.DecodeContexts[callbackReceivingOperationContext])
+			require.Equal(t, dc, got.SourceDataConverter)
 		})
 	}
 }
@@ -1594,7 +1593,6 @@ func TestNexusWorkerCallbackReferenceDecodeContexts(t *testing.T) {
 				compositePayloadVisitor: &compositePayloadVisitor{visitors: []PayloadVisitor{
 					extstore.NewReferenceOnlyDecodingVisitor(newReferenceCodecProvider(dc)),
 				}},
-				receiving: receiving,
 			}
 
 			poll := &workflowservice.PollNexusTaskQueueResponse{
@@ -1602,7 +1600,7 @@ func TestNexusWorkerCallbackReferenceDecodeContexts(t *testing.T) {
 					Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{Payload: payload}},
 				},
 			}
-			require.NoError(t, visitProtoPayloads(t.Context(), visitor, poll, 0))
+			require.NoError(t, visitProtoPayloads(withReferenceSerializationContext(t.Context(), receiving), visitor, poll, 0))
 			require.Equal(t, []converter.SerializationContext{receiving, source}, decoded)
 		})
 	}
