@@ -8,6 +8,7 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -394,8 +395,12 @@ func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 	actCtx := WithActivityOptions(ctx, ActivityOptions{
 		TaskQueue:           "", // workflow's own task queue
 		StartToCloseTimeout: stc,
-		Replication:         &opts,
-		Summary:             "await replicated",
+		// The server releases or fails the barrier by its deadline (opts.Timeout), so a barrier still not picked up a
+		// minute later means no activity worker polls this task queue (e.g. only LocalActivityWorkerOnly workers).
+		// Without this the workflow would hang silently.
+		ScheduleToStartTimeout: stc,
+		Replication:            &opts,
+		Summary:                "await replicated",
 	})
 	err := ExecuteActivity(actCtx, ReplicationBarrierActivityName).Get(ctx, nil)
 	if err == nil {
@@ -404,6 +409,12 @@ func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 	var appErr *ApplicationError
 	if errors.As(err, &appErr) && appErr.Type() == ReplicationUnavailableFailureType {
 		return &ReplicationUnavailableError{msg: "ReplicationUnavailable: replication barrier not confirmed: " + appErr.Error(), cause: err}
+	}
+	var toErr *TimeoutError
+	if errors.As(err, &toErr) && toErr.TimeoutType() == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START {
+		return fmt.Errorf("AwaitReplicated: the replication barrier activity (%s) was never picked up: it runs on the "+
+			"workflow's own task queue and needs a worker polling activities there (LocalActivityWorkerOnly workers "+
+			"do not): %w", ReplicationBarrierActivityName, err)
 	}
 	return err
 }

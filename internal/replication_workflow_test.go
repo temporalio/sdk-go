@@ -208,6 +208,8 @@ func TestAwaitReplicated_FirstTaskSchedulesBarrierActivity(t *testing.T) {
 	require.Equal(t, &ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: 2 * time.Second}, decodeCmdReplication(t, a.Header))
 	require.False(t, a.RequestEagerExecution)
 	require.NotNil(t, a.StartToCloseTimeout)
+	require.NotNil(t, a.ScheduleToStartTimeout, "no poller on the task queue must not hang the workflow silently")
+	require.Equal(t, 2*time.Second+time.Minute, a.ScheduleToStartTimeout.AsDuration())
 }
 
 func barrierHistory(result *historypb.HistoryEvent) []*historypb.HistoryEvent {
@@ -282,6 +284,27 @@ func TestAwaitReplicated_OtherFailuresPassThrough(t *testing.T) {
 	require.Equal(t, enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, resp.Commands[0].GetCommandType())
 	var f *failurepb.Failure = resp.Commands[0].GetFailWorkflowExecutionCommandAttributes().Failure
 	require.Contains(t, f.GetMessage()+f.GetCause().GetMessage(), "boom")
+}
+
+// Found by the e2e suite against real clusters: with only LocalActivityWorkerOnly workers on the task queue the barrier
+// was never dispatched and the workflow hung silently. A schedule-to-start timeout now surfaces as an explained error.
+func TestAwaitReplicated_ScheduleToStartTimeoutIsExplained(t *testing.T) {
+	failure := GetDefaultFailureConverter().ErrorToFailure(NewTimeoutError("activity schedule-to-start timeout",
+		enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START, nil))
+	ev := barrierHistory(&historypb.HistoryEvent{
+		EventId:   7,
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+		Attributes: &historypb.HistoryEvent_ActivityTaskTimedOutEventAttributes{ActivityTaskTimedOutEventAttributes: &historypb.ActivityTaskTimedOutEventAttributes{
+			ScheduledEventId: 5, StartedEventId: 6, Failure: failure, RetryState: enumspb.RETRY_STATE_TIMEOUT,
+		}},
+	})
+	resp, err := processTask(t, "AwaitWf", awaitThenShipWf, ev, 3)
+	require.NoError(t, err, "deterministic replay")
+	require.Len(t, resp.Commands, 1)
+	require.Equal(t, enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, resp.Commands[0].GetCommandType())
+	f := resp.Commands[0].GetFailWorkflowExecutionCommandAttributes().Failure
+	require.Contains(t, f.GetMessage(), "was never picked up")
+	require.Contains(t, f.GetMessage(), "LocalActivityWorkerOnly")
 }
 
 // ---------------------------------------------------------------- local activities
