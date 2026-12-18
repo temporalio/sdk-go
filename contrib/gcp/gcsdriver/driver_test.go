@@ -384,7 +384,8 @@ func TestRetrieve_HashVerificationFailure(t *testing.T) {
 	}
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
-	assert.ErrorContains(t, err, "integrity check failed [bucket=test-bucket, object_name=")
+	require.ErrorContains(t, err, "integrity check failed [bucket=test-bucket, object_name=")
+	assert.NotContains(t, err.Error(), sha256Hex([]byte("corrupted")))
 }
 
 func TestRetrieve_UnsupportedHashAlgorithm(t *testing.T) {

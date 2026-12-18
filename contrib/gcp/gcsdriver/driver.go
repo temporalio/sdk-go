@@ -212,10 +212,10 @@ func (d *gcsStorageDriver) Retrieve(
 				if !ok {
 					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
 				}
-				if actualHash := sha256Hex(data); actualHash != expectedHash {
+				if sha256Hex(data) != expectedHash {
 					return fmt.Errorf(
-						"integrity check failed [bucket=%s, object_name=%s]: expected hash %s, got %s",
-						bucket, name, expectedHash, actualHash,
+						"integrity check failed [bucket=%s, object_name=%s]: retrieved object does not match the hash in its claim",
+						bucket, name,
 					)
 				}
 
