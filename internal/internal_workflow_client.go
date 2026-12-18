@@ -75,8 +75,11 @@ type (
 		excludeInternalFromRetry *atomic.Bool
 		capabilities             *workflowservice.GetSystemInfoResponse_Capabilities
 		capabilitiesLock         sync.RWMutex
-		eagerDispatcher          *eagerWorkflowDispatcher
-		getSystemInfoTimeout     time.Duration
+		// syncReplicationCapable: the server advertised sync replication (SURF-C-SDK1; prototype: the
+		// GetSystemInfo response header replicationCapabilityHeader). Guarded by capabilitiesLock.
+		syncReplicationCapable bool
+		eagerDispatcher        *eagerWorkflowDispatcher
+		getSystemInfoTimeout   time.Duration
 
 		// The pointer value is shared across multiple clients. If non-nil, only
 		// access/mutate atomically.
@@ -1157,6 +1160,13 @@ func (wc *WorkflowClient) UpdateWorkflowExecutionOptions(ctx context.Context, re
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return WorkflowExecutionOptions{}, err
 	}
+	if err := validateReplicationOptions(request.Replication); err != nil {
+		return WorkflowExecutionOptions{}, err
+	}
+	if err := wc.checkSyncReplicationSupported(ctx, request.Replication); err != nil {
+		return WorkflowExecutionOptions{}, err
+	}
+	ctx = withReplicatedRPC(ctx, request.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
@@ -1377,7 +1387,9 @@ func (wc *WorkflowClient) loadCapabilities(ctx context.Context) (*workflowservic
 	// Fetch the capabilities
 	grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(wc.getSystemInfoTimeout))
 	defer cancel()
-	resp, err := wc.workflowService.GetSystemInfo(grpcCtx, &workflowservice.GetSystemInfoRequest{})
+	capSink := &replicationCapabilitySink{}
+	resp, err := wc.workflowService.GetSystemInfo(context.WithValue(grpcCtx, replicationCapabilitySinkKey{}, capSink),
+		&workflowservice.GetSystemInfoRequest{})
 	// We ignore unimplemented
 	if _, isUnimplemented := err.(*serviceerror.Unimplemented); err != nil && !isUnimplemented {
 		return nil, fmt.Errorf("failed reaching server: %w", err)
@@ -1392,6 +1404,7 @@ func (wc *WorkflowClient) loadCapabilities(ctx context.Context) (*workflowservic
 	// accept last-success-wins.
 	wc.capabilitiesLock.Lock()
 	wc.capabilities = capabilities
+	wc.syncReplicationCapable = capSink.capable
 	// Also set whether we exclude internal from retry
 	wc.excludeInternalFromRetry.Store(capabilities.InternalErrorDifferentiation)
 	wc.capabilitiesLock.Unlock()
@@ -1823,6 +1836,9 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 	}
 	var replTracker *replicationCallTracker
 	var callOpts []grpc.CallOption
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Options.Replication); err != nil {
+		return nil, err // fail closed (SURF-C-SDK1)
+	}
 	if in.Options.Replication != nil {
 		replTracker = &replicationCallTracker{}
 		callOpts = replTracker.callOptions()
@@ -1924,6 +1940,11 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler)
 	}
 	var replTracker *replicationCallTracker
+	for _, o := range []*ReplicationOptions{startOp.input.Options.Replication, in.UpdateOptions.Replication} {
+		if err := w.client.checkSyncReplicationSupported(ctx, o); err != nil {
+			return nil, err // fail closed (SURF-C-SDK1)
+		}
+	}
 	if startOp.input.Options.Replication != nil || in.UpdateOptions.Replication != nil {
 		replTracker = &replicationCallTracker{}
 	}
@@ -2143,6 +2164,9 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 	sgCtxOpts := []func(builder *grpcContextBuilder){defaultGrpcRetryParameters(ctx)}
 	var replTracker *replicationCallTracker
 	var callOpts []grpc.CallOption
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Replication); err != nil {
+		return err // fail closed (SURF-C-SDK1)
+	}
 	if in.Replication != nil {
 		if request.Header, err = withReplicationHeader(request.Header, in.Replication); err != nil {
 			return err
@@ -2247,6 +2271,9 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 	sgCtxOpts := []func(builder *grpcContextBuilder){defaultGrpcRetryParameters(ctx)}
 	var replTracker *replicationCallTracker
 	var callOpts []grpc.CallOption
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Options.Replication); err != nil {
+		return nil, err // fail closed (SURF-C-SDK1)
+	}
 	if in.Options.Replication != nil {
 		replTracker = &replicationCallTracker{}
 		callOpts = replTracker.callOptions()
@@ -2298,6 +2325,13 @@ func (w *workflowClientInterceptor) CancelWorkflow(ctx context.Context, in *Clie
 		},
 		Identity: w.client.identity,
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return err
+	}
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Replication); err != nil {
+		return err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	_, err := w.client.workflowService.RequestCancelWorkflowExecution(grpcCtx, request)
@@ -2320,6 +2354,13 @@ func (w *workflowClientInterceptor) TerminateWorkflow(ctx context.Context, in *C
 		Identity: w.client.identity,
 		Details:  datailsPayload,
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return err
+	}
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Replication); err != nil {
+		return err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
@@ -2339,6 +2380,13 @@ func (w *workflowClientInterceptor) DescribeWorkflow(
 			RunId:      in.RunID,
 		},
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return nil, err
+	}
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Replication); err != nil {
+		return nil, err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
@@ -2462,6 +2510,9 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		return nil, err
 	}
 
+	if err := w.client.checkSyncReplicationSupported(ctx, in.Replication); err != nil {
+		return nil, err // fail closed (SURF-C-SDK1)
+	}
 	var replTracker *replicationCallTracker
 	for {
 		var err error

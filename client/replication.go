@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 
+	"go.temporal.io/api/workflowservice/v1"
+
 	"go.temporal.io/sdk/internal"
 )
 
@@ -65,4 +67,68 @@ func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWor
 // NOTE: Experimental
 func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
 	return internal.GetUpdateReplicationStatus(handle)
+}
+
+// CancelWorkflowOptions are the arguments of CancelWorkflowWithReplication.
+type CancelWorkflowOptions = internal.CancelWorkflowOptions
+
+// TerminateWorkflowOptions are the arguments of TerminateWorkflowWithReplication.
+type TerminateWorkflowOptions = internal.TerminateWorkflowOptions
+
+// DescribeWorkflowOptions are the arguments of DescribeWorkflowWithReplication.
+type DescribeWorkflowOptions = internal.DescribeWorkflowOptions
+
+// ResetWorkflowExecutionOptions are the arguments of ResetWorkflowExecutionWithReplication.
+type ResetWorkflowExecutionOptions = internal.ResetWorkflowExecutionOptions
+
+// CompleteActivityOptions are the arguments of CompleteActivityWithReplication.
+type CompleteActivityOptions = internal.CompleteActivityOptions
+
+// CancelWorkflowWithReplication requests cancellation and reports the replication status of the cancel request.
+// Errors: *temporal.ReplicationUnavailableError (not applied) and *temporal.ReplicationUnconfirmedError (committed,
+// outcome unknown; retrying is safe, a cancel request is idempotent).
+//
+// NOTE: Experimental.
+func CancelWorkflowWithReplication(ctx context.Context, c Client, opts CancelWorkflowOptions) (ReplicationStatus, error) {
+	return internal.CancelWorkflowWithReplication(ctx, c, opts)
+}
+
+// TerminateWorkflowWithReplication terminates a workflow and reports the replication status of the termination.
+// Retrying after *temporal.ReplicationUnconfirmedError is safe: terminating an already terminated run succeeds.
+//
+// NOTE: Experimental.
+func TerminateWorkflowWithReplication(ctx context.Context, c Client, opts TerminateWorkflowOptions) (ReplicationStatus, error) {
+	return internal.TerminateWorkflowWithReplication(ctx, c, opts)
+}
+
+// DescribeWorkflowWithReplication is a replication-consistent DescribeWorkflow: with ReplicationConfirmed everything
+// the description reflects is on both clusters.
+//
+// NOTE: Experimental.
+func DescribeWorkflowWithReplication(ctx context.Context, c Client, opts DescribeWorkflowOptions) (*WorkflowExecutionDescription, ReplicationStatus, error) {
+	return internal.DescribeWorkflowWithReplication(ctx, c, opts)
+}
+
+// ResetWorkflowExecutionWithReplication resets a workflow and reports the replication status of the reset. Retry
+// with the same Request.RequestId after *temporal.ReplicationUnconfirmedError.
+//
+// NOTE: Experimental.
+func ResetWorkflowExecutionWithReplication(ctx context.Context, c Client, opts ResetWorkflowExecutionOptions) (*workflowservice.ResetWorkflowExecutionResponse, ReplicationStatus, error) {
+	return internal.ResetWorkflowExecutionWithReplication(ctx, c, opts)
+}
+
+// UpdateWorkflowExecutionOptionsWithReplication is UpdateWorkflowExecutionOptions that also reports the replication
+// status of request.Replication.
+//
+// NOTE: Experimental.
+func UpdateWorkflowExecutionOptionsWithReplication(ctx context.Context, c Client, request UpdateWorkflowExecutionOptionsRequest) (WorkflowExecutionOptions, ReplicationStatus, error) {
+	return internal.UpdateWorkflowExecutionOptionsWithReplication(ctx, c, request)
+}
+
+// CompleteActivityWithReplication completes an activity (by task token or by ID) and reports the replication status
+// of its result.
+//
+// NOTE: Experimental.
+func CompleteActivityWithReplication(ctx context.Context, c Client, opts CompleteActivityOptions) (ReplicationStatus, error) {
+	return internal.CompleteActivityWithReplication(ctx, c, opts)
 }

@@ -624,6 +624,15 @@ func convertToPBScheduleAction(
 		if err != nil {
 			return nil, err
 		}
+		if action.Replication != nil {
+			// Each scheduled run is a sync start (the scheduler passes the action header to its starts).
+			if err := client.checkSyncReplicationSupported(ctx, action.Replication); err != nil {
+				return nil, err
+			}
+			if header, err = withReplicationHeader(header, action.Replication); err != nil {
+				return nil, err
+			}
+		}
 
 		userMetadata, err := buildUserMetadata(action.StaticSummary, action.StaticDetails, dataConverter)
 		if err != nil {
@@ -722,6 +731,8 @@ func convertFromPBScheduleAction(
 			VersioningOverride:       versioningOverrideFromProto(workflow.VersioningOverride),
 			StaticSummary:            *convertedSummary,
 			StaticDetails:            *convertedDetails,
+			// Round-trips through Describe -> Update, so an update keeps the action's replication.
+			Replication: scheduleActionReplication(workflow.GetHeader()),
 		}, nil
 	default:
 		// TODO maybe just panic instead?
@@ -887,4 +898,12 @@ func encodeScheduleWorkflowMemo(dc converter.DataConverter, input map[string]int
 		}
 	}
 	return &commonpb.Memo{Fields: memo}, nil
+}
+
+func scheduleActionReplication(h *commonpb.Header) *ReplicationOptions {
+	opts, err := decodeReplicationHeader(h)
+	if err != nil {
+		return nil
+	}
+	return opts
 }

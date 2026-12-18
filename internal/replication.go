@@ -528,7 +528,31 @@ var ErrAwaitReplicatedAsync = errors.New("AwaitReplicated: ReplicationAsync is n
 	"with FailDispatchAfter")
 
 // replicationBarrierActivity is the no-op body of the AwaitReplicated barrier.
-func replicationBarrierActivity(context.Context) error { return nil }
+func replicationBarrierActivity(ctx context.Context) error {
+	// Fail closed (SURF-C-SDK1): a server with sync replication fails a FAIL-mode barrier itself when replication does
+	// not apply, so the barrier is never dispatched. Reaching a worker connected to a server WITHOUT the capability
+	// means the server ignored the option: nothing was confirmed, so a FAIL-mode barrier must not return nil.
+	if ctx.Value(activityInterceptorContextKey) == nil {
+		return nil // not running inside an activity (unit tests)
+	}
+	wc, ok := GetClient(ctx).(*WorkflowClient)
+	if !ok || wc == nil {
+		return nil
+	}
+	wc.capabilitiesLock.RLock()
+	loaded, capable := wc.capabilities != nil, wc.syncReplicationCapable
+	wc.capabilitiesLock.RUnlock()
+	if !loaded || capable {
+		return nil
+	}
+	if opts, err := decodeReplicationHeader(&commonpb.Header{Fields: Header(ctx)}); err == nil && opts != nil &&
+		opts.OnUnavailable == ReplicationAsync {
+		return nil
+	}
+	return NewApplicationErrorWithOptions(replicationUnavailablePrefix+" NOT_ENABLED: the server does not support "+
+		"synchronous replication (capability absent); the barrier was not confirmed",
+		ReplicationUnavailableFailureType, ApplicationErrorOptions{NonRetryable: true})
+}
 
 // registerReplicationBarrierActivity installs the barrier activity. The name uses the reserved "__temporal_" prefix,
 // which the public registration path refuses, so it is inserted directly (idempotent).

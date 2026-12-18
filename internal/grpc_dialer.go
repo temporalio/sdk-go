@@ -131,6 +131,9 @@ func requiredInterceptors(
 	excludeInternalFromRetry *atomic.Bool,
 ) []grpc.UnaryClientInterceptor {
 	interceptors := []grpc.UnaryClientInterceptor{
+		// Sync replication of header-less client operations (WithReplication); outermost so it sees the
+		// final result of the retry loop.
+		replicationClientInterceptor,
 		errorInterceptor,
 		// Report aggregated metrics for the call, this is done outside of the retry loop.
 		metrics.NewGRPCInterceptor(clientOptions.MetricsHandler, "", clientOptions.DisableErrorCodeMetricTags),
@@ -141,6 +144,8 @@ func requiredInterceptors(
 		grpc_retry.UnaryClientInterceptor(),
 		// Prevents retrying grpc message too large errors, while allowing retries of other resource exhausted errors.
 		retry.GrpcMessageTooLargeErrorInterceptor,
+		// Records per-attempt replication outcomes (WithReplication).
+		replicationAttemptInterceptor,
 		// Report metrics for every call made to the server.
 		metrics.NewGRPCInterceptor(clientOptions.MetricsHandler, attemptSuffix, clientOptions.DisableErrorCodeMetricTags),
 	}

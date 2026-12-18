@@ -120,7 +120,7 @@ func newGRPCContext(ctx context.Context, options ...func(builder *grpcContextBui
 
 	builder := &grpcContextBuilder{
 		ParentContext: ctx,
-		Timeout:       rpcTimeout,
+		Timeout:       replicatedClientRPCTimeout(ctx, rpcTimeout),
 		Headers: metadata.New(map[string]string{
 			clientNameHeaderName:              clientNameHeaderValue,
 			clientVersionHeaderName:           SDKVersion,
