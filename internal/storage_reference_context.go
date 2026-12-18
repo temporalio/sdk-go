@@ -10,6 +10,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/proxy"
 	"go.temporal.io/api/workflowservice/v1"
@@ -25,11 +26,13 @@ import (
 // table lives as long as the cached run. It is only used while the run's workflow
 // context is locked, or before the context is shared.
 type workflowReferenceContexts struct {
-	namespace          string
-	workflowID         string
-	workflowType       string
-	taskQueue          string
-	byScheduledEventID map[int64]*scheduledReferenceContext
+	namespace    string
+	workflowID   string
+	workflowType string
+	taskQueue    string
+	// propagatedNexusContext is set when a Nexus operation handler started the run.
+	propagatedNexusContext *nexuspb.PropagatedSerializationContext
+	byScheduledEventID     map[int64]*scheduledReferenceContext
 }
 
 type scheduledReferenceContext struct {
@@ -92,7 +95,15 @@ func (c *workflowReferenceContexts) resultContext(resultEvent *historypb.History
 func (c *workflowReferenceContexts) eventContext(event *historypb.HistoryEvent) converter.SerializationContext {
 	switch event.GetEventType() {
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
-		c.taskQueue = event.GetWorkflowExecutionStartedEventAttributes().GetTaskQueue().GetName()
+		attrs := event.GetWorkflowExecutionStartedEventAttributes()
+		c.taskQueue = attrs.GetTaskQueue().GetName()
+		c.propagatedNexusContext = attrs.GetPropagatedNexusSerializationContext()
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
+		// These go back to the Nexus caller, so the run encoded them with its context
+		// (workflowTaskOutboundReferenceContexts.resultContext).
+		return serializationContextFor(c.workflowContext(), c.propagatedNexusContext)
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
 		attrs := event.GetActivityTaskScheduledEventAttributes()
 		sc := converter.ActivitySerializationContext{

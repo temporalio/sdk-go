@@ -635,6 +635,7 @@ func newWorkflowExecutionContext(
 	referenceContexts := newWorkflowReferenceContexts(
 		workflowInfo.Namespace, workflowInfo.WorkflowExecution.ID, workflowInfo.WorkflowType.Name)
 	referenceContexts.taskQueue = workflowInfo.TaskQueueName
+	referenceContexts.propagatedNexusContext = workflowInfo.propagatedNexusSerializationContext
 	workflowContext := &workflowExecutionContextImpl{
 		workflowInfo:      workflowInfo,
 		wth:               taskHandler,

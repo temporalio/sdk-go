@@ -2,12 +2,16 @@ package test_test
 
 import (
 	"context"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nexus-rpc/sdk-go/nexus"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/proxy"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -16,6 +20,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/extstore"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/temporalnexus"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
@@ -249,6 +254,104 @@ func (s *ExternalStorageTestSuite) TestEncodedReferencesDecodedWithPayloadContex
 	localActivityContext := activityContext
 	localActivityContext.IsLocal = true
 	s.Contains(recorder.recorded(), converter.SerializationContext(localActivityContext))
+}
+
+const extStoreNexusBackingQuery = "ext-nexus-backing-query"
+
+func extStoreNexusBackingWorkflow(ctx workflow.Context, input string) (string, error) {
+	if err := workflow.SetQueryHandler(ctx, extStoreNexusBackingQuery, func() (string, error) {
+		return "queried", nil
+	}); err != nil {
+		return "", err
+	}
+	return input, nil
+}
+
+// TestNexusStartedWorkflowCloseEventDecodedWithNexusContext verifies that a worker
+// decodes the encoded reference in the close event of a workflow that a Nexus
+// operation handler started with the operation's Nexus context, which the workflow
+// encoded it with for the caller: when the closed workflow is queried, and on replay.
+func (s *ExternalStorageTestSuite) TestNexusStartedWorkflowCloseEventDecodedWithNexusContext() {
+	if os.Getenv("DISABLE_NEXUS_SERIALIZATION_CONTEXT_TESTS") != "" {
+		s.T().Skip("server does not support propagated Nexus serialization context")
+	}
+	skipOnCloud(s.T(), cloudRequiresProvisioning, "test creates a Nexus endpoint through Operator Service")
+
+	externalStorage := converter.ExternalStorage{
+		Drivers:              []converter.StorageDriver{s.driver},
+		PayloadSizeThreshold: extStoreThreshold,
+	}
+	// The codec rejects a payload decoded with any context other than the one that encoded it.
+	dataConverter := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &nexusContextSigningCodec{})
+	c, err := s.newDefaultClient(func(options *client.Options) {
+		options.WorkerHeartbeatInterval = -1
+		options.DataConverter = dataConverter
+		options.ExternalStorage = externalStorage
+	})
+	s.NoError(err)
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+	endpoint := "ext-nexus-close-event-" + uuid.NewString()
+	created, err := c.OperatorService().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+		Spec: &nexuspb.EndpointSpec{
+			Name: endpoint,
+			Target: &nexuspb.EndpointTarget{Variant: &nexuspb.EndpointTarget_Worker_{
+				Worker: &nexuspb.EndpointTarget_Worker{Namespace: s.config.Namespace, TaskQueue: s.taskQueueName},
+			}},
+		},
+	})
+	s.NoError(err)
+	defer func() {
+		_, err := c.OperatorService().DeleteNexusEndpoint(ctx, &operatorservice.DeleteNexusEndpointRequest{
+			Id: created.GetEndpoint().GetId(), Version: created.GetEndpoint().GetVersion(),
+		})
+		s.NoError(err)
+	}()
+
+	backingID := "ext-nexus-backing-" + uuid.NewString()
+	op := temporalnexus.NewWorkflowRunOperation("op", extStoreNexusBackingWorkflow,
+		func(context.Context, string, nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
+			return client.StartWorkflowOptions{ID: backingID}, nil
+		})
+	service := nexus.NewService("ext-store-service")
+	s.NoError(service.Register(op))
+	callerWorkflow := func(ctx workflow.Context, input string) (string, error) {
+		var result string
+		err := workflow.NewNexusClient(endpoint, service.Name).
+			ExecuteOperation(ctx, op, input, workflow.NexusOperationOptions{}).Get(ctx, &result)
+		return result, err
+	}
+	w := worker.New(c, s.taskQueueName, worker.Options{WorkflowPanicPolicy: worker.FailWorkflow})
+	w.RegisterNexusService(service)
+	w.RegisterWorkflow(extStoreNexusBackingWorkflow)
+	w.RegisterWorkflowWithOptions(callerWorkflow, workflow.RegisterOptions{Name: "extStoreNexusCallerWorkflow"})
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	input := oversized(10)
+	run, err := c.ExecuteWorkflow(ctx, s.startOpts("ext-nexus-caller-"+uuid.NewString()), "extStoreNexusCallerWorkflow", input)
+	s.NoError(err)
+	var result string
+	s.NoError(run.Get(ctx, &result))
+	s.Equal(input, result)
+
+	// Querying the closed workflow replays its whole history, close event included.
+	queried, err := c.QueryWorkflow(ctx, backingID, "", extStoreNexusBackingQuery)
+	s.NoError(err)
+	var queryResult string
+	s.NoError(queried.Get(&queryResult))
+	s.Equal("queried", queryResult)
+
+	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		DataConverter:   dataConverter,
+		ExternalStorage: externalStorage,
+	})
+	s.NoError(err)
+	replayer.RegisterWorkflow(extStoreNexusBackingWorkflow)
+	s.NoError(replayer.ReplayWorkflowExecution(ctx, c.WorkflowService(), nil, s.config.Namespace,
+		workflow.Execution{ID: backingID}))
 }
 
 // TestPlainReferencesResolved verifies that the unmarked references in histories
