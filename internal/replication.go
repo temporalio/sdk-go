@@ -665,6 +665,36 @@ func mapUpdateReplicationError(err error) error {
 	return err
 }
 
+// withUpdateReplicationAttempts records, across the gRPC retry loop of a REPLICATED update call, whether any attempt
+// was answered ReplicationUnconfirmed (replicationAttemptInterceptor runs once per attempt). A call that did not request
+// replication gets ctx unchanged and a nil recorder.
+func withUpdateReplicationAttempts(ctx context.Context, replicated bool) (context.Context, *replicationAttempts) {
+	if !replicated {
+		return ctx, nil
+	}
+	a := &replicationAttempts{}
+	return context.WithValue(ctx, replicationAttemptsKey{}, a), a
+}
+
+// updateCallTimeoutError is the error of an update call that ended with the caller's deadline or cancellation.
+//
+// INV-UPD-1: the SDK retries Unavailable("ReplicationUnconfirmed: ...") with the same update id until the call's
+// deadline, so the final attempt usually ends DeadlineExceeded (in flight) and the Unconfirmed answers were swallowed.
+// When an earlier attempt WAS answered Unconfirmed (the update reached its stage on the active; outcome unknown), the
+// documented contract is ReplicationUnconfirmedError. It wraps the usual WorkflowUpdateServiceTimeoutOrCanceledError,
+// so callers matching on that keep working. Without an unconfirmed attempt the usual error is returned unchanged.
+func updateCallTimeoutError(err error, attempts *replicationAttempts) error {
+	timeoutErr := NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+	if attempts == nil || !attempts.sawUnconfirmed() {
+		return timeoutErr
+	}
+	return &ReplicationUnconfirmedError{
+		msg: replicationUnconfirmedPrefix + " the update reached its stage on the active cluster but the passive did " +
+			"not confirm it before the call ended; outcome unknown: retry with the same update id: " + err.Error(),
+		cause: timeoutErr,
+	}
+}
+
 // GetUpdateReplicationStatus returns the replication status reported for an update (ReplicationStatusNone if the
 // update did not request replication or the handle was not returned by UpdateWorkflow/UpdateWithStartWorkflow).
 // When the outcome had to be fetched by polling, the status reflects the UpdateWorkflow response (the server holds

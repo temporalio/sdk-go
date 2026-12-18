@@ -150,9 +150,93 @@ func TestSyncUpdate_UnconfirmedRetriesSameUpdateID(t *testing.T) {
 	defer cancel()
 	_, err = c2.UpdateWorkflow(ctx, syncUpdateOptions("u-stuck"))
 	require.Error(t, err)
+	// INV-UPD-1: the documented contract (UpdateWorkflowOptions.Replication, ReplicationOptions.Timeout) is
+	// ReplicationUnconfirmedError once the call's deadline runs out after an unconfirmed attempt. The update's usual
+	// timeout error stays reachable through Unwrap for callers that match on it.
 	var unconfirmed *ReplicationUnconfirmedError
+	require.ErrorAs(t, err, &unconfirmed, "got %T %v", err, err)
 	var timeout *WorkflowUpdateServiceTimeoutOrCanceledError
-	require.True(t, errors.As(err, &unconfirmed) || errors.As(err, &timeout), "got %T %v", err, err)
+	require.ErrorAs(t, err, &timeout, "the usual update timeout error stays reachable")
+	require.Contains(t, err.Error(), replicationUnconfirmedPrefix)
+	require.GreaterOrEqual(t, len(f2.updates), 2, "Unconfirmed is still retried until the deadline")
+}
+
+// INV-UPD-1 (e2e TestUpdate_LostAckRetryDedupes / TestUpdate_UnconfirmedOntoClosedWinnerDropped): every attempt is
+// answered Unconfirmed after the server's per-attempt barrier timeout, and the caller's deadline expires while a
+// retry is IN FLIGHT (the last attempt ends DeadlineExceeded, not Unconfirmed). Both the ACCEPTED and the COMPLETED
+// wait stages must still surface ReplicationUnconfirmedError.
+func TestSyncUpdate_DeadlineDuringUnconfirmedRetry_IsUnconfirmed(t *testing.T) {
+	for _, stage := range []WorkflowUpdateStage{WorkflowUpdateStageAccepted, WorkflowUpdateStageCompleted} {
+		f := &fakeUpdateFrontend{uScript: func(int) (string, error) {
+			time.Sleep(400 * time.Millisecond) // the server holds each attempt for its barrier timeout
+			return "", serviceerror.NewUnavailable("ReplicationUnconfirmed: passive did not confirm in time")
+		}}
+		c := startFakeUpdateFrontend(t, f)
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		o := syncUpdateOptions("u-held")
+		o.WaitForStage = stage
+		_, err := c.UpdateWorkflow(ctx, o)
+		cancel()
+		var unconfirmed *ReplicationUnconfirmedError
+		require.ErrorAs(t, err, &unconfirmed, "stage %v: got %T %v", stage, err, err)
+		var unavailable *ReplicationUnavailableError
+		require.False(t, errors.As(err, &unavailable), "unknown outcome must never look like a definitive rejection")
+		require.GreaterOrEqual(t, len(f.updates), 2)
+	}
+}
+
+// A deadline with NO unconfirmed attempt (the server never answered) keeps the update's usual timeout error: nothing
+// says the update reached a stage.
+func TestSyncUpdate_DeadlineWithoutUnconfirmed_KeepsTimeoutError(t *testing.T) {
+	f := &fakeUpdateFrontend{uScript: func(int) (string, error) {
+		time.Sleep(2 * time.Second)
+		return "confirmed", nil
+	}}
+	c := startFakeUpdateFrontend(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := c.UpdateWorkflow(ctx, syncUpdateOptions("u-slow"))
+	var timeout *WorkflowUpdateServiceTimeoutOrCanceledError
+	require.ErrorAs(t, err, &timeout, "got %T %v", err, err)
+	var unconfirmed *ReplicationUnconfirmedError
+	require.False(t, errors.As(err, &unconfirmed))
+}
+
+// Not replicated: a persistent Unavailable is the plain update timeout error, unchanged.
+func TestUpdate_NotReplicated_TimeoutUnchanged(t *testing.T) {
+	f := &fakeUpdateFrontend{uScript: func(int) (string, error) {
+		return "", serviceerror.NewUnavailable("ReplicationUnconfirmed: (a non-replicated call never maps this)")
+	}}
+	c := startFakeUpdateFrontend(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel()
+	o := syncUpdateOptions("u-plain")
+	o.Replication = nil
+	_, err := c.UpdateWorkflow(ctx, o)
+	var timeout *WorkflowUpdateServiceTimeoutOrCanceledError
+	require.ErrorAs(t, err, &timeout, "got %T %v", err, err)
+	var unconfirmed *ReplicationUnconfirmedError
+	require.False(t, errors.As(err, &unconfirmed))
+}
+
+// UpdateWithStart (ExecuteMultiOperation) has the same retry loop and the same contract.
+func TestSyncUpdateWithStart_DeadlineDuringUnconfirmedRetry_IsUnconfirmed(t *testing.T) {
+	f := &fakeUpdateFrontend{uScript: func(int) (string, error) {
+		time.Sleep(300 * time.Millisecond)
+		return "", serviceerror.NewUnavailable("ReplicationUnconfirmed: passive did not confirm in time")
+	}}
+	c := startFakeUpdateFrontend(t, f)
+	op := c.NewWithStartWorkflowOperation(StartWorkflowOptions{
+		ID: "wf", TaskQueue: "tq", WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+	}, "Wf")
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	_, err := c.UpdateWithStartWorkflow(ctx, UpdateWithStartWorkflowOptions{
+		StartWorkflowOperation: op, UpdateOptions: syncUpdateOptions("u-uws"),
+	})
+	var unconfirmed *ReplicationUnconfirmedError
+	require.ErrorAs(t, err, &unconfirmed, "got %T %v", err, err)
+	require.GreaterOrEqual(t, len(f.multis), 2)
 }
 
 func TestSyncUpdate_PreAdmissionRejection(t *testing.T) {
