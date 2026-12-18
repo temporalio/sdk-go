@@ -1,1 +1,1 @@
-**Experimental**: Added standalone activity handoff scheduling options, resolved configuration and handoff state inspection, and operator updates to enable, disable, or edit individual handoff settings.
+**Experimental**: Added standalone activity handoff scheduling options, handoff state inspection, and operator updates.
