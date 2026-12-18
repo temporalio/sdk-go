@@ -58,3 +58,11 @@ type SignalWorkflowOptions = internal.SignalWorkflowOptions
 func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWorkflowOptions) (ReplicationStatus, error) {
 	return internal.SignalWorkflowWithReplication(ctx, c, opts)
 }
+
+// GetUpdateReplicationStatus returns the replication status of an update returned by UpdateWorkflow /
+// UpdateWithStartWorkflow with UpdateWorkflowOptions.Replication (ReplicationStatusNone if not reported).
+//
+// NOTE: Experimental
+func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
+	return internal.GetUpdateReplicationStatus(handle)
+}

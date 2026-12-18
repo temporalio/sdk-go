@@ -433,6 +433,10 @@ type ClientUpdateWorkflowInput struct {
 	RunID               string
 	FirstExecutionRunID string
 	WaitForStage        WorkflowUpdateStage
+	// Replication - see UpdateWorkflowOptions.Replication.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // Exposed as: [go.temporal.io/sdk/interceptor.ClientUpdateWithStartWorkflowInput]

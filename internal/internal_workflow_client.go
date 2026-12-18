@@ -795,6 +795,19 @@ type UpdateWorkflowOptions struct {
 	// then the server will reject the update request with an error.
 	// Note that it is incompatible with UpdateWithStartWorkflowOperation.
 	FirstExecutionRunID string
+
+	// Replication - Optional synchronous ("sync + hold") cross-cluster replication of the update (prototype).
+	// The server holds the response until the passive cluster confirms the stage the response reports
+	// (WaitForStage Completed: the outcome; Accepted: the acceptance). The workflow's next task is held
+	// too. Read the outcome with GetUpdateReplicationStatus(handle). Errors:
+	//   - *temporal.ReplicationUnavailableError: rejected before admission (passive known unavailable,
+	//     ReplicationFail); the update did not run by this attempt.
+	//   - *temporal.ReplicationUnconfirmedError: the stage was reached on the active but not confirmed in
+	//     time -- outcome UNKNOWN. Retry with the SAME UpdateID (it dedupes and re-runs the confirmation).
+	// With UpdateWithStartWorkflow, Replication on either the start or the update makes both replicated.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // UpdateWithStartWorkflowOptions encapsulates the parameters used by UpdateWithStartWorkflow.
@@ -838,6 +851,23 @@ type GetWorkflowUpdateHandleOptions struct {
 
 type baseUpdateHandle struct {
 	ref *updatepb.UpdateRef
+	// replicationStatus is the sync-replication outcome reported for this update (see
+	// UpdateWorkflowOptions.Replication).
+	replicationStatus ReplicationStatus
+}
+
+// ReplicationStatus implements ReplicationStatusProvider.
+func (uh *baseUpdateHandle) ReplicationStatus() ReplicationStatus { return uh.replicationStatus }
+
+// withUpdateReplicationStatus records the replication status on a handle created by this client.
+func withUpdateReplicationStatus(h WorkflowUpdateHandle, status ReplicationStatus) WorkflowUpdateHandle {
+	switch v := h.(type) {
+	case *completedUpdateHandle:
+		v.replicationStatus = status
+	case *lazyUpdateHandle:
+		v.replicationStatus = status
+	}
+	return h
 }
 
 // completedUpdateHandle is an UpdateHandle impelementation for use when the outcome
@@ -1910,7 +1940,11 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 	metricsHandler := w.client.metricsHandler.WithTags(metrics.RPCTags(startOp.input.WorkflowType,
 		metrics.NoneTagValue, startOp.input.Options.TaskQueue))
 
-	updateResp, err := w.updateWithStartWorkflow(ctx, startReq, updateReq, onStart, metricsHandler)
+	var replTracker *replicationCallTracker
+	if startOp.input.Options.Replication != nil || in.UpdateOptions.Replication != nil {
+		replTracker = &replicationCallTracker{}
+	}
+	updateResp, err := w.updateWithStartWorkflow(ctx, startReq, updateReq, onStart, metricsHandler, replTracker)
 	if err != nil {
 		return nil, err
 	}
@@ -1918,6 +1952,9 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 	handle, err := w.updateHandleFromResponse(ctx, updateReq.WaitPolicy.LifecycleStage, updateResp)
 	if err != nil {
 		return nil, err
+	}
+	if replTracker != nil {
+		handle = withUpdateReplicationStatus(handle, parseReplicationStatus(replTracker.header))
 	}
 	return handle, nil
 }
@@ -1932,6 +1969,7 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 	updateRequest *workflowservice.UpdateWorkflowExecutionRequest,
 	onStart func(*workflowservice.StartWorkflowExecutionResponse),
 	rpcMetricsHandler metrics.Handler,
+	replTracker *replicationCallTracker, // nil unless sync replication was requested
 ) (*workflowservice.UpdateWorkflowExecutionResponse, error) {
 	startOp := &workflowservice.ExecuteMultiOperationRequest_Operation{
 		Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{
@@ -1963,7 +2001,15 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 				defaultGrpcRetryParameters(ctx))
 			defer cancel()
 
-			multiResp, err := w.client.workflowService.ExecuteMultiOperation(grpcCtx, &multiRequest)
+			var callOpts []grpc.CallOption
+			if replTracker != nil {
+				replTracker.header = nil
+				callOpts = replTracker.callOptions()
+			}
+			multiResp, err := w.client.workflowService.ExecuteMultiOperation(grpcCtx, &multiRequest, callOpts...)
+			if replTracker != nil {
+				err = mapUpdateReplicationError(err)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
@@ -2411,14 +2457,23 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		return nil, err
 	}
 
+	var replTracker *replicationCallTracker
 	for {
 		var err error
+		var callOpts []grpc.CallOption
+		if in.Replication != nil {
+			replTracker = &replicationCallTracker{}
+			callOpts = replTracker.callOptions()
+		}
 		resp, err = func() (*workflowservice.UpdateWorkflowExecutionResponse, error) {
 			grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(pollUpdateTimeout), grpcLongPoll(true), defaultGrpcRetryParameters(ctx))
 			defer cancel()
 
-			return w.client.workflowService.UpdateWorkflowExecution(grpcCtx, req)
+			return w.client.workflowService.UpdateWorkflowExecution(grpcCtx, req, callOpts...)
 		}()
+		if replTracker != nil {
+			err = mapUpdateReplicationError(err)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
@@ -2435,7 +2490,11 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 
 	// Here we know the update is at least accepted
 	desiredLifecycleStage := updateLifeCycleStageToProto(in.WaitForStage)
-	return w.updateHandleFromResponse(ctx, desiredLifecycleStage, resp)
+	handle, err := w.updateHandleFromResponse(ctx, desiredLifecycleStage, resp)
+	if err != nil || replTracker == nil {
+		return handle, err
+	}
+	return withUpdateReplicationStatus(handle, parseReplicationStatus(replTracker.header)), nil
 }
 
 func (w *workflowClientInterceptor) updateIsDurable(resp *workflowservice.UpdateWorkflowExecutionResponse) bool {
@@ -2468,6 +2527,7 @@ func createUpdateWorkflowInput(options *UpdateWorkflowOptions) (*ClientUpdateWor
 		RunID:               options.RunID,
 		FirstExecutionRunID: options.FirstExecutionRunID,
 		WaitForStage:        options.WaitForStage,
+		Replication:         options.Replication,
 	}, nil
 }
 
@@ -2486,6 +2546,9 @@ func (w *workflowClientInterceptor) createUpdateWorkflowRequest(
 
 	header, err := headerPropagated(ctx, w.client.contextPropagators)
 	if err != nil {
+		return nil, err
+	}
+	if header, err = withReplicationHeader(header, in.Replication); err != nil {
 		return nil, err
 	}
 
