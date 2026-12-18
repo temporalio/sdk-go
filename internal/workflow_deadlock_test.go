@@ -357,17 +357,21 @@ var runawaySDKCalls = []struct {
 	{name: "MetricsHandler", call: func(ctx Context) { GetMetricsHandler(ctx).Counter("runaway").Inc(1) }},
 }
 
-// runawayWorkflow never yields: it makes call 2000 times, so it outlasts the deadlock timeout,
-// or stops early if a call panics. done is closed when it finishes.
-func runawayWorkflow(call func(ctx Context), done chan<- struct{}) func(ctx Context) error {
+// runawayWorkflow never yields: it makes call until stop is closed, or stops early if a call
+// panics. done is closed when it finishes.
+func runawayWorkflow(call func(ctx Context), stop <-chan struct{}, done chan<- struct{}) func(ctx Context) error {
 	return func(ctx Context) error {
 		defer close(done)
-		for range 2000 {
+		for {
+			select {
+			case <-stop:
+				return nil
+			default:
+			}
 			for start := time.Now(); time.Since(start) < 10*time.Microsecond; {
 			}
 			call(ctx)
 		}
-		return nil
 	}
 }
 
@@ -384,9 +388,9 @@ func waitForRunaway(t *testing.T, done <-chan struct{}) {
 // runRunawayWorkflowTask runs the first workflow task of a runaway workflow through the workflow
 // task handler a real worker uses.
 func runRunawayWorkflowTask(t *testing.T, call func(ctx Context), policy WorkflowPanicPolicy) (*workflowTaskCompletion, error) {
-	done := make(chan struct{})
+	stop, done := make(chan struct{}), make(chan struct{})
 	registry := newRegistry()
-	registry.RegisterWorkflowWithOptions(runawayWorkflow(call, done), RegisterWorkflowOptions{Name: "RunawayWorkflow"})
+	registry.RegisterWorkflowWithOptions(runawayWorkflow(call, stop, done), RegisterWorkflowOptions{Name: "RunawayWorkflow"})
 	registry.RegisterWorkflow(runawayChildWorkflow)
 	registry.RegisterActivity(runawayActivity)
 	registry.RegisterActivity(runawayLocalActivity)
@@ -412,6 +416,7 @@ func runRunawayWorkflowTask(t *testing.T, call func(ctx Context), policy Workflo
 	require.NoError(t, err)
 	completion, err := taskHandler.ProcessWorkflowTask(&task, wfctx, nil)
 	wfctx.Unlock(err)
+	close(stop)
 	waitForRunaway(t, done)
 	return completion, err
 }
@@ -424,8 +429,8 @@ func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 	for _, tc := range runawaySDKCalls {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("TestWorkflowEnvironment", func(t *testing.T) {
-				done := make(chan struct{})
-				workflowFn := runawayWorkflow(tc.call, done)
+				stop, done := make(chan struct{}), make(chan struct{})
+				workflowFn := runawayWorkflow(tc.call, stop, done)
 				var suite WorkflowTestSuite
 				env := suite.NewTestWorkflowEnvironment()
 				env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: time.Millisecond})
@@ -437,6 +442,7 @@ func TestSDKCallsAfterDeadlockDetected(t *testing.T) {
 				env.OnSignalExternalWorkflow(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 				env.OnRequestCancelExternalWorkflow(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 				env.ExecuteWorkflow(workflowFn)
+				close(stop)
 				require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
 				waitForRunaway(t, done)
 			})
