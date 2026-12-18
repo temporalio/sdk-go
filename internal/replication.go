@@ -413,10 +413,16 @@ func replicatedStartRPCTimeout(opts *ReplicationOptions) time.Duration {
 
 type replicationContextKey struct{}
 
-// WithReplication returns a context whose activities and child workflows are synchronously replicated with opts,
-// unless they set ActivityOptions.Replication / ChildWorkflowOptions.Replication explicitly (explicit wins). Local
-// activities are not affected (a local activity runs inside the workflow task, so its side effect cannot be held;
-// call AwaitReplicated after it to protect its recorded result).
+// WithReplication returns a context whose workflow commands are synchronously replicated with opts, unless the command
+// sets its own Replication option explicitly (explicit wins). It applies to activities, child workflows,
+// SignalExternalWorkflow, ContinueAsNew (NewContinueAsNewError) and local activities. For a local activity, the
+// activity's own side effect runs inside the workflow task and cannot be held (after a failover it may run again,
+// like after a worker crash); what is held is everything the workflow task completion that records its result
+// dispatches, plus the next workflow task (SURF-W-LA). It travels as a header on the local activity's existing
+// marker command. It does not apply to things with no externally visible effect to hold: timers (Sleep/NewTimer),
+// SideEffect, MutableSideEffect, GetVersion, search attribute / memo upserts, queries. A RequestCancelExternalWorkflow
+// issued by a replicated run is replicated implicitly (the command has no header). The default for a whole workflow
+// type is RegisterWorkflowOptions.Replication.
 //
 // Exposed as: [go.temporal.io/sdk/workflow.WithReplication]
 func WithReplication(ctx Context, opts ReplicationOptions) Context {
@@ -451,8 +457,8 @@ func resolveReplication(ctx Context, explicit *ReplicationOptions) *ReplicationO
 // By default (opts.FailDispatchAfter == 0) the barrier simply waits — the workflow blocks here until the passive
 // confirms, however long that takes. With opts.FailDispatchAfter > 0 (opt-in) it gives up after that long.
 //
-// Returns nil once confirmed (or once the server fell back to async under ReplicationAsync — not distinguishable
-// here), *ReplicationUnavailableError if FailDispatchAfter elapsed without confirmation under ReplicationFail, or the
+// ReplicationAsync is rejected with ErrAwaitReplicatedAsync (SURF-W-AWAIT; workflows that already scheduled an
+// async barrier before this change still replay). Returns nil once confirmed, *ReplicationUnavailableError if FailDispatchAfter elapsed without confirmation under ReplicationFail, or the
 // activity/cancellation error otherwise. The outcome is recorded in history, so replay is deterministic.
 //
 // What it does NOT cover: commands issued AFTER the barrier. To make a later side effect safe from failover
@@ -467,6 +473,11 @@ func resolveReplication(ctx Context, explicit *ReplicationOptions) *ReplicationO
 func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 	if err := validateReplicationOptions(&opts); err != nil {
 		return err
+	}
+	// SURF-W-AWAIT: an ASYNC barrier returns nil whether or not anything was confirmed, so it is rejected. Gated by
+	// an SDK flag so histories recorded before the change (which scheduled the barrier) still replay.
+	if opts.OnUnavailable == ReplicationAsync && getWorkflowEnvironment(ctx).TryUse(SDKFlagAwaitReplicatedRejectAsync) {
+		return ErrAwaitReplicatedAsync
 	}
 	stc := opts.Timeout + time.Minute
 	// Schedule-to-start guard (no activity poller on the task queue -> explained error instead of a silent hang).
@@ -501,6 +512,15 @@ func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 	}
 	return err
 }
+
+// ErrAwaitReplicatedAsync is returned by AwaitReplicated called with ReplicationAsync: an asynchronous fallback
+// cannot be distinguished from a confirmation, so the barrier would promise nothing. Use ReplicationFail (optionally
+// with FailDispatchAfter to bound the wait).
+//
+// Exposed as: [go.temporal.io/sdk/workflow.ErrAwaitReplicatedAsync]
+var ErrAwaitReplicatedAsync = errors.New("AwaitReplicated: ReplicationAsync is not supported (an async fallback is " +
+	"indistinguishable from a confirmation, so the barrier would guarantee nothing); use ReplicationFail, optionally " +
+	"with FailDispatchAfter")
 
 // replicationBarrierActivity is the no-op body of the AwaitReplicated barrier.
 func replicationBarrierActivity(context.Context) error { return nil }

@@ -1341,12 +1341,13 @@ func (h *commandsHelper) recordSideEffectMarker(sideEffectID int64, data *common
 	return command
 }
 
-func (h *commandsHelper) recordLocalActivityMarker(activityID string, details map[string]*commonpb.Payloads, failure *failurepb.Failure, metadata *sdk.UserMetadata) commandStateMachine {
+func (h *commandsHelper) recordLocalActivityMarker(activityID string, details map[string]*commonpb.Payloads, failure *failurepb.Failure, metadata *sdk.UserMetadata, header *commonpb.Header) commandStateMachine {
 	markerID := fmt.Sprintf("%v_%v", localActivityMarkerName, activityID)
 	attributes := &commandpb.RecordMarkerCommandAttributes{
 		MarkerName: localActivityMarkerName,
 		Failure:    failure,
 		Details:    details,
+		Header:     header, // nil unless the local activity is replicated (sync replication)
 	}
 	command := h.newMarkerCommandStateMachine(markerID, attributes, metadata)
 	// LocalActivity marker is added only when it completes and schedule logic never relies on GenerateSequence to

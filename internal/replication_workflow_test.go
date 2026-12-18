@@ -360,9 +360,9 @@ func TestAwaitReplicated_ScheduleToStartTimeoutIsExplained(t *testing.T) {
 
 // ---------------------------------------------------------------- local activities
 
-func TestReplication_ContextDefaultDoesNotApplyToLocalActivity(t *testing.T) {
-	// WithReplication must not leak into local activities (no field exists to request it; see review F-7): the
-	// local activity runs normally and produces its marker, without error.
+func TestReplication_ContextDefaultOnLocalActivityRunsNormally(t *testing.T) {
+	// SURF-W-LA: WithReplication applies to local activities only as a header on the result marker (no field on
+	// LocalActivityOptions, SDK-8); the local activity runs normally, without error.
 	var gotErr error
 	wf := func(ctx Context) error {
 		rctx := WithReplication(ctx, ReplicationOptions{OnUnavailable: ReplicationFail})

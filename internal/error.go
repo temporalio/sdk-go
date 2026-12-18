@@ -212,6 +212,20 @@ type (
 		// RetryPolicy specifies the retry policy to be used for the next run.
 		// If nil, the current workflow's retry policy will be used.
 		RetryPolicy *RetryPolicy
+
+		// Replication - Optional synchronous ("sync + hold") cross-cluster replication for the continue-as-new. The
+		// current run becomes a replicated run, so its close (the continue-as-new) is held until the passive confirms
+		// it, and the next run is replicated too: its first workflow task runs only once the passive holds the new
+		// run, and its own close is held the same way (the whole chain is replicated). Overrides the
+		// workflow.WithReplication context default. A run that is already replicated (sync-started, or that issued
+		// any replicated command) continues as a replicated run without this option. Travels only as a header on the
+		// existing ContinueAsNewWorkflowExecution command (also visible in the next run's start event header), so it
+		// is replay-safe. FailDispatchAfter is ignored.
+		//
+		// Optional: defaults to the context default (workflow.WithReplication), else nothing changes.
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 
 	// UnknownExternalWorkflowExecutionError can be returned when external workflow doesn't exist
@@ -555,6 +569,14 @@ func NewContinueAsNewErrorWithOptions(ctx Context, options ContinueAsNewErrorOpt
 		if options.RetryPolicy != nil {
 			continueAsNewErr.RetryPolicy = options.RetryPolicy
 		}
+		if options.Replication != nil {
+			// Explicit option wins over the context default applied by NewContinueAsNewError.
+			h, herr := withReplicationHeader(continueAsNewErr.Header, options.Replication)
+			if herr != nil {
+				return herr
+			}
+			continueAsNewErr.Header = h
+		}
 	}
 
 	return err
@@ -579,6 +601,13 @@ func (wc *workflowEnvironmentInterceptor) NewContinueAsNewError(
 	header, err := workflowHeaderPropagated(ctx, options.ContextPropagators)
 	if err != nil {
 		return err
+	}
+	// Sync replication (SURF-W-CAN): the WithReplication context default marks the continue-as-new replicated
+	// (header on the existing command only).
+	if repl := GetReplication(ctx); repl != nil {
+		if header, err = withReplicationHeader(header, repl); err != nil {
+			return err
+		}
 	}
 
 	return &ContinueAsNewError{

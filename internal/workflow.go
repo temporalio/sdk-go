@@ -500,6 +500,20 @@ type (
 		//
 		// NOTE: Experimental
 		VersioningBehavior VersioningBehavior
+
+		// Replication - Optional type-level default for synchronous ("sync + hold") cross-cluster replication: every
+		// execution of this workflow type behaves as if its root context were wrapped with workflow.WithReplication,
+		// so every command it issues from the workflow function and from its signal and update handlers is replicated
+		// (activities, local activities, child workflows, SignalExternalWorkflow, ContinueAsNew; an explicit per-command
+		// Replication option still wins). Its first replicated command also makes the run itself replicated, so its
+		// close is held until confirmed. It does not make the START synchronous: pair it with
+		// StartWorkflowOptions.Replication on the client for that. It only adds headers to the commands the workflow
+		// already issues (no new commands), so turning it on or off for running workflows is replay-safe.
+		//
+		// Optional: defaults to nil (no type-level default).
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 
 	// LoadDynamicRuntimeOptionsDetails is used as input to the LoadDynamicRuntimeOptions callback for dynamic workflows
@@ -1145,6 +1159,16 @@ func (wc *workflowEnvironmentInterceptor) ExecuteLocalActivity(ctx Context, type
 	if err != nil {
 		settable.Set(nil, err)
 		return future
+	}
+	// Sync replication (SURF-W-LA): the WithReplication context default (there is no per-local-activity option,
+	// SDK-8). It travels only as a header on the local activity's existing RecordMarker command (no new
+	// command/marker/event), so toggling it is replay-safe.
+	if repl := GetReplication(ctx); repl != nil {
+		if err := validateReplicationOptions(repl); err != nil {
+			settable.Set(nil, err)
+			return future
+		}
+		options.replication = repl
 	}
 
 	params := &ExecuteLocalActivityParams{

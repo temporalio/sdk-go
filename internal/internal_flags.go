@@ -29,7 +29,11 @@ const (
 	// SDKFlagBlockedSelectorSignalReceive will cause a signal to not be lost
 	// when the Default path is blocked.
 	SDKFlagBlockedSelectorSignalReceive = 5
-	SDKFlagUnknown                      = math.MaxUint32
+	// SDKFlagAwaitReplicatedRejectAsync (sync replication PROTOTYPE, SURF-W-AWAIT): AwaitReplicated with
+	// ReplicationAsync fails at call time instead of scheduling a barrier that cannot report anything. A high value
+	// is used so the fork never collides with upstream flag numbers; the final API assigns a real one.
+	SDKFlagAwaitReplicatedRejectAsync = 1000
+	SDKFlagUnknown                    = math.MaxUint32
 )
 
 // unblockSelectorSignal exists to allow us to configure the default behavior of
@@ -50,6 +54,8 @@ func sdkFlagFromUint(value uint32) sdkFlag {
 		return SDKPriorityUpdateHandling
 	case uint32(SDKFlagBlockedSelectorSignalReceive):
 		return SDKFlagBlockedSelectorSignalReceive
+	case uint32(SDKFlagAwaitReplicatedRejectAsync):
+		return SDKFlagAwaitReplicatedRejectAsync
 	default:
 		return SDKFlagUnknown
 	}
