@@ -55,7 +55,7 @@ const (
 // ReplicationOnUnavailable selects what the server does when the passive cluster cannot confirm a replicated write
 // (it is marked degraded by the control plane, or does not confirm before the deadline).
 //
-// Exposed as: [go.temporal.io/sdk/client.ReplicationOnUnavailable], [go.temporal.io/sdk/workflow.ReplicationOnUnavailable]
+// Exposed as: [go.temporal.io/sdk/workflow.ReplicationOnUnavailable], [go.temporal.io/sdk/client.ReplicationOnUnavailable]
 type ReplicationOnUnavailable int
 
 const (
@@ -71,12 +71,12 @@ const (
 	//     with an ApplicationError of type ReplicationUnavailableFailureType once it has been unconfirmed that long
 	//     (recorded in history, so replay is deterministic).
 	//
-	// Exposed as: [go.temporal.io/sdk/client.ReplicationFail], [go.temporal.io/sdk/workflow.ReplicationFail]
+	// Exposed as: [go.temporal.io/sdk/workflow.ReplicationFail], [go.temporal.io/sdk/client.ReplicationFail]
 	ReplicationFail ReplicationOnUnavailable = iota
 	// ReplicationAsync degrades to ordinary asynchronous replication instead of failing. The outcome is reported
 	// (ReplicationAsyncFallback for starts); work accepted this way can be lost by a forced failover.
 	//
-	// Exposed as: [go.temporal.io/sdk/client.ReplicationAsync], [go.temporal.io/sdk/workflow.ReplicationAsync]
+	// Exposed as: [go.temporal.io/sdk/workflow.ReplicationAsync], [go.temporal.io/sdk/client.ReplicationAsync]
 	ReplicationAsync
 )
 
@@ -106,7 +106,7 @@ func (o ReplicationOnUnavailable) String() string {
 // Requires a server with sync replication enabled for the namespace; servers that do not understand the option
 // ignore it (start status is then ReplicationStatusNone — treat that as NOT replicated).
 //
-// Exposed as: [go.temporal.io/sdk/client.ReplicationOptions], [go.temporal.io/sdk/workflow.ReplicationOptions]
+// Exposed as: [go.temporal.io/sdk/workflow.ReplicationOptions], [go.temporal.io/sdk/client.ReplicationOptions]
 type ReplicationOptions struct {
 	// OnUnavailable selects fail vs. fall back to async. Default: ReplicationFail.
 	OnUnavailable ReplicationOnUnavailable
@@ -522,7 +522,7 @@ func AwaitReplicated(ctx Context, opts ReplicationOptions) error {
 // cannot be distinguished from a confirmation, so the barrier would promise nothing. Use ReplicationFail (optionally
 // with FailDispatchAfter to bound the wait).
 //
-// Exposed as: [go.temporal.io/sdk/workflow.ErrAwaitReplicatedAsync]
+// Exposed as: [go.temporal.io/sdk/workflow.ReplicationAsync], [go.temporal.io/sdk/workflow.ErrAwaitReplicatedAsync], [go.temporal.io/sdk/client.ReplicationAsync]
 var ErrAwaitReplicatedAsync = errors.New("AwaitReplicated: ReplicationAsync is not supported (an async fallback is " +
 	"indistinguishable from a confirmation, so the barrier would guarantee nothing); use ReplicationFail, optionally " +
 	"with FailDispatchAfter")
