@@ -102,6 +102,16 @@ func replicatedClient(c Client, fn string, replication *ReplicationOptions) (*Wo
 	return wc, nil
 }
 
+// replicatedClientChecked is replicatedClient plus the fail-closed capability check, for helpers that call a
+// public method without an interceptor input (reset, activity completion).
+func replicatedClientChecked(ctx context.Context, c Client, fn string, replication *ReplicationOptions) error {
+	wc, err := replicatedClient(c, fn, replication)
+	if err != nil || wc == nil {
+		return err
+	}
+	return wc.checkSyncReplicationSupported(ctx, replication)
+}
+
 // CancelWorkflowWithReplication requests cancellation of a workflow and reports the replication status of the cancel
 // request. With ReplicationConfirmed the cancel request is on both clusters (it does NOT mean the workflow has
 // finished canceling). Retrying after ReplicationUnconfirmedError is safe: a repeated cancel request is idempotent
@@ -192,7 +202,7 @@ func DescribeWorkflowWithReplication(ctx context.Context, c Client, opts Describ
 //
 // Exposed as: [go.temporal.io/sdk/client.ResetWorkflowExecutionWithReplication]
 func ResetWorkflowExecutionWithReplication(ctx context.Context, c Client, opts ResetWorkflowExecutionOptions) (*workflowservice.ResetWorkflowExecutionResponse, ReplicationStatus, error) {
-	if _, err := replicatedClient(c, "ResetWorkflowExecutionWithReplication", opts.Replication); err != nil {
+	if err := replicatedClientChecked(ctx, c, "ResetWorkflowExecutionWithReplication", opts.Replication); err != nil {
 		return nil, ReplicationStatusNone, err
 	}
 	ctx, out := withReplicationStatusOut(ctx)
@@ -227,7 +237,7 @@ func UpdateWorkflowExecutionOptionsWithReplication(ctx context.Context, c Client
 //
 // Exposed as: [go.temporal.io/sdk/client.CompleteActivityWithReplication]
 func CompleteActivityWithReplication(ctx context.Context, c Client, opts CompleteActivityOptions) (ReplicationStatus, error) {
-	if _, err := replicatedClient(c, "CompleteActivityWithReplication", opts.Replication); err != nil {
+	if err := replicatedClientChecked(ctx, c, "CompleteActivityWithReplication", opts.Replication); err != nil {
 		return ReplicationStatusNone, err
 	}
 	ctx, out := withReplicationStatusOut(ctx)

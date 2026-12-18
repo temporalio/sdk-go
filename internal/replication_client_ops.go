@@ -121,10 +121,14 @@ func replicationClientInterceptor(ctx context.Context, method string, req, reply
 	if err == nil {
 		call.status = parseReplicationStatus(header)
 	}
+	status := call.status
 	call.mu.Unlock()
 	var requestID string
 	if r, ok := req.(interface{ GetRequestId() string }); ok {
 		requestID = r.GetRequestId() // cancel, reset: the server dedupes on it
+	}
+	if err == nil && status == ReplicationStatusNone && call.opts.OnUnavailable == ReplicationFail {
+		return errNoReplicationStatus(requestID)
 	}
 	return mapClientOpReplicationError(err, attempt.sawUnconfirmed(), requestID)
 }
@@ -204,4 +208,45 @@ func replicatedClientRPCTimeout(ctx context.Context, current time.Duration) time
 		return t
 	}
 	return current
+}
+
+// ---------------------------------------------------------------- fail closed (SURF-C-SDK1)
+
+// replicationCapabilityHeader is the GetSystemInfo response header with which a server advertises sync replication
+// (prototype stand-in for GetSystemInfoResponse.Capabilities.sync_replication, docs/api-proposal.md).
+const replicationCapabilityHeader = "temporal-capability-sync-replication"
+
+func parseReplicationCapability(md metadata.MD) bool {
+	v := md.Get(replicationCapabilityHeader)
+	return len(v) > 0 && strings.EqualFold(strings.TrimSpace(v[len(v)-1]), "true")
+}
+
+// checkSyncReplicationSupported fails CLOSED before anything is sent: a ReplicationFail request to a server that does
+// not advertise sync replication (an old server would ignore the option and apply the write asynchronously) is
+// refused client-side with a definitive ReplicationUnavailableError. ReplicationAsync and nil pass.
+func (wc *WorkflowClient) checkSyncReplicationSupported(ctx context.Context, opts *ReplicationOptions) error {
+	if opts == nil || opts.OnUnavailable != ReplicationFail {
+		return nil
+	}
+	if err := wc.ensureInitialized(ctx); err != nil {
+		return err
+	}
+	wc.capabilitiesLock.RLock()
+	ok := wc.syncReplicationCapable
+	wc.capabilitiesLock.RUnlock()
+	if ok {
+		return nil
+	}
+	return &ReplicationUnavailableError{msg: replicationUnavailablePrefix + " NOT_ENABLED: the server does not support " +
+		"synchronous replication (capability absent); nothing was sent. Use ReplicationAsync to proceed without it."}
+}
+
+// errNoReplicationStatus: a ReplicationFail write succeeded but the server reported no replication status. A server
+// with the capability always reports one, so this means the write was applied WITHOUT sync replication (e.g. an
+// intermediary dropped the header). It was applied, so it is not "unavailable" (that would claim nothing happened):
+// it is reported as unconfirmed.
+func errNoReplicationStatus(requestID string) error {
+	return &ReplicationUnconfirmedError{requestID: requestID, msg: replicationUnconfirmedPrefix +
+		" the server reported no replication status for a ReplicationFail write: it may have been applied without " +
+		"synchronous replication; treat it as unconfirmed"}
 }

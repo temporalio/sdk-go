@@ -123,6 +123,7 @@ func TestReplicationError_Mapping(t *testing.T) {
 // fakeFrontend is a minimal in-process WorkflowService. Each StartWorkflowExecution attempt is recorded; behavior is
 // scripted per attempt.
 type fakeFrontend struct {
+	oldServer bool // GetSystemInfo without the sync replication capability
 	workflowservice.UnimplementedWorkflowServiceServer
 	mu        sync.Mutex
 	starts    []*workflowservice.StartWorkflowExecutionRequest
@@ -133,7 +134,10 @@ type fakeFrontend struct {
 	swScript  func(attempt int) (status string, err error)
 }
 
-func (f *fakeFrontend) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
+func (f *fakeFrontend) GetSystemInfo(ctx context.Context, _ *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
+	if !f.oldServer {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(replicationCapabilityHeader, "true"))
+	}
 	return &workflowservice.GetSystemInfoResponse{Capabilities: &workflowservice.GetSystemInfoResponse_Capabilities{}}, nil
 }
 

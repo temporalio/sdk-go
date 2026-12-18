@@ -17,6 +17,7 @@ import (
 
 // opsFrontend scripts the header-less client operations covered by WithClientReplication.
 type opsFrontend struct {
+	oldServer bool // GetSystemInfo without the sync replication capability
 	workflowservice.UnimplementedWorkflowServiceServer
 	mu        sync.Mutex
 	calls     map[string]int
@@ -25,7 +26,10 @@ type opsFrontend struct {
 	cancelIDs []string
 }
 
-func (f *opsFrontend) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
+func (f *opsFrontend) GetSystemInfo(ctx context.Context, _ *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
+	if !f.oldServer {
+		_ = grpc.SetHeader(ctx, metadata.Pairs(replicationCapabilityHeader, "true"))
+	}
 	return &workflowservice.GetSystemInfoResponse{Capabilities: &workflowservice.GetSystemInfoResponse_Capabilities{}}, nil
 }
 
@@ -296,4 +300,48 @@ func startFakeListener(t *testing.T, f workflowservice.WorkflowServiceServer) st
 	go func() { _ = s.Serve(l) }()
 	t.Cleanup(s.Stop)
 	return l.Addr().String()
+}
+
+// SURF-C-SDK1: an old server (no capability) + ReplicationFail is refused client-side, definitively, before anything
+// is sent; ReplicationAsync and nil proceed.
+func TestFailClosed_OldServer(t *testing.T) {
+	f := &opsFrontend{oldServer: true, script: func(string, int) (string, error) { return "", nil }}
+	c := startFakeFrontendWith(t, f)
+	_, err := TerminateWorkflowWithReplication(context.Background(), c, TerminateWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	var u *ReplicationUnavailableError
+	require.True(t, errors.As(err, &u), "%v", err)
+	require.Contains(t, err.Error(), "NOT_ENABLED")
+	_, err = CompleteActivityWithReplication(context.Background(), c, CompleteActivityOptions{TaskToken: []byte("t"), Replication: failOpts()})
+	require.True(t, errors.As(err, &u), "%v", err)
+	n, _ := f.seen("terminate")
+	require.Zero(t, n, "nothing was sent")
+
+	st, err := TerminateWorkflowWithReplication(context.Background(), c, TerminateWorkflowOptions{WorkflowID: "wf",
+		Replication: &ReplicationOptions{OnUnavailable: ReplicationAsync}})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationStatusNone, st)
+	require.NoError(t, c.TerminateWorkflow(context.Background(), "wf", "", "plain"))
+}
+
+func TestFailClosed_OldServerStartAndSignal(t *testing.T) {
+	f := &fakeFrontend{oldServer: true, script: func(int) (string, error) { return "", nil },
+		sigScript: func(int) (string, error) { return "", nil }}
+	c := startSignalFrontend(t, f)
+	_, err := c.ExecuteWorkflow(context.Background(), syncStartOptions("wf-old"), "Wf")
+	var u *ReplicationUnavailableError
+	require.True(t, errors.As(err, &u), "%v", err)
+	require.Empty(t, f.signalRequests())
+	_, err = SignalWorkflowWithReplication(context.Background(), c, replSignalOpts("wf-old"))
+	require.True(t, errors.As(err, &u), "%v", err)
+	require.Empty(t, f.signalRequests(), "nothing was sent")
+}
+
+// A capable server that (unexpectedly) answers a ReplicationFail write without a status: applied but unconfirmed.
+func TestFailClosed_MissingStatusIsUnconfirmed(t *testing.T) {
+	f := &opsFrontend{script: func(string, int) (string, error) { return "", nil }}
+	c := startFakeFrontendWith(t, f)
+	_, err := CancelWorkflowWithReplication(context.Background(), c, CancelWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	var u *ReplicationUnconfirmedError
+	require.True(t, errors.As(err, &u), "%v", err)
+	require.NotEmpty(t, u.RequestID())
 }
