@@ -2652,9 +2652,15 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 			LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
 		},
 	}
+	// INV-UPD-2 (same contract as INV-UPD-1 for UpdateWorkflow): the poll carries no replication header, but the
+	// server decides from the update's own barrier and answers a held outcome of a REPLICATED update with
+	// Unavailable("ReplicationUnconfirmed: ..."), which the retry policy retries until the caller's deadline. Record
+	// those answers so a deadline after one surfaces ReplicationUnconfirmedError instead of a bare timeout. Only
+	// replicated updates are ever answered Unconfirmed, so recording on every poll leaves plain updates unchanged.
+	attemptsCtx, replAttempts := withUpdateReplicationAttempts(parentCtx, true)
 	for {
 		ctx, cancel := newGRPCContext(
-			parentCtx,
+			attemptsCtx,
 			grpcLongPoll(true),
 			grpcTimeout(pollUpdateTimeout),
 		)
@@ -2669,13 +2675,16 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 			continue
 		}
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+			// The caller's ctx, not the per-attempt ctx: cancel() above already cancelled ctx, so ctx.Err() was always
+			// non-nil and EVERY poll error (NotFound, a definitive ReplicationUnavailable, ...) came back as a timeout.
+			// Pre-existing upstream bug; UpdateWorkflow checks its outer ctx the same way.
+			if parentCtx.Err() != nil {
+				return nil, updateCallTimeoutError(err, replAttempts)
 			}
 			if code := status.Code(err); code == codes.Canceled || code == codes.DeadlineExceeded {
-				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+				return nil, updateCallTimeoutError(err, replAttempts)
 			}
-			return nil, err
+			return nil, mapUpdateReplicationError(err)
 		}
 		switch v := resp.GetOutcome().GetValue().(type) {
 		case *updatepb.Outcome_Failure:
