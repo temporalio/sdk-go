@@ -8,6 +8,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/proxy"
+	"go.temporal.io/sdk/internal/extstore"
 )
 
 // PayloadCodecGRPCClientInterceptorOptions holds interceptor options.
@@ -21,37 +22,101 @@ type PayloadCodecGRPCClientInterceptorOptions struct {
 // When combining this with NewFailureGRPCClientInterceptor you should ensure that NewFailureGRPCClientInterceptor is
 // before NewPayloadCodecGRPCClientInterceptor in the chain.
 //
+// If the codecs return one payload for each payload, the interceptor keeps the reference
+// marker and the sizes in Payload.ExternalPayloads on each external storage reference. The SDK
+// does the same when it encodes a reference. Clients, workers, and codec servers decode each
+// reference as a single payload. For this reason, the codecs must encode each payload without
+// data from the other payloads in the batch.
+//
+// If the codecs encode all of the payloads into one payload, the interceptor adds the
+// Payload.ExternalPayloads of each external storage reference to that payload. It does not add
+// the reference marker, because that payload does not decode to a single reference.
+//
 // Note: This approach does not support use cases that rely on the ContextAware DataConverter interface as
 // workflow context is not available at the GRPC level.
 func NewPayloadCodecGRPCClientInterceptor(options PayloadCodecGRPCClientInterceptorOptions) (grpc.UnaryClientInterceptor, error) {
+	codecs := codecChain(options.Codecs)
 	return proxy.NewPayloadVisitorInterceptor(proxy.PayloadVisitorInterceptorOptions{
 		Outbound: &proxy.VisitPayloadsOptions{
 			Visitor: func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-				var err error
-				for i := len(options.Codecs) - 1; i >= 0; i-- {
-					if payloads, err = options.Codecs[i].Encode(payloads); err != nil {
-						return payloads, err
-					}
-				}
-
-				return payloads, nil
+				return encodeKeepingReferenceDetails(codecs, payloads)
 			},
 			SkipSearchAttributes: true,
 		},
 		Inbound: &proxy.VisitPayloadsOptions{
 			Visitor: func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
-				var err error
-				for _, codec := range options.Codecs {
-					if payloads, err = codec.Decode(payloads); err != nil {
-						return payloads, err
-					}
-				}
-
-				return payloads, nil
+				return decodeKeepingReferenceDetails(codecs, payloads)
 			},
 			SkipSearchAttributes: true,
 		},
 	})
+}
+
+// encodeKeepingReferenceDetails encodes all of the payloads as one batch. If the
+// codecs return one payload for each payload, RestoreReferenceDetails adds the
+// reference marker and ExternalPayloads to the result of each storage reference.
+// If the codecs return one payload for all of the payloads, that payload gets
+// the ExternalPayloads of all of the storage references. The server adds the
+// ExternalPayloads of all of the payloads in an event, so its totals stay
+// correct. For other numbers of payloads, the result does not change.
+func encodeKeepingReferenceDetails(codecs codecChain, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	references := storageReferenceIndexes(payloads)
+	result, err := codecs.Encode(payloads)
+	if err != nil {
+		return result, err
+	}
+	switch len(result) {
+	case len(payloads):
+		for _, i := range references {
+			extstore.RestoreReferenceDetails(result[i], payloads[i])
+		}
+	case 1:
+		if len(result[0].ExternalPayloads) == 0 {
+			for _, i := range references {
+				result[0].ExternalPayloads = append(result[0].ExternalPayloads, payloads[i].ExternalPayloads...)
+			}
+		}
+	}
+	return result, nil
+}
+
+// decodeKeepingReferenceDetails decodes all of the payloads as one batch. If the
+// codecs return one payload for each payload, restoreExternalPayloads copies
+// the ExternalPayloads of each storage reference to the result at the same
+// position. For other numbers of payloads, the result does not change.
+func decodeKeepingReferenceDetails(codecs codecChain, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	references := storageReferenceIndexes(payloads)
+	result, err := codecs.Decode(payloads)
+	if err != nil || len(result) != len(payloads) {
+		return result, err
+	}
+	for _, i := range references {
+		restoreExternalPayloads(result[i], payloads[i])
+	}
+	return result, nil
+}
+
+// storageReferenceIndexes returns the positions of the storage references in
+// payloads.
+func storageReferenceIndexes(payloads []*commonpb.Payload) []int {
+	var references []int
+	for i, p := range payloads {
+		if extstore.HasReferenceMarker(p) || extstore.IsStorageReference(p) {
+			references = append(references, i)
+		}
+	}
+	return references
+}
+
+// restoreExternalPayloads copies ExternalPayloads from encoded to decoded if
+// decoded is a storage reference without ExternalPayloads. A codec can return
+// the stored payload in place of the reference. A codec server with external
+// storage does this. That payload must not have the ExternalPayloads of the
+// reference.
+func restoreExternalPayloads(decoded, encoded *commonpb.Payload) {
+	if len(decoded.ExternalPayloads) == 0 && (extstore.HasReferenceMarker(decoded) || extstore.IsStorageReference(decoded)) {
+		decoded.ExternalPayloads = encoded.ExternalPayloads
+	}
 }
 
 // NewFailureGRPCClientInterceptorOptions holds interceptor options.
