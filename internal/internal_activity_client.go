@@ -23,7 +23,8 @@ const pollActivityTimeout = 60 * time.Second
 
 type (
 	// ClientStartActivityOptions contains configuration parameters for starting an activity execution.
-	// ID and TaskQueue are required. At least one of ScheduleToCloseTimeout or StartToCloseTimeout is required.
+	// ID and TaskQueue are required. A positive ScheduleToCloseTimeout or StartToCloseTimeout,
+	// or both handoff phase timeouts, is required.
 	// Other parameters are optional.
 	//
 	// Exposed as: [go.temporal.io/sdk/client.StartActivityOptions]
@@ -41,7 +42,7 @@ type (
 		// for the result: ExecuteActivity returns after the start RPC, and the context passed to
 		// ActivityHandle.Get controls the client-side wait. Use StartToCloseTimeout to limit a single attempt.
 		// The zero value of this uses default value.
-		// Either this option or StartToCloseTimeout is required: Defaults to unlimited.
+		// Required unless StartToCloseTimeout or both handoff phase timeouts are positive.
 		ScheduleToCloseTimeout time.Duration
 		// ScheduleToStartTimeout - Time that the Activity Task can stay in the Task Queue before it is picked up by
 		// a Worker. Do not specify this timeout unless using host specific Task Queues for Activity Tasks are being
@@ -57,11 +58,21 @@ type (
 		// to detect that an Activity that didn't complete on time. So this timeout should be as short as the longest
 		// possible execution of the Activity body. Potentially long running Activities must specify HeartbeatTimeout
 		// and call Activity.RecordHeartbeat(ctx, "my-heartbeat") periodically for timely failure detection.
-		// Either this option or ScheduleToCloseTimeout is required: Defaults to the ScheduleToCloseTimeout value.
+		// Without HandoffOptions, either this or ScheduleToCloseTimeout is required,
+		// and zero defaults to ScheduleToCloseTimeout.
 		StartToCloseTimeout time.Duration
 		// HeartbeatTimeout - Heartbeat interval. Activity must call Activity.RecordHeartbeat(ctx, "my-heartbeat")
 		// before this interval passes after the last heartbeat or the Activity starts.
+		// With HandoffOptions, this applies after accepted handoff; worker execution
+		// uses HandoffOptions.HeartbeatTimeout.
 		HeartbeatTimeout time.Duration
+		// HandoffOptions enables two-phase timeouts and retries when non-nil, including
+		// an empty group. Nil preserves legacy activity timeout and retry behavior.
+		// With this group present, zero StartToClose and phase timeouts are individually
+		// disabled; positive StartToClose spans both phases and handoff retries.
+		//
+		// NOTE: Experimental
+		HandoffOptions *HandoffOptions
 		// ActivityIDConflictPolicy - Defines what to do when trying to start an activity with the same ID as a
 		// running activity. Note that it is never valid to have two running instances of the same activity ID.
 		// See ActivityIDReusePolicy for handling activity ID duplication with a *closed* activity.
@@ -80,6 +91,8 @@ type (
 		//  - MaximumAttempts of 0 (unlimited)
 		// To disable retries, set MaximumAttempts to 1.
 		// The default RetryPolicy provided by the server can be overridden by the dynamic config.
+		// With HandoffOptions, this handles post-handoff failures and timeouts, plus
+		// StartToClose expiration in either phase.
 		RetryPolicy *RetryPolicy
 		// TypedSearchAttributes - Specifies Search Attributes that will be attached to the Activity Execution. Search Attributes
 		// are additional indexed information attributed to the Activity Execution and used for search and visibility. The Search
@@ -277,6 +290,7 @@ type (
 		StartDelay             time.Duration
 		RetryPolicy            *RetryPolicy
 		Priority               Priority
+		HandoffOptions         *HandoffOptions
 	}
 
 	// ClientActivityOptionsUpdate describes changes to an activity's options in
@@ -303,6 +317,26 @@ type (
 		RetryPolicy *ClientActivityOptionChange[RetryPolicy]
 		// If non-nil, change the priority.
 		Priority *ClientActivityOptionChange[Priority]
+		// HandoffEnabled explicitly enables or disables handoff. Nil sends only member
+		// updates; true resets to an empty group before applying HandoffOptionsUpdate;
+		// false removes the group.
+		// False cannot be combined with handoff member changes.
+		HandoffEnabled *bool
+		// HandoffOptionsUpdate changes individual members without replacing unspecified
+		// members, unless HandoffEnabled is true. Clearing a member retains the group.
+		HandoffOptionsUpdate *ClientActivityHandoffOptionsUpdate
+	}
+
+	// ClientActivityHandoffOptionsUpdate changes individual handoff settings.
+	//
+	// NOTE: Experimental
+	//
+	// Exposed as: [go.temporal.io/sdk/client.ActivityHandoffOptionsUpdate]
+	ClientActivityHandoffOptionsUpdate struct {
+		StartToHandoffTimeout *ClientActivityOptionChange[time.Duration]
+		HandoffToCloseTimeout *ClientActivityOptionChange[time.Duration]
+		HeartbeatTimeout      *ClientActivityOptionChange[time.Duration]
+		RetryPolicy           *ClientActivityOptionChange[RetryPolicy]
 	}
 
 	// ClientActivityOptionChange sets or clears one activity option when used with
@@ -326,7 +360,35 @@ func (u ClientActivityOptionsUpdate) isEmpty() bool {
 		u.HeartbeatTimeout == nil &&
 		u.StartDelay == nil &&
 		u.RetryPolicy == nil &&
-		u.Priority == nil
+		u.Priority == nil &&
+		u.HandoffEnabled == nil &&
+		u.HandoffOptionsUpdate.isEmpty()
+}
+
+func (u *ClientActivityHandoffOptionsUpdate) isEmpty() bool {
+	return u == nil || (u.StartToHandoffTimeout == nil &&
+		u.HandoffToCloseTimeout == nil && u.HeartbeatTimeout == nil && u.RetryPolicy == nil)
+}
+
+func (u ClientActivityOptionsUpdate) validate() error {
+	if u.HandoffEnabled != nil && !*u.HandoffEnabled && !u.HandoffOptionsUpdate.isEmpty() {
+		return errors.New("HandoffEnabled false cannot be combined with handoff member changes")
+	}
+	if u.HandoffOptionsUpdate != nil {
+		for _, field := range []struct {
+			name   string
+			change *ClientActivityOptionChange[time.Duration]
+		}{
+			{"StartToHandoffTimeout", u.HandoffOptionsUpdate.StartToHandoffTimeout},
+			{"HandoffToCloseTimeout", u.HandoffOptionsUpdate.HandoffToCloseTimeout},
+			{"HeartbeatTimeout", u.HandoffOptionsUpdate.HeartbeatTimeout},
+		} {
+			if field.change != nil && field.change.Value != nil && *field.change.Value < 0 {
+				return fmt.Errorf("negative HandoffOptionsUpdate.%s", field.name)
+			}
+		}
+	}
+	return nil
 }
 
 type (
@@ -365,26 +427,34 @@ type (
 	ClientActivityExecutionDescription struct {
 		ClientActivityExecutionInfo
 		// Raw server response this struct was built from.
-		RawResponse                *workflowservice.DescribeActivityExecutionResponse
-		ScheduleToCloseTimeout     time.Duration
-		ScheduleToStartTimeout     time.Duration
-		StartToCloseTimeout        time.Duration
-		HeartbeatTimeout           time.Duration
-		StartDelay                 time.Duration
-		RunState                   enumspb.PendingActivityState
-		LastHeartbeatTime          time.Time
-		LastStartedTime            time.Time
-		Attempt                    int32
-		TotalHeartbeatCount        int64
-		RetryPolicy                *RetryPolicy
-		ExpirationTime             time.Time
-		LastWorkerIdentity         string
-		CurrentRetryInterval       time.Duration
-		LastAttemptCompleteTime    time.Time
-		NextAttemptScheduleTime    time.Time
-		LastDeploymentVersion      *WorkerDeploymentVersion
-		Priority                   Priority
-		CanceledReason             string
+		RawResponse             *workflowservice.DescribeActivityExecutionResponse
+		ScheduleToCloseTimeout  time.Duration
+		ScheduleToStartTimeout  time.Duration
+		StartToCloseTimeout     time.Duration
+		HeartbeatTimeout        time.Duration
+		StartDelay              time.Duration
+		RunState                enumspb.PendingActivityState
+		LastHeartbeatTime       time.Time
+		LastStartedTime         time.Time
+		Attempt                 int32
+		TotalHeartbeatCount     int64
+		RetryPolicy             *RetryPolicy
+		ExpirationTime          time.Time
+		LastWorkerIdentity      string
+		CurrentRetryInterval    time.Duration
+		LastAttemptCompleteTime time.Time
+		NextAttemptScheduleTime time.Time
+		LastDeploymentVersion   *WorkerDeploymentVersion
+		Priority                Priority
+		CanceledReason          string
+		// HandoffOptions contains the server-resolved configuration, not current-phase substitutions.
+		HandoffOptions *HandoffOptions
+		HandoffAttempt int32
+		// HandoffTime is the most recent accepted handoff time, or zero if absent.
+		// It may remain populated after the activity is no longer handed off.
+		HandoffTime time.Time
+		// HandedOff is independent of RunState, including pending operator commands.
+		HandedOff                  bool
 		dataConverter              converter.DataConverter
 		callerFacingDataConverter  converter.DataConverter // result and heartbeat details; uses the propagated Nexus context, if any
 		failureConverter           converter.FailureConverter
@@ -678,6 +748,9 @@ func (h *clientActivityHandleImpl) UpdateOptions(
 	if update.isEmpty() {
 		return nil, errors.New("UpdateOptions requires at least one option change")
 	}
+	if err := update.validate(); err != nil {
+		return nil, err
+	}
 	if err := h.client.ensureInitialized(ctx); err != nil {
 		return nil, err
 	}
@@ -921,8 +994,16 @@ func (options *ClientStartActivityOptions) validateAndSetInRequest(request *work
 	if options.StartToCloseTimeout < 0 {
 		return errors.New("negative StartToCloseTimeout")
 	}
+	if err := options.HandoffOptions.validate(); err != nil {
+		return err
+	}
 	if options.StartToCloseTimeout == 0 && options.ScheduleToCloseTimeout == 0 {
-		return errors.New("at least one of ScheduleToCloseTimeout and StartToCloseTimeout is required")
+		if options.HandoffOptions == nil {
+			return errors.New("at least one of ScheduleToCloseTimeout and StartToCloseTimeout is required")
+		}
+		if options.HandoffOptions.StartToHandoffTimeout == 0 || options.HandoffOptions.HandoffToCloseTimeout == 0 {
+			return errors.New("a positive StartToCloseTimeout or ScheduleToCloseTimeout, or both handoff phase timeouts, is required")
+		}
 	}
 	searchAttrs, err := serializeTypedSearchAttributes(options.TypedSearchAttributes.GetUntypedValues())
 	if err != nil {
@@ -940,6 +1021,7 @@ func (options *ClientStartActivityOptions) validateAndSetInRequest(request *work
 	request.StartToCloseTimeout = durationpb.New(options.StartToCloseTimeout)
 	request.HeartbeatTimeout = durationpb.New(options.HeartbeatTimeout)
 	request.RetryPolicy = ConvertToPBRetryPolicy(options.RetryPolicy)
+	request.HandoffOptions = handoffOptionsToProto(options.HandoffOptions)
 	request.IdReusePolicy = options.ActivityIDReusePolicy
 	request.IdConflictPolicy = options.ActivityIDConflictPolicy
 	request.SearchAttributes = searchAttrs
@@ -1038,6 +1120,10 @@ func (w *workflowClientInterceptor) DescribeActivity(
 		v := workerDeploymentVersionFromProto(info.LastDeploymentVersion)
 		lastDeploymentVersion = &v
 	}
+	var handoffTime time.Time
+	if info.HandoffTime != nil {
+		handoffTime = info.HandoffTime.AsTime()
+	}
 
 	activityContext := converter.ActivitySerializationContext{
 		Namespace:    w.client.namespace,
@@ -1076,6 +1162,10 @@ func (w *workflowClientInterceptor) DescribeActivity(
 			LastHeartbeatTime:         info.LastHeartbeatTime.AsTime(),
 			LastStartedTime:           info.LastStartedTime.AsTime(),
 			Attempt:                   info.Attempt,
+			HandoffOptions:            handoffOptionsFromProto(info.GetHandoffOptions()),
+			HandoffAttempt:            info.GetHandoffAttempt(),
+			HandoffTime:               handoffTime,
+			HandedOff:                 info.GetHandedOff(),
 			TotalHeartbeatCount:       info.TotalHeartbeatCount,
 			RetryPolicy:               convertFromPBRetryPolicy(info.RetryPolicy),
 			ExpirationTime:            info.ExpirationTime.AsTime(),
@@ -1212,6 +1302,43 @@ func activityOptionsUpdateToProto(update ClientActivityOptionsUpdate) (*activity
 			options.Priority = ConvertToPBPriority(*c.Value)
 		}
 	}
+	var handoffPaths []string
+	if changes := update.HandoffOptionsUpdate; !changes.isEmpty() {
+		handoff := &activitypb.HandoffOptions{}
+		options.HandoffOptions = handoff
+		if c := changes.StartToHandoffTimeout; c != nil {
+			handoffPaths = append(handoffPaths, "handoff_options.start_to_handoff_timeout")
+			if c.Value != nil {
+				handoff.StartToHandoffTimeout = durationpb.New(*c.Value)
+			}
+		}
+		if c := changes.HandoffToCloseTimeout; c != nil {
+			handoffPaths = append(handoffPaths, "handoff_options.handoff_to_close_timeout")
+			if c.Value != nil {
+				handoff.HandoffToCloseTimeout = durationpb.New(*c.Value)
+			}
+		}
+		if c := changes.HeartbeatTimeout; c != nil {
+			handoffPaths = append(handoffPaths, "handoff_options.heartbeat_timeout")
+			if c.Value != nil {
+				handoff.HeartbeatTimeout = durationpb.New(*c.Value)
+			}
+		}
+		if c := changes.RetryPolicy; c != nil {
+			handoffPaths = append(handoffPaths, "handoff_options.retry_policy")
+			handoff.RetryPolicy = ConvertToPBRetryPolicy(c.Value)
+		}
+	}
+	if update.HandoffEnabled == nil {
+		paths = append(paths, handoffPaths...)
+	} else {
+		paths = append(paths, "handoff_options")
+		if !*update.HandoffEnabled {
+			options.HandoffOptions = nil
+		} else if options.HandoffOptions == nil {
+			options.HandoffOptions = &activitypb.HandoffOptions{}
+		}
+	}
 	return options, paths
 }
 
@@ -1225,6 +1352,7 @@ func activityOptionsFromProto(options *activitypb.ActivityOptions) *ClientActivi
 		StartDelay:             options.GetStartDelay().AsDuration(),
 		RetryPolicy:            convertFromPBRetryPolicy(options.GetRetryPolicy()),
 		Priority:               convertFromPBPriority(options.GetPriority()),
+		HandoffOptions:         handoffOptionsFromProto(options.GetHandoffOptions()),
 	}
 }
 
@@ -1235,6 +1363,9 @@ func (w *workflowClientInterceptor) UpdateActivityOptions(
 	options := &activitypb.ActivityOptions{}
 	var paths []string
 	if in.Update != nil {
+		if err := in.Update.validate(); err != nil {
+			return nil, err
+		}
 		options, paths = activityOptionsUpdateToProto(*in.Update)
 	}
 	// The handle doesn't do this, but an interceptor could.
