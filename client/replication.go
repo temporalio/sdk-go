@@ -66,3 +66,27 @@ func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWor
 func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
 	return internal.GetUpdateReplicationStatus(handle)
 }
+
+// WithReplication returns a context that makes client operations called with it synchronously replicated: the server
+// answers only once the namespace's passive cluster holds the write. It applies to CancelWorkflow, TerminateWorkflow,
+// ResetWorkflowExecution, UpdateWorkflowExecutionOptions, CompleteActivity / CompleteActivityByID (results, failures
+// and cancellations), and DescribeWorkflowExecution (replication-consistent read). Read the outcome with
+// GetReplicationStatusFromContext. Errors: *temporal.ReplicationUnavailableError (nothing written) and
+// *temporal.ReplicationUnconfirmedError (committed, outcome unknown: retry the same operation).
+//
+//	rctx := client.WithReplication(ctx, client.ReplicationOptions{OnUnavailable: client.ReplicationFail})
+//	err := c.TerminateWorkflow(rctx, workflowID, "", "fraud detected")
+//	confirmed := err == nil && client.GetReplicationStatusFromContext(rctx) == client.ReplicationConfirmed
+//
+// NOTE: Experimental.
+func WithReplication(ctx context.Context, opts ReplicationOptions) context.Context {
+	return internal.WithClientReplication(ctx, opts)
+}
+
+// GetReplicationStatusFromContext returns the replication status of the latest operation made with a WithReplication
+// context (ReplicationStatusNone if none was reported).
+//
+// NOTE: Experimental.
+func GetReplicationStatusFromContext(ctx context.Context) ReplicationStatus {
+	return internal.GetReplicationStatusFromContext(ctx)
+}
