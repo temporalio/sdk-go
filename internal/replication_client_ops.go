@@ -122,7 +122,11 @@ func replicationClientInterceptor(ctx context.Context, method string, req, reply
 		call.status = parseReplicationStatus(header)
 	}
 	call.mu.Unlock()
-	return mapClientOpReplicationError(err, attempt.sawUnconfirmed())
+	var requestID string
+	if r, ok := req.(interface{ GetRequestId() string }); ok {
+		requestID = r.GetRequestId() // cancel, reset: the server dedupes on it
+	}
+	return mapClientOpReplicationError(err, attempt.sawUnconfirmed(), requestID)
 }
 
 // replicationAttempts records, across the SDK's automatic gRPC retries, whether an attempt was
@@ -159,7 +163,7 @@ func isUnconfirmedStatus(err error) bool {
 }
 
 // mapClientOpReplicationError maps the final error of a replicated client operation.
-func mapClientOpReplicationError(err error, earlierUnconfirmed bool) error {
+func mapClientOpReplicationError(err error, earlierUnconfirmed bool, requestID string) error {
 	if err == nil {
 		return nil
 	}
@@ -168,22 +172,22 @@ func mapClientOpReplicationError(err error, earlierUnconfirmed bool) error {
 	case st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), replicationUnavailablePrefix):
 		if earlierUnconfirmed {
 			// An earlier attempt of this call was committed: "not applied" is not definitive.
-			return &ReplicationUnconfirmedError{msg: replicationUnconfirmedPrefix +
+			return &ReplicationUnconfirmedError{requestID: requestID, msg: replicationUnconfirmedPrefix +
 				" an earlier attempt was committed but not confirmed; later attempt rejected: " + st.Message(), cause: err}
 		}
 		return &ReplicationUnavailableError{msg: st.Message(), cause: err}
 	case isUnconfirmedStatus(err):
-		return &ReplicationUnconfirmedError{msg: st.Message(), cause: err}
+		return &ReplicationUnconfirmedError{requestID: requestID, msg: st.Message(), cause: err}
 	case st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
-		return &ReplicationUnconfirmedError{
+		return &ReplicationUnconfirmedError{requestID: requestID,
 			msg:   replicationUnconfirmedPrefix + " call ended before the write was confirmed; outcome unknown: " + err.Error(),
 			cause: err,
 		}
 	case earlierUnconfirmed && st.Code() == codes.NotFound:
 		// The retry found the target gone/closed: most likely closed by this call's own earlier,
 		// committed-but-unconfirmed attempt.
-		return &ReplicationUnconfirmedError{msg: replicationUnconfirmedPrefix +
+		return &ReplicationUnconfirmedError{requestID: requestID, msg: replicationUnconfirmedPrefix +
 			" an earlier attempt was committed but not confirmed; the retry found the target already closed: " + st.Message(), cause: err}
 	}
 	return err
