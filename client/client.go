@@ -1059,6 +1059,12 @@ type (
 	// NOTE: Experimental
 	ActivityOptionsUpdate = internal.ClientActivityOptionsUpdate
 
+	// ActivityHandoffOptionsUpdate changes individual handoff settings. A nil change
+	// leaves a member unchanged; a change with nil Value clears it.
+	//
+	// NOTE: Experimental
+	ActivityHandoffOptionsUpdate = internal.ClientActivityHandoffOptionsUpdate
+
 	// ActivityOptionChange sets or clears one activity option when used with
 	// ActivityOptionsUpdate.
 	//
