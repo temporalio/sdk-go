@@ -2019,10 +2019,15 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 
 	var updateResp *workflowservice.UpdateWorkflowExecutionResponse
 	seenStart := false
+	var replAttempts *replicationAttempts
+	attemptsCtx := ctx
+	if replTracker != nil {
+		attemptsCtx, replAttempts = withUpdateReplicationAttempts(ctx, true)
+	}
 	for {
 		multiResp, err := func() (*workflowservice.ExecuteMultiOperationResponse, error) {
 			grpcCtx, cancel := newGRPCContext(
-				ctx,
+				attemptsCtx,
 				grpcTimeout(pollUpdateTimeout),
 				grpcLongPoll(true),
 				grpcMetricsHandler(rpcMetricsHandler),
@@ -2040,10 +2045,10 @@ func (w *workflowClientInterceptor) updateWithStartWorkflow(
 			}
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+					return nil, updateCallTimeoutError(err, replAttempts)
 				}
 				if status := serviceerror.ToStatus(err); status.Code() == codes.Canceled || status.Code() == codes.DeadlineExceeded {
-					return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+					return nil, updateCallTimeoutError(err, replAttempts)
 				}
 				return nil, err
 			}
@@ -2514,6 +2519,8 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		return nil, err // fail closed (SURF-C-SDK1)
 	}
 	var replTracker *replicationCallTracker
+	// INV-UPD-1: records an Unconfirmed answer of any attempt (they are retried) for the deadline error.
+	attemptsCtx, replAttempts := withUpdateReplicationAttempts(ctx, in.Replication != nil)
 	for {
 		var err error
 		var callOpts []grpc.CallOption
@@ -2522,7 +2529,7 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 			callOpts = replTracker.callOptions()
 		}
 		resp, err = func() (*workflowservice.UpdateWorkflowExecutionResponse, error) {
-			grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(pollUpdateTimeout), grpcLongPoll(true), defaultGrpcRetryParameters(ctx))
+			grpcCtx, cancel := newGRPCContext(attemptsCtx, grpcTimeout(pollUpdateTimeout), grpcLongPoll(true), defaultGrpcRetryParameters(ctx))
 			defer cancel()
 
 			return w.client.workflowService.UpdateWorkflowExecution(grpcCtx, req, callOpts...)
@@ -2532,10 +2539,10 @@ func (w *workflowClientInterceptor) UpdateWorkflow(
 		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+				return nil, updateCallTimeoutError(err, replAttempts)
 			}
 			if status := serviceerror.ToStatus(err); status.Code() == codes.Canceled || status.Code() == codes.DeadlineExceeded {
-				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
+				return nil, updateCallTimeoutError(err, replAttempts)
 			}
 			return nil, err
 		}
