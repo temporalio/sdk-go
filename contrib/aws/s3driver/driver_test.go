@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -643,6 +644,59 @@ func TestObjectKey_ActivitySpecExample(t *testing.T) {
 		"v0/ns/payments%20prod/at/Capture%2FCharge/ai/activity%20id%2B42/ri/9e1d1fd9-2f8a-4c40-93e2-731f31b9268b/d/sha256/abc123",
 		objectKey(target, "", "abc123"),
 	)
+}
+
+func TestObjectKey_KeyAtLimitIsKept(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	prefix := "v0/ns/my-ns/wt/MyWorkflow/wi/"
+	suffix := "/ri/run-456/d/sha256/" + digest
+	target := converter.StorageDriverWorkflowInfo{
+		Namespace:    "my-ns",
+		WorkflowType: "MyWorkflow",
+		WorkflowID:   strings.Repeat("x", maxKeyBytes-len(prefix)-len(suffix)),
+		RunID:        "run-456",
+	}
+	key := objectKey(target, "", digest)
+	assert.Equal(t, prefix+target.WorkflowID+suffix, key)
+	assert.Len(t, key, maxKeyBytes)
+
+	target.WorkflowID += "x"
+	assert.Equal(t, "v0/ns/my-ns/d/sha256/"+digest, objectKey(target, "", digest))
+}
+
+func TestObjectKey_LongKeyFallback(t *testing.T) {
+	longID := strings.Repeat("x", 300)
+	workflowTarget := converter.StorageDriverWorkflowInfo{
+		Namespace:    longID,
+		WorkflowType: longID,
+		WorkflowID:   longID,
+		RunID:        longID,
+	}
+	key := objectKey(workflowTarget, "", "abc123")
+	assert.Equal(t, "v0/ns/"+longID+"/d/sha256/abc123", key)
+	assert.Equal(t, key, objectKey(workflowTarget, "ambient-ns", "abc123"))
+
+	activityTarget := converter.StorageDriverActivityInfo{
+		Namespace:    longID,
+		ActivityType: longID,
+		ActivityID:   longID,
+		RunID:        longID,
+	}
+	assert.Equal(t, key, objectKey(activityTarget, "ambient-ns", "abc123"))
+}
+
+func TestObjectKey_NexusInfoLongKeyFallback(t *testing.T) {
+	longName := strings.Repeat("x", 600)
+	target := converter.StorageDriverNexusInfo{Endpoint: "my-endpoint", Service: longName, Operation: longName}
+	assert.Equal(t, "v0/ep/my-endpoint/d/sha256/abc123", objectKey(target, "ambient-ns", "abc123"))
+}
+
+func TestObjectKey_LongNamespaceIsKept(t *testing.T) {
+	// The fallback keeps the namespace even when it alone is over the limit.
+	longNamespace := strings.Repeat("x", maxKeyBytes)
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectKey(nil, longNamespace, "abc123"))
+	target := converter.StorageDriverWorkflowInfo{Namespace: longNamespace, WorkflowType: "MyWorkflow"}
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectKey(target, "", "abc123"))
 }
 
 func TestSha256Hex(t *testing.T) {

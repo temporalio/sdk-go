@@ -19,6 +19,7 @@ const (
 	defaultDriverName     = "aws.s3driver"
 	hashAlgorithm         = "sha256"
 	keyVersion            = "v0"
+	maxKeyBytes           = 1024
 	s3SafeChars           = "!-_.*'()"
 
 	claimKeyBucket        = "bucket"
@@ -227,32 +228,33 @@ func (d *s3StorageDriver) Retrieve(
 // endpoint. Without either, it uses namespace.
 func objectKey(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
+	prefix := keyVersion + "/ns/" + percentEncode(namespace)
+	var contextSegments string
 	switch t := target.(type) {
 	case converter.StorageDriverWorkflowInfo:
-		return keyVersion +
-			"/ns/" + percentEncode(t.Namespace) +
-			"/wt/" + percentEncode(t.WorkflowType) +
+		prefix = keyVersion + "/ns/" + percentEncode(t.Namespace)
+		contextSegments = "/wt/" + percentEncode(t.WorkflowType) +
 			"/wi/" + percentEncode(t.WorkflowID) +
-			"/ri/" + percentEncode(t.RunID) +
-			digestSegment
+			"/ri/" + percentEncode(t.RunID)
 	case converter.StorageDriverActivityInfo:
-		return keyVersion +
-			"/ns/" + percentEncode(t.Namespace) +
-			"/at/" + percentEncode(t.ActivityType) +
+		prefix = keyVersion + "/ns/" + percentEncode(t.Namespace)
+		contextSegments = "/at/" + percentEncode(t.ActivityType) +
 			"/ai/" + percentEncode(t.ActivityID) +
-			"/ri/" + percentEncode(t.RunID) +
-			digestSegment
+			"/ri/" + percentEncode(t.RunID)
 	case converter.StorageDriverNexusInfo:
 		// Without an endpoint there is no authorization scope to key by.
 		if t.Endpoint != "" {
-			return keyVersion +
-				"/ep/" + percentEncode(t.Endpoint) +
-				"/sv/" + percentEncode(t.Service) +
-				"/op/" + percentEncode(t.Operation) +
-				digestSegment
+			prefix = keyVersion + "/ep/" + percentEncode(t.Endpoint)
+			contextSegments = "/sv/" + percentEncode(t.Service) +
+				"/op/" + percentEncode(t.Operation)
 		}
 	}
-	return keyVersion + "/ns/" + percentEncode(namespace) + digestSegment
+	if key := prefix + contextSegments + digestSegment; len(key) <= maxKeyBytes {
+		return key
+	}
+	// Keep the namespace or endpoint scope for authorization policies. A key
+	// that is still too long is left for S3 to reject.
+	return prefix + digestSegment
 }
 
 // describeClient returns ", k=v, k=v" diagnostic info from the client's

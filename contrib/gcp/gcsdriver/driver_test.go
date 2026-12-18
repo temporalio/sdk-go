@@ -636,12 +636,46 @@ func TestObjectName_LongNameFallback(t *testing.T) {
 	name := objectName(target, "", "abc123")
 	assert.Equal(t, "v0/ns/"+longID+"/d/sha256/abc123", name)
 	assert.Equal(t, name, objectName(target, "ambient-ns", "abc123"))
+
+	activityTarget := converter.StorageDriverActivityInfo{
+		Namespace:    longID,
+		ActivityType: longID,
+		ActivityID:   longID,
+		RunID:        longID,
+	}
+	assert.Equal(t, name, objectName(activityTarget, "ambient-ns", "abc123"))
 }
 
 func TestObjectName_NexusInfoLongNameFallback(t *testing.T) {
 	longName := strings.Repeat("x", 600)
 	target := converter.StorageDriverNexusInfo{Endpoint: "my-endpoint", Service: longName, Operation: longName}
 	assert.Equal(t, "v0/ep/my-endpoint/d/sha256/abc123", objectName(target, "ambient-ns", "abc123"))
+}
+
+func TestObjectName_NameAtLimitIsKept(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	prefix := "v0/ns/my-ns/wt/MyWorkflow/wi/"
+	suffix := "/ri/run-456/d/sha256/" + digest
+	target := converter.StorageDriverWorkflowInfo{
+		Namespace:    "my-ns",
+		WorkflowType: "MyWorkflow",
+		WorkflowID:   strings.Repeat("x", maxGCSObjectNameBytes-len(prefix)-len(suffix)),
+		RunID:        "run-456",
+	}
+	name := objectName(target, "", digest)
+	assert.Equal(t, prefix+target.WorkflowID+suffix, name)
+	assert.Len(t, name, maxGCSObjectNameBytes)
+
+	target.WorkflowID += "x"
+	assert.Equal(t, "v0/ns/my-ns/d/sha256/"+digest, objectName(target, "", digest))
+}
+
+func TestObjectName_LongNamespaceIsKept(t *testing.T) {
+	// The fallback keeps the namespace even when it alone is over the limit.
+	longNamespace := strings.Repeat("x", maxGCSObjectNameBytes)
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectName(nil, longNamespace, "abc123"))
+	target := converter.StorageDriverWorkflowInfo{Namespace: longNamespace, WorkflowType: "MyWorkflow"}
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectName(target, "", "abc123"))
 }
 
 func TestEncodeObjectNameSegment_Empty(t *testing.T) {

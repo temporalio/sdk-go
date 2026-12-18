@@ -78,6 +78,8 @@ v0/ns/<namespace>/d/sha256/<hash>
 
 Characters outside S3's safe set (alphanumerics and `!-_.*'()`) are percent-encoded per byte of their UTF-8 representation. Empty segments are replaced with `null`.
 
+A key that would exceed S3's 1,024-byte limit keeps only its Namespace or Endpoint scope: `v0/ns/<namespace>/d/sha256/<hash>` or `v0/ep/<endpoint>/d/sha256/<hash>`.
+
 ## Notes
 
 - Nexus Operation payloads are scoped by Endpoint, not Namespace: the caller and the handler of an Operation can run in different Namespaces, and each reads what the other stores. Grant both access to the `v0/ep/<endpoint>/` prefix. Until both sides run an SDK version with Nexus targets against server 1.30.0 or later, some of an Operation's payloads are written outside `v0/ep/`, scoped by the writing side's Namespace instead: by a handler on an older server or SDK version, and by a caller on an older SDK version. Until then, also grant each side read access to the other side's `v0/ns/<namespace>/` prefix.
