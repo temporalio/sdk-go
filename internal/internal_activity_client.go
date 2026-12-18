@@ -981,13 +981,8 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 	}, nil
 }
 
-func (options *ClientStartActivityOptions) validateAndSetInRequest(request *workflowservice.StartActivityExecutionRequest, dataConverter converter.DataConverter) error {
-	if options.ID == "" {
-		return errors.New("activity ID is required")
-	}
-	if options.TaskQueue == "" {
-		return errors.New("task queue is required")
-	}
+// ValidateActivityStartTimeouts validates timeout coverage for client and Nexus activity starts.
+func ValidateActivityStartTimeouts(options ClientStartActivityOptions) error {
 	if options.ScheduleToCloseTimeout < 0 {
 		return errors.New("negative ScheduleToCloseTimeout")
 	}
@@ -1004,6 +999,19 @@ func (options *ClientStartActivityOptions) validateAndSetInRequest(request *work
 		if options.HandoffOptions.StartToHandoffTimeout == 0 || options.HandoffOptions.HandoffToCloseTimeout == 0 {
 			return errors.New("a positive StartToCloseTimeout or ScheduleToCloseTimeout, or both handoff phase timeouts, is required")
 		}
+	}
+	return nil
+}
+
+func (options *ClientStartActivityOptions) validateAndSetInRequest(request *workflowservice.StartActivityExecutionRequest, dataConverter converter.DataConverter) error {
+	if options.ID == "" {
+		return errors.New("activity ID is required")
+	}
+	if options.TaskQueue == "" {
+		return errors.New("task queue is required")
+	}
+	if err := ValidateActivityStartTimeouts(*options); err != nil {
+		return err
 	}
 	searchAttrs, err := serializeTypedSearchAttributes(options.TypedSearchAttributes.GetUntypedValues())
 	if err != nil {

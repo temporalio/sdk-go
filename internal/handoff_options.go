@@ -10,6 +10,9 @@ import (
 
 // HandoffOptions configures the worker-submission and external-completion phases of an activity.
 //
+// The server clamps handoff timeouts to the activity's StartToCloseTimeout and
+// ScheduleToCloseTimeout.
+//
 // Exposed as: [go.temporal.io/sdk/temporal.HandoffOptions]
 type HandoffOptions struct {
 	// StartToHandoffTimeout limits each worker delivery until the server accepts handoff.

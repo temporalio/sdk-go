@@ -2681,7 +2681,7 @@ func TestWorkflowTestSuite_ActivityBackedNexusOperationValidation(t *testing.T) 
 		{
 			name:                 "missing close timeouts",
 			mode:                 "missing-timeouts",
-			expectedError:        "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
+			expectedError:        "at least one of ScheduleToCloseTimeout and StartToCloseTimeout is required",
 			expectedHandlerError: string(nexus.HandlerErrorTypeInternal),
 		},
 		{

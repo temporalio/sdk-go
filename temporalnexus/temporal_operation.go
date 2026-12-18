@@ -427,8 +427,8 @@ func validateUpdateWorkflowNexusOperation(u client.UpdateWorkflowOptions) error 
 // The activity parameter must have the signature func(context.Context, I) (O, error). For
 // activities that don't follow this signature, use [StartUntypedActivity].
 //
-// activityOpts must specify an ID and at least one of StartToCloseTimeout
-// or ScheduleToCloseTimeout. TaskQueue defaults to the current worker's task queue when empty.
+// activityOpts must specify an ID and a positive StartToCloseTimeout or ScheduleToCloseTimeout,
+// or both handoff phase timeouts. TaskQueue defaults to the current worker's task queue when empty.
 //
 // Use this package-level function for compatibility with Go versions before 1.27. When building
 // with Go 1.27 or later, the same operation is also available as a method on [NexusClient].
@@ -500,10 +500,10 @@ func startActivity[R any](
 	if activityOpts.TaskQueue == "" {
 		activityOpts.TaskQueue = nctx.TaskQueue
 	}
-	if activityOpts.ScheduleToCloseTimeout == 0 && activityOpts.StartToCloseTimeout == 0 {
+	if err := internal.ValidateActivityStartTimeouts(activityOpts); err != nil {
 		return TemporalOperationResult[R]{}, &nexus.HandlerError{
 			Type:    nexus.HandlerErrorTypeInternal,
-			Message: "at least one of StartToCloseTimeout or ScheduleToCloseTimeout is required",
+			Message: err.Error(),
 		}
 	}
 

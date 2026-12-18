@@ -6,6 +6,9 @@ import "go.temporal.io/sdk/internal"
 // of an activity. Individual zero timeouts are disabled. At least one activity
 // StartToClose or ScheduleToClose timeout, or both phase timeouts, must be positive.
 //
+// The server clamps handoff timeouts to the activity's StartToCloseTimeout and
+// ScheduleToCloseTimeout.
+//
 // External submissions must be idempotent: a retry does not stop external work.
 // Upgrade every worker on the task queue before enabling handoff options.
 //
