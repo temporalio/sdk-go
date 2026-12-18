@@ -208,15 +208,6 @@ type (
 		//
 		// NOTE: Experimental
 		Summary string
-
-		// Replication - NOT SUPPORTED for local activities; setting it makes ExecuteLocalActivity fail. A local
-		// activity runs inside the workflow task, so its side effect happens before the server records anything and
-		// cannot be held. Use a regular activity with ActivityOptions.Replication, or call workflow.AwaitReplicated
-		// after the local activity to protect its recorded result. The workflow.WithReplication context default does
-		// not apply to local activities.
-		//
-		// NOTE: Experimental
-		Replication *ReplicationOptions
 	}
 )
 

@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -110,11 +109,18 @@ func (o ReplicationOnUnavailable) String() string {
 type ReplicationOptions struct {
 	// OnUnavailable selects fail vs. fall back to async. Default: ReplicationFail.
 	OnUnavailable ReplicationOnUnavailable
-	// Timeout bounds how long the server waits for the passive to confirm one barrier attempt. For starts it is the
-	// deadline after which the start is reported unconfirmed (ReplicationFail) or falls back (ReplicationAsync). For
-	// activities with ReplicationAsync it is how long an unconfirmed activity is held before being released
-	// asynchronously; with ReplicationFail it only bounds each confirmation attempt (the hold itself is governed by
-	// FailDispatchAfter). Zero uses the server default.
+	// Timeout bounds how long the server waits for the passive to confirm ONE attempt. Zero uses the server default
+	// (2s).
+	//   - Client calls (start, signal, update) with ReplicationFail: when it elapses the server answers
+	//     "unconfirmed", and the SDK automatically retries the same request (same request ID, so it dedupes and
+	//     re-runs the confirmation). The call therefore returns ReplicationUnconfirmedError only when the call's own
+	//     deadline runs out: the context deadline, or for starts and signals at most max(10s, Timeout+5s). Bound the
+	//     total wait with the context, not with Timeout.
+	//   - Client calls with ReplicationAsync: after Timeout the write is released unconfirmed and the call returns
+	//     ReplicationAsyncFallback.
+	//   - Activities with ReplicationAsync: how long an unconfirmed activity is held before it is released
+	//     asynchronously. With ReplicationFail it only bounds each confirmation attempt; the hold itself is governed
+	//     by FailDispatchAfter.
 	Timeout time.Duration
 	// FailDispatchAfter - OPT-IN fail-fast for replicated activities (and the AwaitReplicated barrier) with
 	// ReplicationFail. Ignored for workflow and child-workflow starts.
@@ -211,11 +217,33 @@ func (e *ReplicationUnavailableError) Unwrap() error { return e.cause }
 //
 // Exposed as: [go.temporal.io/sdk/temporal.ReplicationUnconfirmedError]
 type ReplicationUnconfirmedError struct {
-	msg   string
-	cause error
+	msg       string
+	requestID string
+	cause     error
 }
 
 func (e *ReplicationUnconfirmedError) Error() string { return e.msg }
+
+// RequestID returns the request ID the unconfirmed call was sent with (the generated one when the caller did not set
+// StartWorkflowOptions.RequestID / SignalWorkflowOptions.RequestID), so an application-level retry can reuse it and
+// dedupe to the same write. Empty for updates (they dedupe by UpdateID) and for errors created without one.
+func (e *ReplicationUnconfirmedError) RequestID() string { return e.requestID }
+
+// NewReplicationUnavailableError creates a ReplicationUnavailableError, e.g. to return it from a mocked client in
+// tests.
+//
+// Exposed as: [go.temporal.io/sdk/temporal.NewReplicationUnavailableError]
+func NewReplicationUnavailableError(msg string, cause error) *ReplicationUnavailableError {
+	return &ReplicationUnavailableError{msg: msg, cause: cause}
+}
+
+// NewReplicationUnconfirmedError creates a ReplicationUnconfirmedError, e.g. to return it from a mocked client in
+// tests.
+//
+// Exposed as: [go.temporal.io/sdk/temporal.NewReplicationUnconfirmedError]
+func NewReplicationUnconfirmedError(msg, requestID string, cause error) *ReplicationUnconfirmedError {
+	return &ReplicationUnconfirmedError{msg: msg, requestID: requestID, cause: cause}
+}
 
 // Unwrap returns the underlying service error.
 func (e *ReplicationUnconfirmedError) Unwrap() error { return e.cause }
@@ -338,7 +366,7 @@ func parseReplicationStatus(md metadata.MD) ReplicationStatus {
 // A client-side deadline or cancellation is also mapped to ReplicationUnconfirmedError: the start may have been
 // committed (and may be held waiting for the passive), so its outcome is unknown and it must never be treated as
 // "not started".
-func mapReplicationError(err error) error {
+func mapReplicationError(err error, requestID string) error {
 	if err == nil {
 		return nil
 	}
@@ -347,12 +375,13 @@ func mapReplicationError(err error) error {
 	case st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), replicationUnavailablePrefix):
 		return &ReplicationUnavailableError{msg: st.Message(), cause: err}
 	case st.Code() == codes.Unavailable && strings.Contains(st.Message(), replicationUnconfirmedPrefix):
-		return &ReplicationUnconfirmedError{msg: st.Message(), cause: err}
+		return &ReplicationUnconfirmedError{msg: st.Message(), requestID: requestID, cause: err}
 	case st.Code() == codes.DeadlineExceeded || st.Code() == codes.Canceled ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		return &ReplicationUnconfirmedError{
-			msg:   replicationUnconfirmedPrefix + " call ended before the start was confirmed; outcome unknown: " + err.Error(),
-			cause: err,
+			msg:       replicationUnconfirmedPrefix + " call ended before the write was confirmed; outcome unknown: " + err.Error(),
+			requestID: requestID,
+			cause:     err,
 		}
 	}
 	return err
@@ -386,7 +415,8 @@ type replicationContextKey struct{}
 
 // WithReplication returns a context whose activities and child workflows are synchronously replicated with opts,
 // unless they set ActivityOptions.Replication / ChildWorkflowOptions.Replication explicitly (explicit wins). Local
-// activities are not affected (they cannot be held before dispatch; see LocalActivityOptions.Replication).
+// activities are not affected (a local activity runs inside the workflow task, so its side effect cannot be held;
+// call AwaitReplicated after it to protect its recorded result).
 //
 // Exposed as: [go.temporal.io/sdk/workflow.WithReplication]
 func WithReplication(ctx Context, opts ReplicationOptions) Context {
@@ -489,11 +519,6 @@ func registerReplicationBarrierActivity(r *registry) {
 	}
 }
 
-var errReplicationOnLocalActivity = errors.New(
-	"replication is not supported for local activities: a local activity runs inside the workflow task, so its side " +
-		"effect happens before the server records anything and cannot be held; use a regular activity with " +
-		"ActivityOptions.Replication, or call workflow.AwaitReplicated after the local activity to protect its result")
-
 func copyReplicationOptions(o *ReplicationOptions) *ReplicationOptions {
 	if o == nil {
 		return nil
@@ -504,13 +529,20 @@ func copyReplicationOptions(o *ReplicationOptions) *ReplicationOptions {
 
 // ---------------------------------------------------------------- replicated client signals
 
-type signalReplicationContextKey struct{}
+// replicationStatusSinkKey carries an OUTPUT slot for the replication status of a call whose interceptor method
+// returns only an error (SignalWorkflow). Options never travel this way (they are fields of the interceptor input, so
+// interceptors can see and change them); losing the sink only loses the report (status None = not replicated), which
+// is fail-safe.
+type replicationStatusSinkKey struct{}
 
-// signalReplicationCall carries one replicated signal call through the client interceptor chain.
-type signalReplicationCall struct {
-	opts      *ReplicationOptions
-	requestID string
-	status    ReplicationStatus // out
+func withReplicationStatusSink(ctx context.Context, sink *ReplicationStatus) context.Context {
+	return context.WithValue(ctx, replicationStatusSinkKey{}, sink)
+}
+
+func reportReplicationStatus(ctx context.Context, st ReplicationStatus) {
+	if sink, ok := ctx.Value(replicationStatusSinkKey{}).(*ReplicationStatus); ok && sink != nil {
+		*sink = st
+	}
 }
 
 // SignalWorkflowOptions are the arguments of SignalWorkflowWithReplication.
@@ -548,15 +580,24 @@ func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWor
 	if err := validateReplicationOptions(opts.Replication); err != nil {
 		return ReplicationStatusNone, err
 	}
-	call := &signalReplicationCall{opts: copyReplicationOptions(opts.Replication), requestID: opts.RequestID}
-	if call.requestID == "" {
-		call.requestID = uuid.NewString() // stable across the SDK's automatic gRPC retries (one request object)
-	}
-	ctx = context.WithValue(ctx, signalReplicationContextKey{}, call)
-	if err := wc.SignalWorkflow(ctx, opts.WorkflowID, opts.RunID, opts.SignalName, opts.Arg); err != nil {
+	if err := wc.ensureInitialized(ctx); err != nil {
 		return ReplicationStatusNone, err
 	}
-	return call.status, nil
+	var status ReplicationStatus
+	ctx = withReplicationStatusSink(contextWithNewHeader(ctx), &status)
+	// Options travel in the interceptor input (visible to and overridable by interceptors), not in ctx.
+	err := wc.interceptor.SignalWorkflow(ctx, &ClientSignalWorkflowInput{
+		WorkflowID:  opts.WorkflowID,
+		RunID:       opts.RunID,
+		SignalName:  opts.SignalName,
+		Arg:         opts.Arg,
+		RequestID:   opts.RequestID,
+		Replication: copyReplicationOptions(opts.Replication),
+	})
+	if err != nil {
+		return ReplicationStatusNone, err
+	}
+	return status, nil
 }
 
 // mapUpdateReplicationError maps the sync-replication errors of an update call (UpdateWorkflowExecution,

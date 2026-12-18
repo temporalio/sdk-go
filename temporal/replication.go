@@ -16,3 +16,18 @@ type (
 // ReplicationUnavailableFailureType is the ApplicationError type of a replicated activity that the server failed
 // because its dispatch could not be confirmed (ReplicationFail).
 const ReplicationUnavailableFailureType = internal.ReplicationUnavailableFailureType
+
+// NewReplicationUnavailableError creates a ReplicationUnavailableError, e.g. to return it from a mocked client in tests.
+//
+// NOTE: Experimental
+func NewReplicationUnavailableError(msg string, cause error) *ReplicationUnavailableError {
+	return internal.NewReplicationUnavailableError(msg, cause)
+}
+
+// NewReplicationUnconfirmedError creates a ReplicationUnconfirmedError carrying the request ID of the unconfirmed call,
+// e.g. to return it from a mocked client in tests.
+//
+// NOTE: Experimental
+func NewReplicationUnconfirmedError(msg, requestID string, cause error) *ReplicationUnconfirmedError {
+	return internal.NewReplicationUnconfirmedError(msg, requestID, cause)
+}

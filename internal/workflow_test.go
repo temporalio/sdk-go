@@ -77,7 +77,6 @@ func TestGetLocalActivityOptions(t *testing.T) {
 		StartToCloseTimeout:    time.Hour,
 		RetryPolicy:            newTestRetryPolicy(),
 		Summary:                "local activity summary",
-		Replication:            &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: time.Second, FailDispatchAfter: time.Minute},
 	}
 
 	assertNonZero(t, opts)
