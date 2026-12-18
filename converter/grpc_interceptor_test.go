@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/enums/v1"
@@ -15,7 +18,9 @@ import (
 	"go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 var zlibDataConverter = NewCodecDataConverter(
@@ -76,6 +81,88 @@ func TestPayloadCodecGRPCClientInterceptor(t *testing.T) {
 	require.NoError(err)
 
 	require.Equal("json/plain", payloadEncoding(response.Input))
+}
+
+func TestPayloadCodecGRPCClientInterceptor_RemoteHTTPClientErrors(t *testing.T) {
+	server, err := startTestGRPCServer()
+	require.NoError(t, err)
+	t.Cleanup(server.Stop)
+
+	tests := []struct {
+		name       string
+		httpStatus int
+		wantCode   codes.Code
+	}{
+		{
+			name:       "401 Unauthorized",
+			httpStatus: http.StatusUnauthorized,
+			wantCode:   codes.Unauthenticated,
+		},
+		{
+			name:       "403 Forbidden",
+			httpStatus: http.StatusForbidden,
+			wantCode:   codes.PermissionDenied,
+		},
+		{
+			name:       "400 Bad Request",
+			httpStatus: http.StatusBadRequest,
+			wantCode:   codes.InvalidArgument,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const responseBody = "invalid bearer token"
+			codecServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.httpStatus)
+				_, _ = w.Write([]byte(responseBody))
+			}))
+			defer codecServer.Close()
+
+			interceptor, err := NewPayloadCodecGRPCClientInterceptor(
+				PayloadCodecGRPCClientInterceptorOptions{
+					Codecs: []PayloadCodec{
+						NewRemotePayloadCodec(RemotePayloadCodecOptions{
+							Endpoint: codecServer.URL,
+						}),
+					},
+				},
+			)
+			require.NoError(t, err)
+
+			conn, err := grpc.NewClient(
+				server.addr,
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithChainUnaryInterceptor(interceptor),
+			)
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+
+			client := workflowservice.NewWorkflowServiceClient(conn)
+
+			t.Run("decode", func(t *testing.T) {
+				_, err := client.PollActivityTaskQueue(
+					t.Context(),
+					&workflowservice.PollActivityTaskQueueRequest{},
+				)
+				require.Error(t, err)
+				assert.Equal(t, tc.wantCode, status.Code(err), "expected gRPC code %s, got %s (err=%v)", tc.wantCode, status.Code(err), err)
+				assert.ErrorContains(t, err, responseBody)
+			})
+
+			t.Run("encode", func(t *testing.T) {
+				_, err := client.StartWorkflowExecution(
+					t.Context(),
+					&workflowservice.StartWorkflowExecutionRequest{
+						Input: unencodedPayloads(),
+					},
+				)
+				require.Error(t, err)
+				assert.Equal(t, tc.wantCode, status.Code(err), "expected gRPC code %s, got %s (err=%v)", tc.wantCode, status.Code(err), err)
+				assert.ErrorContains(t, err, responseBody)
+			})
+		})
+	}
 }
 
 func TestFailureGRPCClientInterceptor(t *testing.T) {
