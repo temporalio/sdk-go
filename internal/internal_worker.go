@@ -1569,6 +1569,17 @@ func (aw *AggregatedWorker) start() (err error) {
 		}
 	}
 
+	if aw.client.workerHeartbeatInterval > 0 {
+		if err := aw.joinHeartbeatNamespace(); err != nil {
+			return fmt.Errorf("failed to register heartbeat worker: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				aw.leaveHeartbeatNamespace()
+			}
+		}()
+	}
+
 	// Poller behavior can depend on namespace capabilities, so workflow and
 	// activity scalable task pollers are initialized only after those capabilities
 	// have been resolved.
@@ -1598,15 +1609,6 @@ func (aw *AggregatedWorker) start() (err error) {
 			}
 			return err
 		}
-	}
-
-	if aw.client.workerHeartbeatInterval > 0 {
-		aw.client.heartbeatManager.attachToRunningWorker(aw)
-		defer func() {
-			if err != nil {
-				aw.unregisterHeartbeatWorker()
-			}
-		}()
 	}
 
 	if !util.IsInterfaceNil(aw.sessionWorker) && len(aw.registry.getRegisteredActivities()) > 0 {
@@ -1662,9 +1664,7 @@ func (aw *AggregatedWorker) start() (err error) {
 	}
 
 	if aw.client.workerHeartbeatInterval > 0 {
-		if err := aw.registerHeartbeatWorker(); err != nil {
-			return fmt.Errorf("failed to register heartbeat worker: %w", err)
-		}
+		aw.startHeartbeating()
 	}
 	aw.logger.Info("Started Worker")
 	return nil
@@ -1800,7 +1800,7 @@ func (aw *AggregatedWorker) stop() {
 		WorkerInstanceKey: aw.workerInstanceKey,
 	})
 
-	aw.unregisterHeartbeatWorker()
+	aw.leaveHeartbeatNamespace()
 	if aw.cacheLease != nil {
 		aw.cacheLease.release()
 	}
@@ -1832,18 +1832,25 @@ func (aw *AggregatedWorker) pollerTargets() map[string]int32 {
 	return targets
 }
 
-func (aw *AggregatedWorker) registerHeartbeatWorker() error {
+func (aw *AggregatedWorker) joinHeartbeatNamespace() error {
 	if aw.client.heartbeatManager == nil {
 		return nil
 	}
-	return aw.client.heartbeatManager.registerWorker(aw)
+	return aw.client.heartbeatManager.joinNamespace(aw)
 }
 
-func (aw *AggregatedWorker) unregisterHeartbeatWorker() {
+func (aw *AggregatedWorker) startHeartbeating() {
 	if aw.client.heartbeatManager == nil {
 		return
 	}
-	aw.client.heartbeatManager.unregisterWorker(aw)
+	aw.client.heartbeatManager.startHeartbeating(aw)
+}
+
+func (aw *AggregatedWorker) leaveHeartbeatNamespace() {
+	if aw.client.heartbeatManager == nil {
+		return
+	}
+	aw.client.heartbeatManager.leaveNamespace(aw)
 }
 
 // heartbeatSuccess is invoked by the shared namespace heartbeat worker once the server has
