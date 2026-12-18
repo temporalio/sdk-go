@@ -2079,15 +2079,37 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 		Links:      links,
 	}
 
+	replSignal, _ := ctx.Value(signalReplicationContextKey{}).(*signalReplicationCall)
+
 	if requestID, ok := ctx.Value(NexusOperationRequestIDKey).(string); ok && requestID != "" {
 		request.RequestId = requestID
+	} else if replSignal != nil && replSignal.requestID != "" {
+		request.RequestId = replSignal.requestID
 	} else {
 		request.RequestId = uuid.NewString()
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	sgCtxOpts := []func(builder *grpcContextBuilder){defaultGrpcRetryParameters(ctx)}
+	var replTracker *replicationCallTracker
+	var callOpts []grpc.CallOption
+	if replSignal != nil && replSignal.opts != nil {
+		if request.Header, err = withReplicationHeader(request.Header, replSignal.opts); err != nil {
+			return err
+		}
+		replTracker = &replicationCallTracker{}
+		callOpts = replTracker.callOptions()
+		sgCtxOpts = append(sgCtxOpts, grpcTimeout(replicatedStartRPCTimeout(replSignal.opts)))
+	}
+
+	grpcCtx, cancel := newGRPCContext(ctx, sgCtxOpts...)
 	defer cancel()
-	_, err = w.client.workflowService.SignalWorkflowExecution(grpcCtx, request)
+	_, err = w.client.workflowService.SignalWorkflowExecution(grpcCtx, request, callOpts...)
+	if replTracker != nil {
+		err = mapReplicationError(err)
+		if err == nil {
+			replSignal.status = parseReplicationStatus(replTracker.header)
+		}
+	}
 	return err
 }
 

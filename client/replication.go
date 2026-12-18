@@ -1,6 +1,10 @@
 package client
 
-import "go.temporal.io/sdk/internal"
+import (
+	"context"
+
+	"go.temporal.io/sdk/internal"
+)
 
 // Synchronous ("sync + hold") cross-cluster replication. See StartWorkflowOptions.Replication and
 // SYNC_REPLICATION.md.
@@ -41,4 +45,16 @@ const (
 // GetReplicationStatus returns the replication status of a started run (ReplicationStatusNone if not reported).
 func GetReplicationStatus(run WorkflowRun) ReplicationStatus {
 	return internal.GetReplicationStatus(run)
+}
+
+// SignalWorkflowOptions are the arguments of SignalWorkflowWithReplication.
+type SignalWorkflowOptions = internal.SignalWorkflowOptions
+
+// SignalWorkflowWithReplication sends a signal, optionally with sync replication, and reports its replication status
+// (ReplicationStatusNone when not requested or not reported). Errors: *temporal.ReplicationUnavailableError (not
+// committed) and *temporal.ReplicationUnconfirmedError (committed, outcome unknown: retry with the same RequestID).
+//
+// NOTE: Experimental.
+func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWorkflowOptions) (ReplicationStatus, error) {
+	return internal.SignalWorkflowWithReplication(ctx, c, opts)
 }

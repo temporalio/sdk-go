@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -499,4 +500,61 @@ func copyReplicationOptions(o *ReplicationOptions) *ReplicationOptions {
 	}
 	c := *o
 	return &c
+}
+
+// ---------------------------------------------------------------- replicated client signals
+
+type signalReplicationContextKey struct{}
+
+// signalReplicationCall carries one replicated signal call through the client interceptor chain.
+type signalReplicationCall struct {
+	opts      *ReplicationOptions
+	requestID string
+	status    ReplicationStatus // out
+}
+
+// SignalWorkflowOptions are the arguments of SignalWorkflowWithReplication.
+//
+// Exposed as: [go.temporal.io/sdk/client.SignalWorkflowOptions]
+type SignalWorkflowOptions struct {
+	WorkflowID string
+	RunID      string
+	SignalName string
+	Arg        interface{}
+	// RequestID dedupes the signal on the server; reuse it across application-level retries of the SAME logical
+	// signal (e.g. after ReplicationUnconfirmedError). Generated if empty.
+	RequestID string
+	// Replication requests sync ("sync + hold") replication of the signal. Nil = ordinary signal.
+	Replication *ReplicationOptions
+}
+
+// SignalWorkflowWithReplication sends a signal and reports its replication status (ReplicationStatusNone when not
+// requested or not reported). With ReplicationConfirmed the signal is on both clusters. Errors are mapped like a sync
+// start: *ReplicationUnavailableError (not committed) and *ReplicationUnconfirmedError (committed, outcome unknown;
+// retry with the same RequestID). The Client interface is unchanged; c must be a client created by this SDK.
+//
+// Exposed as: [go.temporal.io/sdk/client.SignalWorkflowWithReplication]
+func SignalWorkflowWithReplication(ctx context.Context, c Client, opts SignalWorkflowOptions) (ReplicationStatus, error) {
+	if opts.Replication == nil && opts.RequestID == "" {
+		return ReplicationStatusNone, c.SignalWorkflow(ctx, opts.WorkflowID, opts.RunID, opts.SignalName, opts.Arg)
+	}
+	wc, ok := c.(*WorkflowClient)
+	if !ok {
+		if opts.Replication == nil {
+			return ReplicationStatusNone, c.SignalWorkflow(ctx, opts.WorkflowID, opts.RunID, opts.SignalName, opts.Arg)
+		}
+		return ReplicationStatusNone, fmt.Errorf("SignalWorkflowWithReplication: unsupported client type %T", c)
+	}
+	if err := validateReplicationOptions(opts.Replication); err != nil {
+		return ReplicationStatusNone, err
+	}
+	call := &signalReplicationCall{opts: copyReplicationOptions(opts.Replication), requestID: opts.RequestID}
+	if call.requestID == "" {
+		call.requestID = uuid.NewString() // stable across the SDK's automatic gRPC retries (one request object)
+	}
+	ctx = context.WithValue(ctx, signalReplicationContextKey{}, call)
+	if err := wc.SignalWorkflow(ctx, opts.WorkflowID, opts.RunID, opts.SignalName, opts.Arg); err != nil {
+		return ReplicationStatusNone, err
+	}
+	return call.status, nil
 }

@@ -124,11 +124,13 @@ func TestReplicationError_Mapping(t *testing.T) {
 // scripted per attempt.
 type fakeFrontend struct {
 	workflowservice.UnimplementedWorkflowServiceServer
-	mu       sync.Mutex
-	starts   []*workflowservice.StartWorkflowExecutionRequest
-	sws      []*workflowservice.SignalWithStartWorkflowExecutionRequest
-	script   func(attempt int) (status string, err error) // status "" = no header
-	swScript func(attempt int) (status string, err error)
+	mu        sync.Mutex
+	starts    []*workflowservice.StartWorkflowExecutionRequest
+	sws       []*workflowservice.SignalWithStartWorkflowExecutionRequest
+	sigs      []*workflowservice.SignalWorkflowExecutionRequest
+	sigScript func(attempt int) (status string, err error)
+	script    func(attempt int) (status string, err error) // status "" = no header
+	swScript  func(attempt int) (status string, err error)
 }
 
 func (f *fakeFrontend) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
@@ -173,6 +175,10 @@ func (f *fakeFrontend) startRequests() []*workflowservice.StartWorkflowExecution
 }
 
 func startFakeFrontend(t *testing.T, f *fakeFrontend) Client {
+	return startFakeFrontendWith(t, f)
+}
+
+func startFakeFrontendWith(t *testing.T, f workflowservice.WorkflowServiceServer) Client {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	s := grpc.NewServer()

@@ -1729,6 +1729,14 @@ func signalExternalWorkflow(ctx Context, workflowID, runID, signalName string, a
 		return future
 	}
 
+	// Sync replication (context default from WithReplication): header on the command only; no new commands/events.
+	if repl := GetReplication(ctx); repl != nil {
+		if header, err = withReplicationHeader(header, repl); err != nil {
+			settable.Set(nil, err)
+			return future
+		}
+	}
+
 	resultCallback := func(result *commonpb.Payloads, err error) {
 		settable.Set(result, err)
 	}
