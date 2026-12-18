@@ -671,7 +671,7 @@ func (t *TaskHandlersTestSuite) testWorkflowTaskWorkflowExecutionStartedHelper(p
 	response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
 	t.NoError(err)
 	t.NotNil(response)
-	t.Equal(params.namespaceWorker.controlTaskQueue(), response.WorkerControlTaskQueue)
+	t.Equal(params.heartbeatManager.controlTaskQueue(params.Namespace, params.workerInstanceKey), response.WorkerControlTaskQueue)
 	t.Equal(1, len(response.Commands))
 	t.Equal(enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, response.Commands[0].GetCommandType())
 	t.NotNil(response.Commands[0].GetScheduleActivityTaskCommandAttributes())
@@ -681,10 +681,16 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkerControlTaskQueue() {
 	for _, running := range []bool{false, true} {
 		t.Run(fmt.Sprintf("running=%v", running), func() {
 			params := t.getTestWorkerExecutionParams()
-			params.namespaceWorker = &sharedNamespaceWorker{
+			params.workerInstanceKey = "test-worker"
+			hw := &sharedNamespaceWorker{
+				activityCancellationCallbacks: map[string]*activityCancellationCallbacks{
+					params.workerInstanceKey: newActivityCancellationCallbacks(),
+				},
 				workerControlTaskQueue: "temporal-sys/worker-commands/test-ns/grouping-key",
 			}
-			params.namespaceWorker.workerCommandsRunning.Store(running)
+			hw.workerCommandsRunning.Store(running)
+			params.heartbeatManager = &heartbeatManager{}
+			params.heartbeatManager.workers.Store(params.Namespace, hw)
 			t.testWorkflowTaskWorkflowExecutionStartedHelper(params)
 		})
 	}

@@ -255,7 +255,7 @@ type (
 
 		workerInstanceKey string
 
-		namespaceWorker          *sharedNamespaceWorker
+		heartbeatManager         *heartbeatManager
 		pollerGroupSnapshotStore *pollerGroupSnapshotStore
 
 		sdkName    string
@@ -1496,7 +1496,7 @@ func (aw *AggregatedWorker) Start() error {
 }
 
 // start the worker. This method is memoized using sync.OnceValue in memoizedStart.
-func (aw *AggregatedWorker) start() error {
+func (aw *AggregatedWorker) start() (err error) {
 	aw.started.Store(true)
 
 	if err := initBinaryChecksum(); err != nil {
@@ -1598,6 +1598,15 @@ func (aw *AggregatedWorker) start() error {
 			}
 			return err
 		}
+	}
+
+	if aw.client.workerHeartbeatInterval > 0 {
+		aw.client.heartbeatManager.attachToRunningWorker(aw)
+		defer func() {
+			if err != nil {
+				aw.unregisterHeartbeatWorker()
+			}
+		}()
 	}
 
 	if !util.IsInterfaceNil(aw.sessionWorker) && len(aw.registry.getRegisteredActivities()) > 0 {
@@ -2507,10 +2516,8 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 	// should take a pointer to this struct and wait for it to be populated when the worker is run.
 	var capabilities workflowservice.GetSystemInfoResponse_Capabilities
 	var activityCancellationCallbacks *activityCancellationCallbacks
-	var namespaceWorker *sharedNamespaceWorker
 	if client.heartbeatManager != nil {
-		namespaceWorker = client.heartbeatManager.sharedNamespaceWorkerFor(client.namespace)
-		activityCancellationCallbacks = namespaceWorker.activityCancellationCallbacks
+		activityCancellationCallbacks = newActivityCancellationCallbacks()
 	}
 
 	baseMetricsHandler := client.metricsHandler.WithTags(metrics.TaskQueueTags(taskQueue))
@@ -2597,7 +2604,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		capabilities:                     &capabilities,
 		pollTimeTracker:                  &pollTimeTracker{},
 		workerInstanceKey:                workerInstanceKey,
-		namespaceWorker:                  namespaceWorker,
+		heartbeatManager:                 client.heartbeatManager,
 		sdkName:                          client.sdkName,
 		sdkVersion:                       client.sdkVersion,
 		pollerGroupSnapshotStore:         newPollerGroupSnapshotStore(),
