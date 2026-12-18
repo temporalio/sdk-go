@@ -360,18 +360,23 @@ func TestAwaitReplicated_ScheduleToStartTimeoutIsExplained(t *testing.T) {
 
 // ---------------------------------------------------------------- local activities
 
-func TestReplication_LocalActivityRejected(t *testing.T) {
+func TestReplication_ContextDefaultDoesNotApplyToLocalActivity(t *testing.T) {
+	// WithReplication must not leak into local activities (no field exists to request it; see review F-7): the
+	// local activity runs normally and produces its marker, without error.
 	var gotErr error
 	wf := func(ctx Context) error {
-		lctx := WithLocalActivityOptions(ctx, LocalActivityOptions{
-			StartToCloseTimeout: time.Second, Replication: &ReplicationOptions{},
-		})
+		rctx := WithReplication(ctx, ReplicationOptions{OnUnavailable: ReplicationFail})
+		lctx := WithLocalActivityOptions(rctx, LocalActivityOptions{StartToCloseTimeout: time.Second})
 		gotErr = ExecuteLocalActivity(lctx, func(context.Context) error { return nil }).Get(ctx, nil)
 		return nil
 	}
-	_, err := processTask(t, "LAWf", wf, replStartedEvents(), 0)
-	require.NoError(t, err)
-	require.ErrorIs(t, gotErr, errReplicationOnLocalActivity)
+	var s WorkflowTestSuite
+	env := s.NewTestWorkflowEnvironment()
+	env.RegisterWorkflowWithOptions(wf, RegisterWorkflowOptions{Name: "LADefaultWf"})
+	env.ExecuteWorkflow("LADefaultWf")
+	require.True(t, env.IsWorkflowCompleted())
+	require.NoError(t, env.GetWorkflowError())
+	require.NoError(t, gotErr)
 }
 
 // ---------------------------------------------------------------- option getters round-trip
@@ -379,12 +384,10 @@ func TestReplication_LocalActivityRejected(t *testing.T) {
 func TestReplication_OptionGettersRoundTrip(t *testing.T) {
 	ro := &ReplicationOptions{OnUnavailable: ReplicationAsync, Timeout: 7 * time.Second}
 	var ao ActivityOptions
-	var lo LocalActivityOptions
 	var co ChildWorkflowOptions
 	var def *ReplicationOptions
 	wf := func(ctx Context) error {
 		ao = GetActivityOptions(WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: time.Minute, Replication: ro}))
-		lo = GetLocalActivityOptions(WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Second, Replication: ro}))
 		co = GetChildWorkflowOptions(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{Replication: ro}))
 		require.Nil(t, GetReplication(ctx))
 		def = GetReplication(WithReplication(ctx, *ro))
@@ -394,7 +397,6 @@ func TestReplication_OptionGettersRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ro, ao.Replication)
 	require.NotSame(t, ro, ao.Replication, "options are copied, not aliased")
-	require.Equal(t, ro, lo.Replication)
 	require.Equal(t, ro, co.Replication)
 	require.Equal(t, ro, def)
 }
@@ -456,19 +458,6 @@ func TestReplication_TestWorkflowEnvironmentAcceptsOptions(t *testing.T) {
 	require.NoError(t, env.GetWorkflowResult(&out))
 	require.Equal(t, "charged+child-done", out)
 	require.True(t, activitySawHeader, "header reaches the activity like any other header")
-}
-
-func TestReplication_TestWorkflowEnvironmentLocalActivityRejected(t *testing.T) {
-	var s WorkflowTestSuite
-	env := s.NewTestWorkflowEnvironment()
-	wf := func(ctx Context) error {
-		lctx := WithLocalActivityOptions(ctx, LocalActivityOptions{StartToCloseTimeout: time.Second, Replication: &ReplicationOptions{}})
-		return ExecuteLocalActivity(lctx, func(context.Context) error { return nil }).Get(ctx, nil)
-	}
-	env.RegisterWorkflowWithOptions(wf, RegisterWorkflowOptions{Name: "LAReplWf"})
-	env.ExecuteWorkflow("LAReplWf")
-	require.True(t, env.IsWorkflowCompleted())
-	require.ErrorContains(t, env.GetWorkflowError(), "not supported for local activities")
 }
 
 var _ = commandpb.Command{}

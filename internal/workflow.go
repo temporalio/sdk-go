@@ -1086,11 +1086,6 @@ func ExecuteLocalActivity(ctx Context, activity interface{}, args ...interface{}
 func (wc *workflowEnvironmentInterceptor) ExecuteLocalActivity(ctx Context, typeName string, args ...interface{}) Future {
 	future, settable := newDecodeFuture(ctx, typeName)
 
-	if lao := getLocalActivityOptions(ctx); lao != nil && lao.Replication != nil {
-		settable.Set(nil, errReplicationOnLocalActivity)
-		return future
-	}
-
 	envOptions := getWorkflowEnvOptions(ctx)
 	header, err := workflowHeaderPropagated(ctx, envOptions.ContextPropagators)
 	if err != nil {
@@ -2553,7 +2548,6 @@ func WithLocalActivityOptions(ctx Context, options LocalActivityOptions) Context
 	opts.StartToCloseTimeout = options.StartToCloseTimeout
 	opts.RetryPolicy = applyRetryPolicyDefaultsForLocalActivity(options.RetryPolicy)
 	opts.Summary = options.Summary
-	opts.Replication = copyReplicationOptions(options.Replication)
 	return ctx1
 }
 
@@ -2620,7 +2614,6 @@ func GetLocalActivityOptions(ctx Context) LocalActivityOptions {
 		StartToCloseTimeout:    opts.StartToCloseTimeout,
 		RetryPolicy:            opts.RetryPolicy,
 		Summary:                opts.Summary,
-		Replication:            copyReplicationOptions(opts.Replication),
 	}
 }
 

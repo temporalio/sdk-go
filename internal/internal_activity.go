@@ -60,7 +60,6 @@ type (
 		StartToCloseTimeout    time.Duration
 		RetryPolicy            *RetryPolicy
 		Summary                string
-		Replication            *ReplicationOptions
 	}
 
 	// ExecuteActivityParams parameters for executing an activity

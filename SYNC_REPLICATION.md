@@ -159,6 +159,13 @@ status, err := client.SignalWorkflowWithReplication(ctx, c, client.SignalWorkflo
   is left to normal gRPC retry.
 - `Replication == nil` behaves exactly like `Client.SignalWorkflow` (status `ReplicationStatusNone`). The `Client`
   interface is unchanged; `SignalWorkflowWithReplication` needs a client created by this SDK.
+- The options travel in `interceptor.ClientSignalWorkflowInput.Replication` / `.RequestID`, so client interceptors see
+  them and can set a client-wide default (an interceptor that sets `in.Replication` makes every `SignalWorkflow`
+  replicated). The status is reported back through the call; if an interceptor replaces the context, the status
+  reads `ReplicationStatusNone` (treat as not confirmed) but the request is still replicated.
+- `ReplicationUnconfirmedError.RequestID()` returns the request id the unconfirmed start/signal was sent with (also
+  the generated one), so an application-level retry can reuse it. `temporal.NewReplicationUnavailableError` /
+  `temporal.NewReplicationUnconfirmedError` construct the errors for tests with a mocked client.
 - From a workflow, `workflow.SignalExternalWorkflow` (and `SignalChildWorkflow`) carries the replication header on
   its command when the context has `workflow.WithReplication`: the source's dispatch is held until confirmed, the
   target signal is replicated, and the source's reaction is held. No new errors; the server just holds.
@@ -166,8 +173,8 @@ status, err := client.SignalWorkflowWithReplication(ctx, c, client.SignalWorkflo
 
 ## Limitations (prototype)
 
-- **Local activities**: `LocalActivityOptions.Replication` is rejected. The side effect runs inside the workflow task,
-  before the server records anything, so it cannot be held. `workflow.WithReplication` does not apply to local
+- **Local activities** cannot be replicated (there is no option for it). The side effect runs inside the workflow
+  task, before the server records anything, so it cannot be held. `workflow.WithReplication` does not apply to local
   activities. Call `AwaitReplicated` after a local activity to protect its recorded result.
 - **Activities stay at-least-once.** Replication removes the failover "forget and re-issue" duplicate, not retries.
   Use idempotency keys.

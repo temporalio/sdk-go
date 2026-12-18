@@ -487,6 +487,15 @@ type ClientSignalWorkflowInput struct {
 	RunID      string
 	SignalName string
 	Arg        interface{}
+	// RequestID - see SignalWorkflowOptions.RequestID. Empty = generated.
+	//
+	// NOTE: Experimental
+	RequestID string
+	// Replication - see SignalWorkflowOptions.Replication. Interceptors may read or set it (e.g. a client-wide
+	// default); nil = ordinary signal.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // ClientSignalWithStartWorkflowInput is the input to

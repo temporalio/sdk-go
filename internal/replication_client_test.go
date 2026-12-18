@@ -87,31 +87,31 @@ func TestReplicationStatus_Parse(t *testing.T) {
 func TestReplicationError_Mapping(t *testing.T) {
 	unavail := serviceerror.NewFailedPrecondition("ReplicationUnavailable: passive B degraded")
 	var ue *ReplicationUnavailableError
-	mapped := mapReplicationError(unavail)
+	mapped := mapReplicationError(unavail, "")
 	require.ErrorAs(t, mapped, &ue)
 	require.Contains(t, ue.Error(), "passive B degraded")
 	require.Same(t, unavail, errors.Unwrap(mapped))
 
 	unconf := serviceerror.NewUnavailable("ReplicationUnconfirmed: barrier timed out")
 	var ce *ReplicationUnconfirmedError
-	require.ErrorAs(t, mapReplicationError(unconf), &ce)
+	require.ErrorAs(t, mapReplicationError(unconf, ""), &ce)
 
 	// Raw gRPC status errors (not yet converted to serviceerror) map too.
-	require.ErrorAs(t, mapReplicationError(status.Error(codes.Unavailable, "ReplicationUnconfirmed: x")), &ce)
+	require.ErrorAs(t, mapReplicationError(status.Error(codes.Unavailable, "ReplicationUnconfirmed: x"), ""), &ce)
 
 	// For a replicated start, a client-side deadline/cancel is an UNKNOWN outcome -> Unconfirmed, never "not started".
 	dl := serviceerror.NewDeadlineExceeded("context deadline exceeded")
-	require.ErrorAs(t, mapReplicationError(dl), &ce)
-	require.Same(t, dl, errors.Unwrap(mapReplicationError(dl)))
-	require.ErrorAs(t, mapReplicationError(context.DeadlineExceeded), &ce)
-	require.ErrorAs(t, mapReplicationError(context.Canceled), &ce)
+	require.ErrorAs(t, mapReplicationError(dl, ""), &ce)
+	require.Same(t, dl, errors.Unwrap(mapReplicationError(dl, "")))
+	require.ErrorAs(t, mapReplicationError(context.DeadlineExceeded, ""), &ce)
+	require.ErrorAs(t, mapReplicationError(context.Canceled, ""), &ce)
 
 	// Unrelated errors pass through; FailedPrecondition without the prefix is not a replication error.
 	other := serviceerror.NewFailedPrecondition("something else")
-	require.Same(t, other, mapReplicationError(other))
+	require.Same(t, other, mapReplicationError(other, ""))
 	plainUnavailable := serviceerror.NewUnavailable("connection refused")
-	require.Same(t, plainUnavailable, mapReplicationError(plainUnavailable))
-	require.NoError(t, mapReplicationError(nil))
+	require.Same(t, plainUnavailable, mapReplicationError(plainUnavailable, ""))
+	require.NoError(t, mapReplicationError(nil, ""))
 
 	// RPC timeout covers the server's barrier wait.
 	require.Equal(t, defaultRPCTimeout, replicatedStartRPCTimeout(&ReplicationOptions{}))

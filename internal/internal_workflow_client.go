@@ -1835,7 +1835,7 @@ func (w *workflowClientInterceptor) ExecuteWorkflow(
 	response, err := w.client.workflowService.StartWorkflowExecution(grpcCtx, startRequest, callOpts...)
 	var replStatus ReplicationStatus
 	if replTracker != nil {
-		err = mapReplicationError(err)
+		err = mapReplicationError(err, startRequest.RequestId)
 		if err == nil {
 			replStatus = parseReplicationStatus(replTracker.header)
 		}
@@ -1923,27 +1923,34 @@ func (w *workflowClientInterceptor) UpdateWithStartWorkflow(
 		return w.client.getWorkflowHistory(fnCtx, startOp.input.Options.ID, fnRunID, true,
 			enumspb.HISTORY_EVENT_FILTER_TYPE_CLOSE_EVENT, metricsHandler)
 	}
+	var replTracker *replicationCallTracker
+	if startOp.input.Options.Replication != nil || in.UpdateOptions.Replication != nil {
+		replTracker = &replicationCallTracker{}
+	}
 	onStart := func(startResp *workflowservice.StartWorkflowExecutionResponse) {
 		runIDCell := util.PopulatedOnceCell(startResp.RunId)
+		var replStatus ReplicationStatus
+		if replTracker != nil {
+			// UpdateWithStart reports ONE status for both operations (UPD-7); onStart runs after the call returned,
+			// so the response header is populated.
+			replStatus = parseReplicationStatus(replTracker.header)
+		}
 		startOp.set(&workflowRunImpl{
-			workflowType:     startOp.input.WorkflowType,
-			workflowID:       startOp.input.Options.ID,
-			firstRunID:       startResp.RunId,
-			currentRunID:     &runIDCell,
-			iterFn:           iterFn,
-			dataConverter:    w.client.dataConverter,
-			failureConverter: w.client.failureConverter,
-			registry:         w.client.registry,
+			workflowType:      startOp.input.WorkflowType,
+			workflowID:        startOp.input.Options.ID,
+			firstRunID:        startResp.RunId,
+			currentRunID:      &runIDCell,
+			iterFn:            iterFn,
+			dataConverter:     w.client.dataConverter,
+			failureConverter:  w.client.failureConverter,
+			registry:          w.client.registry,
+			replicationStatus: replStatus,
 		}, nil)
 	}
 
 	metricsHandler := w.client.metricsHandler.WithTags(metrics.RPCTags(startOp.input.WorkflowType,
 		metrics.NoneTagValue, startOp.input.Options.TaskQueue))
 
-	var replTracker *replicationCallTracker
-	if startOp.input.Options.Replication != nil || in.UpdateOptions.Replication != nil {
-		replTracker = &replicationCallTracker{}
-	}
 	updateResp, err := w.updateWithStartWorkflow(ctx, startReq, updateReq, onStart, metricsHandler, replTracker)
 	if err != nil {
 		return nil, err
@@ -2125,12 +2132,10 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 		Links:      links,
 	}
 
-	replSignal, _ := ctx.Value(signalReplicationContextKey{}).(*signalReplicationCall)
-
 	if requestID, ok := ctx.Value(NexusOperationRequestIDKey).(string); ok && requestID != "" {
 		request.RequestId = requestID
-	} else if replSignal != nil && replSignal.requestID != "" {
-		request.RequestId = replSignal.requestID
+	} else if in.RequestID != "" {
+		request.RequestId = in.RequestID
 	} else {
 		request.RequestId = uuid.NewString()
 	}
@@ -2138,22 +2143,22 @@ func (w *workflowClientInterceptor) SignalWorkflow(ctx context.Context, in *Clie
 	sgCtxOpts := []func(builder *grpcContextBuilder){defaultGrpcRetryParameters(ctx)}
 	var replTracker *replicationCallTracker
 	var callOpts []grpc.CallOption
-	if replSignal != nil && replSignal.opts != nil {
-		if request.Header, err = withReplicationHeader(request.Header, replSignal.opts); err != nil {
+	if in.Replication != nil {
+		if request.Header, err = withReplicationHeader(request.Header, in.Replication); err != nil {
 			return err
 		}
 		replTracker = &replicationCallTracker{}
 		callOpts = replTracker.callOptions()
-		sgCtxOpts = append(sgCtxOpts, grpcTimeout(replicatedStartRPCTimeout(replSignal.opts)))
+		sgCtxOpts = append(sgCtxOpts, grpcTimeout(replicatedStartRPCTimeout(in.Replication)))
 	}
 
 	grpcCtx, cancel := newGRPCContext(ctx, sgCtxOpts...)
 	defer cancel()
 	_, err = w.client.workflowService.SignalWorkflowExecution(grpcCtx, request, callOpts...)
 	if replTracker != nil {
-		err = mapReplicationError(err)
+		err = mapReplicationError(err, request.RequestId)
 		if err == nil {
-			replSignal.status = parseReplicationStatus(replTracker.header)
+			reportReplicationStatus(ctx, parseReplicationStatus(replTracker.header))
 		}
 	}
 	return err
@@ -2253,7 +2258,7 @@ func (w *workflowClientInterceptor) SignalWithStartWorkflow(
 	response, err = w.client.workflowService.SignalWithStartWorkflowExecution(grpcCtx, signalWithStartRequest, callOpts...)
 	var replStatus ReplicationStatus
 	if replTracker != nil {
-		err = mapReplicationError(err)
+		err = mapReplicationError(err, requestID)
 		if err == nil {
 			replStatus = parseReplicationStatus(replTracker.header)
 		}
