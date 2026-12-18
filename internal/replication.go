@@ -47,6 +47,7 @@ const (
 	replicationStatusResponseHeader = "temporal-replication-status"
 	replicationUnavailablePrefix    = "ReplicationUnavailable:"
 	replicationUnconfirmedPrefix    = "ReplicationUnconfirmed:"
+	replicationBusyPrefix           = "ReplicationBusy:"
 	replicationRPCTimeoutMargin     = 5 * time.Second
 	defaultServerReplicationTimeout = 2 * time.Second // server default barrier timeout (history.syncReplicationDefaultTimeout)
 )
@@ -373,6 +374,10 @@ func mapReplicationError(err error, requestID string) error {
 	st := serviceerror.ToStatus(err)
 	switch {
 	case st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), replicationUnavailablePrefix):
+		return &ReplicationUnavailableError{msg: st.Message(), cause: err}
+	case st.Code() == codes.ResourceExhausted && strings.Contains(st.Message(), replicationBusyPrefix):
+		// SURF-W-PAUSEADMIT: a replicated signal not admitted within its timeout (or the "reject" in-flight policy):
+		// rejected BEFORE commit, so it has the ReplicationUnavailableError meaning (not written; safe to retry).
 		return &ReplicationUnavailableError{msg: st.Message(), cause: err}
 	case st.Code() == codes.Unavailable && strings.Contains(st.Message(), replicationUnconfirmedPrefix):
 		return &ReplicationUnconfirmedError{msg: st.Message(), requestID: requestID, cause: err}

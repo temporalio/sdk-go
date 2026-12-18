@@ -15,6 +15,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 
@@ -349,4 +350,16 @@ func TestAwaitReplicated_AsyncOldHistoryStillReplays(t *testing.T) {
 	var out string
 	require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(resp.Commands[0].GetCompleteWorkflowExecutionCommandAttributes().Result, &out))
 	require.Equal(t, "barrier", out)
+}
+
+// SURF-W-PAUSEADMIT: a ReplicationBusy pre-commit rejection maps to ReplicationUnavailableError (not written); an
+// unrelated ResourceExhausted is untouched.
+func TestReplication_BusyMapsToUnavailable(t *testing.T) {
+	busy := serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW, "ReplicationBusy: not admitted within its timeout")
+	var ue *ReplicationUnavailableError
+	require.ErrorAs(t, mapReplicationError(busy, "r"), &ue)
+	var re *serviceerror.ResourceExhausted
+	require.ErrorAs(t, ue, &re, "unwraps to the service error")
+	other := serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT, "rps")
+	require.Same(t, other, mapReplicationError(other, "r"))
 }
