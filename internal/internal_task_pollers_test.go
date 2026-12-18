@@ -151,15 +151,20 @@ func TestPollRequestsIncludeWorkerControlTaskQueue(t *testing.T) {
 		taskQueue    = "test-task-queue"
 		identity     = "test-worker"
 		controlQueue = "temporal-sys/worker-commands/test-ns/grouping-key"
+		workerKey    = "test-worker-key"
 	)
 
-	hw := &sharedNamespaceWorker{workerControlTaskQueue: controlQueue}
+	hw := &sharedNamespaceWorker{
+		activityCancellationCallbacks: map[string]*activityCancellationCallbacks{workerKey: newActivityCancellationCallbacks()},
+		workerControlTaskQueue:        controlQueue,
+	}
 	for _, state := range []string{"disabled", "not started", "running", "stopped"} {
 		t.Run(state, func(t *testing.T) {
-			var namespaceWorker *sharedNamespaceWorker
+			var manager *heartbeatManager
 			expectedQueue := ""
 			if state != "disabled" {
-				namespaceWorker = hw
+				manager = &heartbeatManager{}
+				manager.workers.Store(namespace, hw)
 			}
 			hw.workerCommandsRunning.Store(state == "running")
 			if state == "running" {
@@ -174,9 +179,10 @@ func TestPollRequestsIncludeWorkerControlTaskQueue(t *testing.T) {
 				})
 
 			base := basePoller{
-				metricsHandler:  metrics.NopHandler,
-				workerBuildID:   "test-build-id",
-				namespaceWorker: namespaceWorker,
+				metricsHandler:    metrics.NopHandler,
+				workerBuildID:     "test-build-id",
+				workerInstanceKey: workerKey,
+				heartbeatManager:  manager,
 			}
 			wtp := &workflowTaskPoller{
 				basePoller:            base,

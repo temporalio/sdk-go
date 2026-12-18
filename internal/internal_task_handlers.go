@@ -147,7 +147,8 @@ type (
 		cache                     *WorkerCache
 		deadlockDetectionTimeout  time.Duration
 		capabilities              *workflowservice.GetSystemInfoResponse_Capabilities
-		namespaceWorker           *sharedNamespaceWorker
+		heartbeatManager          *heartbeatManager
+		workerInstanceKey         string
 		sdkName                   string
 		sdkVersion                string
 	}
@@ -622,7 +623,8 @@ func newWorkflowTaskHandler(params workerExecutionParameters, ppMgr pressurePoin
 		cache:                     params.cache,
 		deadlockDetectionTimeout:  params.DeadlockDetectionTimeout,
 		capabilities:              params.capabilities,
-		namespaceWorker:           params.namespaceWorker,
+		heartbeatManager:          params.heartbeatManager,
+		workerInstanceKey:         params.workerInstanceKey,
 		sdkName:                   cmp.Or(params.sdkName, SDKName),
 		sdkVersion:                cmp.Or(params.sdkVersion, SDKVersion),
 	}
@@ -2113,7 +2115,7 @@ func (wth *workflowTaskHandlerImpl) completeWorkflow(
 			wth.useBuildIDForVersioning,
 			wth.workerDeploymentVersion,
 		),
-		WorkerControlTaskQueue: wth.namespaceWorker.controlTaskQueue(),
+		WorkerControlTaskQueue: wth.heartbeatManager.controlTaskQueue(wth.namespace, wth.workerInstanceKey),
 	}
 	if wth.capabilities != nil && wth.capabilities.BuildIdBasedVersioning {
 		//lint:ignore SA1019 ignore deprecated versioning APIs
