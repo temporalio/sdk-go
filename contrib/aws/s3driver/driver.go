@@ -201,10 +201,10 @@ func (d *s3StorageDriver) Retrieve(
 				if !ok {
 					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
 				}
-				if actualHash := sha256Hex(data); actualHash != expectedHash {
+				if sha256Hex(data) != expectedHash {
 					return fmt.Errorf(
-						"integrity check failed [bucket=%s, key=%s]: expected hash %s, got %s",
-						bucket, key, expectedHash, actualHash,
+						"integrity check failed [bucket=%s, key=%s]: retrieved object does not match the hash in its claim",
+						bucket, key,
 					)
 				}
 
