@@ -138,6 +138,32 @@ until the passive confirms it, which implies every earlier transition is confirm
 history, so replay is deterministic. A barrier protects what came **before** it. For a later side effect, put
 `Replication` on that activity.
 
+## Signals
+
+```go
+status, err := client.SignalWorkflowWithReplication(ctx, c, client.SignalWorkflowOptions{
+    WorkflowID:  "payment-" + orderID,
+    SignalName:  "approve",
+    Arg:         approval,
+    RequestID:   "payment-" + orderID + "-approve-1", // reuse across app-level retries of the SAME signal
+    Replication: &client.ReplicationOptions{OnUnavailable: client.ReplicationFail, Timeout: 2 * time.Second},
+})
+```
+
+- `ReplicationConfirmed` means the signal is on both clusters. The workflow task that delivers it is held until
+  that is true, so the workflow never acts on a signal the passive could lose.
+- If a workflow task is already in flight, the confirmation waits for it to finish. That can exceed `Timeout`, in
+  which case you get `ReplicationUnconfirmedError` (committed, outcome unknown): retry with the **same `RequestID`**
+  (the server dedupes by request ID and re-runs the barrier). The SDK already retries `Unavailable` automatically
+  with the same request ID. `ReplicationUnavailableError` means not committed. `ReplicationBusy:` (ResourceExhausted)
+  is left to normal gRPC retry.
+- `Replication == nil` behaves exactly like `Client.SignalWorkflow` (status `ReplicationStatusNone`). The `Client`
+  interface is unchanged; `SignalWorkflowWithReplication` needs a client created by this SDK.
+- From a workflow, `workflow.SignalExternalWorkflow` (and `SignalChildWorkflow`) carries the replication header on
+  its command when the context has `workflow.WithReplication`: the source's dispatch is held until confirmed, the
+  target signal is replicated, and the source's reaction is held. No new errors; the server just holds.
+- Cancel requests (`RequestCancelExternalWorkflow`) have no opt-in in the prototype.
+
 ## Limitations (prototype)
 
 - **Local activities**: `LocalActivityOptions.Replication` is rejected. The side effect runs inside the workflow task,
