@@ -500,3 +500,32 @@ func copyReplicationOptions(o *ReplicationOptions) *ReplicationOptions {
 	c := *o
 	return &c
 }
+
+// mapUpdateReplicationError maps the sync-replication errors of an update call (UpdateWorkflowExecution,
+// ExecuteMultiOperation). Unlike starts, a deadline/cancel keeps the update's usual timeout error.
+func mapUpdateReplicationError(err error) error {
+	if err == nil {
+		return nil
+	}
+	st := serviceerror.ToStatus(err)
+	switch {
+	case st.Code() == codes.FailedPrecondition && strings.Contains(st.Message(), replicationUnavailablePrefix):
+		return &ReplicationUnavailableError{msg: st.Message(), cause: err}
+	case st.Code() == codes.Unavailable && strings.Contains(st.Message(), replicationUnconfirmedPrefix):
+		return &ReplicationUnconfirmedError{msg: st.Message(), cause: err}
+	}
+	return err
+}
+
+// GetUpdateReplicationStatus returns the replication status reported for an update (ReplicationStatusNone if the
+// update did not request replication or the handle was not returned by UpdateWorkflow/UpdateWithStartWorkflow).
+// When the outcome had to be fetched by polling, the status reflects the UpdateWorkflow response (the server holds
+// the poll of a replicated update until its outcome is confirmed, or fails it with ReplicationUnconfirmed).
+//
+// Exposed as: [go.temporal.io/sdk/client.GetUpdateReplicationStatus]
+func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
+	if p, ok := handle.(ReplicationStatusProvider); ok {
+		return p.ReplicationStatus()
+	}
+	return ReplicationStatusNone
+}

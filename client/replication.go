@@ -42,3 +42,11 @@ const (
 func GetReplicationStatus(run WorkflowRun) ReplicationStatus {
 	return internal.GetReplicationStatus(run)
 }
+
+// GetUpdateReplicationStatus returns the replication status of an update returned by UpdateWorkflow /
+// UpdateWithStartWorkflow with UpdateWorkflowOptions.Replication (ReplicationStatusNone if not reported).
+//
+// NOTE: Experimental
+func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
+	return internal.GetUpdateReplicationStatus(handle)
+}
