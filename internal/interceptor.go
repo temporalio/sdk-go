@@ -517,6 +517,13 @@ type ClientSignalWithStartWorkflowInput struct {
 type ClientCancelWorkflowInput struct {
 	WorkflowID string
 	RunID      string
+	// Replication - requests synchronous replication of the cancel request: the call returns only once the passive
+	// cluster holds it, and the workflow task that delivers it is held until then.
+	//
+	// Optional: nil (default) is today's asynchronous behavior.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // ClientTerminateWorkflowInput is the input to
@@ -528,6 +535,14 @@ type ClientTerminateWorkflowInput struct {
 	RunID      string
 	Reason     string
 	Details    []interface{}
+	// Replication - requests synchronous replication of the termination: the call returns only once the passive
+	// cluster holds it, and every consumer of the close (parent, visibility, callbacks, result waiters) is held until
+	// then.
+	//
+	// Optional: nil (default) is today's asynchronous behavior.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // ClientQueryWorkflowInput is the input to
@@ -549,6 +564,13 @@ type ClientQueryWorkflowInput struct {
 type ClientDescribeWorkflowInput struct {
 	WorkflowID string
 	RunID      string
+	// Replication - requests a replication-consistent read: the description is returned only once everything it
+	// reflects is held by the passive cluster.
+	//
+	// Optional: nil (default) is today's read.
+	//
+	// NOTE: Experimental
+	Replication *ReplicationOptions
 }
 
 // ClientDescribeWorkflowInput is the output to

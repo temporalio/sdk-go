@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 
+	"go.temporal.io/api/workflowservice/v1"
+
 	"go.temporal.io/sdk/internal"
 )
 
@@ -67,26 +69,66 @@ func GetUpdateReplicationStatus(handle WorkflowUpdateHandle) ReplicationStatus {
 	return internal.GetUpdateReplicationStatus(handle)
 }
 
-// WithReplication returns a context that makes client operations called with it synchronously replicated: the server
-// answers only once the namespace's passive cluster holds the write. It applies to CancelWorkflow, TerminateWorkflow,
-// ResetWorkflowExecution, UpdateWorkflowExecutionOptions, CompleteActivity / CompleteActivityByID (results, failures
-// and cancellations), and DescribeWorkflowExecution (replication-consistent read). Read the outcome with
-// GetReplicationStatusFromContext. Errors: *temporal.ReplicationUnavailableError (nothing written) and
-// *temporal.ReplicationUnconfirmedError (committed, outcome unknown: retry the same operation).
-//
-//	rctx := client.WithReplication(ctx, client.ReplicationOptions{OnUnavailable: client.ReplicationFail})
-//	err := c.TerminateWorkflow(rctx, workflowID, "", "fraud detected")
-//	confirmed := err == nil && client.GetReplicationStatusFromContext(rctx) == client.ReplicationConfirmed
+// CancelWorkflowOptions are the arguments of CancelWorkflowWithReplication.
+type CancelWorkflowOptions = internal.CancelWorkflowOptions
+
+// TerminateWorkflowOptions are the arguments of TerminateWorkflowWithReplication.
+type TerminateWorkflowOptions = internal.TerminateWorkflowOptions
+
+// DescribeWorkflowOptions are the arguments of DescribeWorkflowWithReplication.
+type DescribeWorkflowOptions = internal.DescribeWorkflowOptions
+
+// ResetWorkflowExecutionOptions are the arguments of ResetWorkflowExecutionWithReplication.
+type ResetWorkflowExecutionOptions = internal.ResetWorkflowExecutionOptions
+
+// CompleteActivityOptions are the arguments of CompleteActivityWithReplication.
+type CompleteActivityOptions = internal.CompleteActivityOptions
+
+// CancelWorkflowWithReplication requests cancellation and reports the replication status of the cancel request.
+// Errors: *temporal.ReplicationUnavailableError (not applied) and *temporal.ReplicationUnconfirmedError (committed,
+// outcome unknown; retrying is safe, a cancel request is idempotent).
 //
 // NOTE: Experimental.
-func WithReplication(ctx context.Context, opts ReplicationOptions) context.Context {
-	return internal.WithClientReplication(ctx, opts)
+func CancelWorkflowWithReplication(ctx context.Context, c Client, opts CancelWorkflowOptions) (ReplicationStatus, error) {
+	return internal.CancelWorkflowWithReplication(ctx, c, opts)
 }
 
-// GetReplicationStatusFromContext returns the replication status of the latest operation made with a WithReplication
-// context (ReplicationStatusNone if none was reported).
+// TerminateWorkflowWithReplication terminates a workflow and reports the replication status of the termination.
+// Retrying after *temporal.ReplicationUnconfirmedError is safe: terminating an already terminated run succeeds.
 //
 // NOTE: Experimental.
-func GetReplicationStatusFromContext(ctx context.Context) ReplicationStatus {
-	return internal.GetReplicationStatusFromContext(ctx)
+func TerminateWorkflowWithReplication(ctx context.Context, c Client, opts TerminateWorkflowOptions) (ReplicationStatus, error) {
+	return internal.TerminateWorkflowWithReplication(ctx, c, opts)
+}
+
+// DescribeWorkflowWithReplication is a replication-consistent DescribeWorkflow: with ReplicationConfirmed everything
+// the description reflects is on both clusters.
+//
+// NOTE: Experimental.
+func DescribeWorkflowWithReplication(ctx context.Context, c Client, opts DescribeWorkflowOptions) (*WorkflowExecutionDescription, ReplicationStatus, error) {
+	return internal.DescribeWorkflowWithReplication(ctx, c, opts)
+}
+
+// ResetWorkflowExecutionWithReplication resets a workflow and reports the replication status of the reset. Retry
+// with the same Request.RequestId after *temporal.ReplicationUnconfirmedError.
+//
+// NOTE: Experimental.
+func ResetWorkflowExecutionWithReplication(ctx context.Context, c Client, opts ResetWorkflowExecutionOptions) (*workflowservice.ResetWorkflowExecutionResponse, ReplicationStatus, error) {
+	return internal.ResetWorkflowExecutionWithReplication(ctx, c, opts)
+}
+
+// UpdateWorkflowExecutionOptionsWithReplication is UpdateWorkflowExecutionOptions that also reports the replication
+// status of request.Replication.
+//
+// NOTE: Experimental.
+func UpdateWorkflowExecutionOptionsWithReplication(ctx context.Context, c Client, request UpdateWorkflowExecutionOptionsRequest) (WorkflowExecutionOptions, ReplicationStatus, error) {
+	return internal.UpdateWorkflowExecutionOptionsWithReplication(ctx, c, request)
+}
+
+// CompleteActivityWithReplication completes an activity (by task token or by ID) and reports the replication status
+// of its result.
+//
+// NOTE: Experimental.
+func CompleteActivityWithReplication(ctx context.Context, c Client, opts CompleteActivityOptions) (ReplicationStatus, error) {
+	return internal.CompleteActivityWithReplication(ctx, c, opts)
 }

@@ -2,7 +2,6 @@ package internal
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -16,7 +15,7 @@ import (
 )
 
 // Replicated client operations on APIs whose request has no Header (cancel, terminate, reset, update
-// workflow options, activity completion by token/ID, describe). See WithReplication.
+// workflow options, activity completion by token/ID, describe). See CancelWorkflowWithReplication and friends.
 //
 // PROTOTYPE TRANSPORT: the options travel in the gRPC request metadata replicationRequestHeader (the
 // same JSON as the ReplicationHeaderKey payload); the outcome comes back in the
@@ -41,9 +40,13 @@ var replicatedClientMethods = map[string]bool{
 	workflowservice.WorkflowService_DescribeWorkflowExecution_FullMethodName:        true,
 }
 
-// replicationClientCall is the per-context state of WithReplication.
+// replicationClientCall is the per-RPC state of a replicated header-less client operation. It is put on the
+// context ONLY by SDK code (the root workflowClientInterceptor methods and the *WithReplication helpers), right
+// before the gRPC call: options never travel in a user-visible context value (review-sdk R3). A helper may place an
+// inactive call first, as an OUTPUT sink for the status; losing it only loses the report (status None, fail-safe).
 type replicationClientCall struct {
-	opts ReplicationOptions
+	active bool
+	opts   ReplicationOptions
 
 	mu     sync.Mutex
 	status ReplicationStatus
@@ -51,40 +54,32 @@ type replicationClientCall struct {
 
 type replicationClientCallKey struct{}
 
-// WithClientReplication returns a context that makes the client operations called with it synchronously
-// replicated: the server commits the write as usual, but answers only once the namespace's passive
-// cluster holds it (or fails / falls back per opts.OnUnavailable).
-//
-// Applies to: Client.CancelWorkflow, TerminateWorkflow, ResetWorkflowExecution,
-// UpdateWorkflowExecutionOptions, CompleteActivity / CompleteActivityByID (also failure and
-// cancellation), and DescribeWorkflowExecution (a replication-consistent read: it answers only once
-// everything the answer reflects is on the passive). Starts, signals and updates have their own
-// options (StartWorkflowOptions.Replication, SignalWorkflowWithReplication,
-// UpdateWorkflowOptions.Replication); other calls ignore this context.
-//
-// Read the outcome of the latest such call with GetReplicationStatusFromContext. Errors:
-// *ReplicationUnavailableError (passive known degraded, ReplicationFail: nothing was written) and
-// *ReplicationUnconfirmedError (the write was committed but not confirmed in time: outcome UNKNOWN;
-// it is either confirmed later or discarded by a forced failover — retry the same operation, which is
-// idempotent for cancel, terminate and reset-with-request-ID).
-//
-// Exposed as: [go.temporal.io/sdk/client.WithReplication]
-func WithClientReplication(ctx context.Context, opts ReplicationOptions) context.Context {
-	return context.WithValue(ctx, replicationClientCallKey{}, &replicationClientCall{opts: opts})
+// withReplicationStatusOut places an output sink for the status of the next replicated client operation.
+func withReplicationStatusOut(ctx context.Context) (context.Context, *replicationClientCall) {
+	c := &replicationClientCall{}
+	return context.WithValue(ctx, replicationClientCallKey{}, c), c
 }
 
-// GetReplicationStatusFromContext returns the replication status of the latest replicated client
-// operation made with a WithReplication context (ReplicationStatusNone if none, if the server did not
-// report one, or if the operation is not one WithReplication applies to).
-//
-// Exposed as: [go.temporal.io/sdk/client.GetReplicationStatusFromContext]
-func GetReplicationStatusFromContext(ctx context.Context) ReplicationStatus {
-	if c := replicationClientCallFrom(ctx); c != nil {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.status
+// withReplicatedRPC activates replication for the gRPC call made with the returned context, reusing a status sink
+// placed by a helper when present. opts == nil returns ctx unchanged (no header, no behavior change).
+func withReplicatedRPC(ctx context.Context, opts *ReplicationOptions) context.Context {
+	if opts == nil {
+		return ctx
 	}
-	return ReplicationStatusNone
+	if c := replicationClientCallFrom(ctx); c != nil && !c.active {
+		c.active, c.opts = true, *opts
+		return ctx
+	}
+	return context.WithValue(ctx, replicationClientCallKey{}, &replicationClientCall{active: true, opts: *opts})
+}
+
+func (c *replicationClientCall) Status() ReplicationStatus {
+	if c == nil {
+		return ReplicationStatusNone
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status
 }
 
 func replicationClientCallFrom(ctx context.Context) *replicationClientCall {
@@ -96,12 +91,12 @@ func (c *replicationClientCall) headerValue() (string, error) {
 	if err := validateReplicationOptions(&c.opts); err != nil {
 		return "", err
 	}
-	b, err := json.Marshal(replicationHeaderPayload{
-		Mode:          "sync",
-		OnUnavailable: c.opts.OnUnavailable.String(),
-		TimeoutMs:     c.opts.Timeout.Milliseconds(),
-	})
-	return string(b), err
+	// Same encoding as the ReplicationHeaderKey payload of a start (review-sdk R9).
+	p, err := encodeReplicationPayload(&c.opts, false)
+	if err != nil {
+		return "", err
+	}
+	return string(p.GetData()), nil
 }
 
 // replicationClientInterceptor is the OUTERMOST unary interceptor: for a WithReplication context and
@@ -109,7 +104,7 @@ func (c *replicationClientCall) headerValue() (string, error) {
 // final error to the typed replication errors.
 func replicationClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 	call := replicationClientCallFrom(ctx)
-	if call == nil || !replicatedClientMethods[method] {
+	if call == nil || !call.active || !replicatedClientMethods[method] {
 		return invoker(ctx, method, req, reply, cc, opts...)
 	}
 	v, err := call.headerValue()
@@ -198,7 +193,7 @@ func mapClientOpReplicationError(err error, earlierUnconfirmed bool) error {
 // server can hold the reply for the barrier timeout (the caller's own deadline still caps it).
 func replicatedClientRPCTimeout(ctx context.Context, current time.Duration) time.Duration {
 	call := replicationClientCallFrom(ctx)
-	if call == nil {
+	if call == nil || !call.active {
 		return current
 	}
 	if t := replicatedStartRPCTimeout(&call.opts); t > current {

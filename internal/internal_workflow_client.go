@@ -1157,6 +1157,10 @@ func (wc *WorkflowClient) UpdateWorkflowExecutionOptions(ctx context.Context, re
 	if err := wc.ensureInitialized(ctx); err != nil {
 		return WorkflowExecutionOptions{}, err
 	}
+	if err := validateReplicationOptions(request.Replication); err != nil {
+		return WorkflowExecutionOptions{}, err
+	}
+	ctx = withReplicatedRPC(ctx, request.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
@@ -2298,6 +2302,10 @@ func (w *workflowClientInterceptor) CancelWorkflow(ctx context.Context, in *Clie
 		},
 		Identity: w.client.identity,
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 	_, err := w.client.workflowService.RequestCancelWorkflowExecution(grpcCtx, request)
@@ -2320,6 +2328,10 @@ func (w *workflowClientInterceptor) TerminateWorkflow(ctx context.Context, in *C
 		Identity: w.client.identity,
 		Details:  datailsPayload,
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()
@@ -2339,6 +2351,10 @@ func (w *workflowClientInterceptor) DescribeWorkflow(
 			RunId:      in.RunID,
 		},
 	}
+	if err := validateReplicationOptions(in.Replication); err != nil {
+		return nil, err
+	}
+	ctx = withReplicatedRPC(ctx, in.Replication)
 
 	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
 	defer cancel()

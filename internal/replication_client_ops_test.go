@@ -3,6 +3,7 @@ package internal
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -17,10 +18,11 @@ import (
 // opsFrontend scripts the header-less client operations covered by WithClientReplication.
 type opsFrontend struct {
 	workflowservice.UnimplementedWorkflowServiceServer
-	mu      sync.Mutex
-	calls   map[string]int
-	headers map[string][]string // method -> temporal-replication values seen (one per attempt)
-	script  func(method string, attempt int) (status string, err error)
+	mu        sync.Mutex
+	calls     map[string]int
+	headers   map[string][]string // method -> temporal-replication values seen (one per attempt)
+	script    func(method string, attempt int) (status string, err error)
+	cancelIDs []string
 }
 
 func (f *opsFrontend) GetSystemInfo(context.Context, *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
@@ -56,7 +58,10 @@ func (f *opsFrontend) seen(method string) (int, []string) {
 	return f.calls[method], append([]string(nil), f.headers[method]...)
 }
 
-func (f *opsFrontend) RequestCancelWorkflowExecution(ctx context.Context, _ *workflowservice.RequestCancelWorkflowExecutionRequest) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
+func (f *opsFrontend) RequestCancelWorkflowExecution(ctx context.Context, req *workflowservice.RequestCancelWorkflowExecutionRequest) (*workflowservice.RequestCancelWorkflowExecutionResponse, error) {
+	f.mu.Lock()
+	f.cancelIDs = append(f.cancelIDs, req.GetRequestId())
+	f.mu.Unlock()
 	return &workflowservice.RequestCancelWorkflowExecutionResponse{}, f.handle(ctx, "cancel")
 }
 
@@ -80,77 +85,83 @@ func (f *opsFrontend) SignalWorkflowExecution(ctx context.Context, _ *workflowse
 	return &workflowservice.SignalWorkflowExecutionResponse{}, f.handle(ctx, "signal")
 }
 
-func failOpts() ReplicationOptions {
-	return ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: time.Second}
+func failOpts() *ReplicationOptions {
+	return &ReplicationOptions{OnUnavailable: ReplicationFail, Timeout: time.Second}
 }
 
 func TestClientOps_SendsHeaderAndReadsStatus(t *testing.T) {
 	f := &opsFrontend{script: func(string, int) (string, error) { return "confirmed", nil }}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
+	ctx := context.Background()
 
-	require.NoError(t, c.CancelWorkflow(ctx, "wf", ""))
-	require.Equal(t, ReplicationConfirmed, GetReplicationStatusFromContext(ctx))
+	st, err := CancelWorkflowWithReplication(ctx, c, CancelWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationConfirmed, st)
 	_, hdr := f.seen("cancel")
 	require.Len(t, hdr, 1)
 	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":1000}`, hdr[0])
 
-	require.NoError(t, c.TerminateWorkflow(ctx, "wf", "", "why"))
-	require.NoError(t, c.CompleteActivity(ctx, []byte("token"), "result", nil))
-	_, err := c.ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{})
+	st, err = TerminateWorkflowWithReplication(ctx, c, TerminateWorkflowOptions{WorkflowID: "wf", Reason: "why", Replication: failOpts()})
 	require.NoError(t, err)
-	_, err = c.DescribeWorkflowExecution(ctx, "wf", "")
+	require.Equal(t, ReplicationConfirmed, st)
+	st, err = CompleteActivityWithReplication(ctx, c, CompleteActivityOptions{TaskToken: []byte("tok"), Result: "r", Replication: failOpts()})
 	require.NoError(t, err)
-	for _, m := range []string{"terminate", "complete", "reset", "describe"} {
+	require.Equal(t, ReplicationConfirmed, st)
+	resp, st, err := ResetWorkflowExecutionWithReplication(ctx, c, ResetWorkflowExecutionOptions{
+		Request: &workflowservice.ResetWorkflowExecutionRequest{}, Replication: failOpts()})
+	require.NoError(t, err)
+	require.Equal(t, "reset-run", resp.GetRunId())
+	require.Equal(t, ReplicationConfirmed, st)
+	for _, m := range []string{"terminate", "complete", "reset"} {
 		_, hdr := f.seen(m)
 		require.Len(t, hdr, 1, m)
 	}
-	require.Equal(t, ReplicationConfirmed, GetReplicationStatusFromContext(ctx))
 }
 
-func TestClientOps_NoContextNoHeader(t *testing.T) {
-	f := &opsFrontend{script: func(string, int) (string, error) { return "", nil }}
+// R12: without Replication the helpers and the plain methods send no header and report None.
+func TestClientOps_NoReplicationNoHeader(t *testing.T) {
+	f := &opsFrontend{script: func(string, int) (string, error) { return "confirmed", nil }}
 	c := startFakeFrontendWith(t, f)
 	require.NoError(t, c.CancelWorkflow(context.Background(), "wf", ""))
-	_, hdr := f.seen("cancel")
+	st, err := CancelWorkflowWithReplication(context.Background(), c, CancelWorkflowOptions{WorkflowID: "wf"})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationStatusNone, st)
+	require.NoError(t, c.TerminateWorkflow(context.Background(), "wf", "", "r"))
+	n, hdr := f.seen("cancel")
+	require.Equal(t, 2, n)
 	require.Empty(t, hdr)
-	require.Equal(t, ReplicationStatusNone, GetReplicationStatusFromContext(context.Background()))
-}
-
-func TestClientOps_UncoveredMethodIgnoresContext(t *testing.T) {
-	f := &opsFrontend{script: func(string, int) (string, error) { return "", nil }}
-	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
-	require.NoError(t, c.SignalWorkflow(ctx, "wf", "", "sig", nil))
-	_, hdr := f.seen("signal")
-	require.Empty(t, hdr, "signals use SignalWorkflowWithReplication; the context does not apply")
-	require.Equal(t, ReplicationStatusNone, GetReplicationStatusFromContext(ctx))
+	_, hdr = f.seen("terminate")
+	require.Empty(t, hdr)
 }
 
 func TestClientOps_AsyncFallback(t *testing.T) {
 	f := &opsFrontend{script: func(string, int) (string, error) { return "async_fallback", nil }}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), ReplicationOptions{OnUnavailable: ReplicationAsync})
-	require.NoError(t, c.TerminateWorkflow(ctx, "wf", "", "why"))
-	require.Equal(t, ReplicationAsyncFallback, GetReplicationStatusFromContext(ctx))
+	st, err := TerminateWorkflowWithReplication(context.Background(), c, TerminateWorkflowOptions{
+		WorkflowID: "wf", Replication: &ReplicationOptions{OnUnavailable: ReplicationAsync}})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationAsyncFallback, st)
 	_, hdr := f.seen("terminate")
 	require.JSONEq(t, `{"mode":"sync","onUnavailable":"async","timeoutMs":0}`, hdr[0])
 }
 
-func TestClientOps_UnavailableTyped(t *testing.T) {
+func TestClientOps_UnavailableTypedNotRetried(t *testing.T) {
 	f := &opsFrontend{script: func(string, int) (string, error) {
 		return "", serviceerror.NewFailedPrecondition("ReplicationUnavailable: passive replica is degraded")
 	}}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
-	err := c.TerminateWorkflow(ctx, "wf", "", "why")
+	st, err := TerminateWorkflowWithReplication(context.Background(), c, TerminateWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
 	var u *ReplicationUnavailableError
 	require.True(t, errors.As(err, &u), "%v", err)
-	require.Equal(t, ReplicationStatusNone, GetReplicationStatusFromContext(ctx))
+	var fp *serviceerror.FailedPrecondition
+	require.True(t, errors.As(err, &fp), "unwraps to the service error")
+	require.Equal(t, ReplicationStatusNone, st)
+	n, _ := f.seen("terminate")
+	require.Equal(t, 1, n, "Unavailable is not retried")
 }
 
-// Unconfirmed is retried by the SDK (same request); a later confirmed attempt succeeds.
-func TestClientOps_UnconfirmedRetriedThenConfirmed(t *testing.T) {
+// Unconfirmed is retried by the SDK with the SAME request; a later confirmed attempt succeeds.
+func TestClientOps_UnconfirmedRetriedSameRequestID(t *testing.T) {
 	f := &opsFrontend{script: func(_ string, attempt int) (string, error) {
 		if attempt == 1 {
 			return "", serviceerror.NewUnavailable("ReplicationUnconfirmed: passive did not confirm")
@@ -158,11 +169,29 @@ func TestClientOps_UnconfirmedRetriedThenConfirmed(t *testing.T) {
 		return "confirmed", nil
 	}}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
-	require.NoError(t, c.CancelWorkflow(ctx, "wf", ""))
-	require.Equal(t, ReplicationConfirmed, GetReplicationStatusFromContext(ctx))
+	st, err := CancelWorkflowWithReplication(context.Background(), c, CancelWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationConfirmed, st)
 	n, _ := f.seen("cancel")
 	require.Equal(t, 2, n)
+	f.mu.Lock()
+	ids := append([]string(nil), f.cancelIDs...)
+	f.mu.Unlock()
+	require.Len(t, ids, 2)
+	require.Equal(t, ids[0], ids[1], "one request id across gRPC retries")
+}
+
+// Unconfirmed until the caller's deadline: typed Unconfirmed.
+func TestClientOps_UnconfirmedFinal(t *testing.T) {
+	f := &opsFrontend{script: func(string, int) (string, error) {
+		return "", serviceerror.NewUnavailable("ReplicationUnconfirmed: passive did not confirm")
+	}}
+	c := startFakeFrontendWith(t, f)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := TerminateWorkflowWithReplication(ctx, c, TerminateWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	var u *ReplicationUnconfirmedError
+	require.True(t, errors.As(err, &u), "%v", err)
 }
 
 // A retry that finds the target already closed by this call's own committed-but-unconfirmed attempt
@@ -175,20 +204,18 @@ func TestClientOps_RetryAfterUnconfirmedNotFoundIsUnconfirmed(t *testing.T) {
 		return "", serviceerror.NewNotFound("activity task not found")
 	}}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
-	err := c.CompleteActivity(ctx, []byte("token"), "result", nil)
+	_, err := CompleteActivityWithReplication(context.Background(), c, CompleteActivityOptions{TaskToken: []byte("tok"), Replication: failOpts()})
 	var u *ReplicationUnconfirmedError
 	require.True(t, errors.As(err, &u), "%v", err)
 	var nf *serviceerror.NotFound
 	require.True(t, errors.As(err, &nf), "the cause stays inspectable")
 }
 
-// Without an earlier unconfirmed attempt, NotFound is NotFound.
+// Without an earlier unconfirmed attempt, NotFound stays NotFound.
 func TestClientOps_PlainNotFoundUnchanged(t *testing.T) {
 	f := &opsFrontend{script: func(string, int) (string, error) { return "", serviceerror.NewNotFound("activity task not found") }}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), failOpts())
-	err := c.CompleteActivity(ctx, []byte("token"), "result", nil)
+	_, err := CompleteActivityWithReplication(context.Background(), c, CompleteActivityOptions{TaskToken: []byte("tok"), Replication: failOpts()})
 	var nf *serviceerror.NotFound
 	require.True(t, errors.As(err, &nf), "%v", err)
 	var u *ReplicationUnconfirmedError
@@ -198,15 +225,75 @@ func TestClientOps_PlainNotFoundUnchanged(t *testing.T) {
 func TestClientOps_InvalidOptions(t *testing.T) {
 	f := &opsFrontend{}
 	c := startFakeFrontendWith(t, f)
-	ctx := WithClientReplication(context.Background(), ReplicationOptions{Timeout: -time.Second})
-	require.Error(t, c.CancelWorkflow(ctx, "wf", ""))
+	_, err := CancelWorkflowWithReplication(context.Background(), c, CancelWorkflowOptions{WorkflowID: "wf", Replication: &ReplicationOptions{Timeout: -time.Second}})
+	require.Error(t, err)
 	n, _ := f.seen("cancel")
 	require.Zero(t, n, "invalid options never reach the server")
 }
 
+// R3/R11: an interceptor sees Replication on the input and can set it as a default.
+type replDefaultInterceptor struct {
+	ClientInterceptorBase
+	seen *[]*ReplicationOptions
+}
+
+func (i *replDefaultInterceptor) InterceptClient(next ClientOutboundInterceptor) ClientOutboundInterceptor {
+	o := &replDefaultOutbound{seen: i.seen}
+	o.Next = next
+	return o
+}
+
+type replDefaultOutbound struct {
+	ClientOutboundInterceptorBase
+	seen *[]*ReplicationOptions
+}
+
+func (o *replDefaultOutbound) TerminateWorkflow(ctx context.Context, in *ClientTerminateWorkflowInput) error {
+	*o.seen = append(*o.seen, in.Replication)
+	if in.Replication == nil {
+		in.Replication = &ReplicationOptions{OnUnavailable: ReplicationFail}
+	}
+	// Re-deriving the context (timeouts, tracing) must not drop replication.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	return o.Next.TerminateWorkflow(ctx, in)
+}
+
+func TestClientOps_InterceptorSeesAndSetsReplication(t *testing.T) {
+	f := &opsFrontend{script: func(string, int) (string, error) { return "confirmed", nil }}
+	l := startFakeListener(t, f)
+	var seen []*ReplicationOptions
+	c, err := DialClient(context.Background(), ClientOptions{HostPort: l, Namespace: "syncrepl",
+		Interceptors: []ClientInterceptor{&replDefaultInterceptor{seen: &seen}}})
+	require.NoError(t, err)
+	defer c.Close()
+
+	st, err := TerminateWorkflowWithReplication(context.Background(), c, TerminateWorkflowOptions{WorkflowID: "wf", Replication: failOpts()})
+	require.NoError(t, err)
+	require.Equal(t, ReplicationConfirmed, st)
+	require.NoError(t, c.TerminateWorkflow(context.Background(), "wf", "", "plain call; interceptor default applies"))
+	require.Len(t, seen, 2)
+	require.NotNil(t, seen[0])
+	require.Nil(t, seen[1])
+	_, hdr := f.seen("terminate")
+	require.Len(t, hdr, 2, "the interceptor's default made the plain call replicated")
+}
+
 // The per-call RPC timeout covers a barrier timeout longer than the default.
 func TestClientOps_RPCTimeoutCoversBarrier(t *testing.T) {
-	ctx := WithClientReplication(context.Background(), ReplicationOptions{Timeout: 20 * time.Second})
+	ctx := withReplicatedRPC(context.Background(), &ReplicationOptions{Timeout: 20 * time.Second})
 	require.GreaterOrEqual(t, replicatedClientRPCTimeout(ctx, defaultRPCTimeout), 25*time.Second)
 	require.Equal(t, defaultRPCTimeout, replicatedClientRPCTimeout(context.Background(), defaultRPCTimeout))
+	sink, _ := withReplicationStatusOut(context.Background())
+	require.Equal(t, defaultRPCTimeout, replicatedClientRPCTimeout(sink, defaultRPCTimeout), "an inactive sink changes nothing")
+}
+
+func startFakeListener(t *testing.T, f workflowservice.WorkflowServiceServer) string {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := grpc.NewServer()
+	workflowservice.RegisterWorkflowServiceServer(s, f)
+	go func() { _ = s.Serve(l) }()
+	t.Cleanup(s.Stop)
+	return l.Addr().String()
 }

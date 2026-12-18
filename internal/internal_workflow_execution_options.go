@@ -24,6 +24,14 @@ type (
 		RunId string
 		// WorkflowExecutionOptionsChanges specifies changes to the options of a workflow execution.
 		WorkflowExecutionOptionsChanges WorkflowExecutionOptionsChanges
+		// Replication - requests synchronous replication of the change: the call returns only once the passive
+		// cluster holds it, and the next workflow task is held until then. Read the outcome with
+		// client.UpdateWorkflowExecutionOptionsWithReplication.
+		//
+		// Optional: nil (default) is today's asynchronous behavior.
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 
 	// WorkflowExecutionOptions describes options for a workflow execution.
