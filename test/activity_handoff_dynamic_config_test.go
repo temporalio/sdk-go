@@ -76,6 +76,7 @@ func (ts *IntegrationTestSuite) TestActivityHandoffDynamicConfigRollback() {
 	if path == "" {
 		ts.T().Skip("requires TEMPORAL_TEST_HANDOFF_DC_FILE for an isolated handoff server")
 	}
+	ts.startClient()
 	ts.requireActivityHandoff()
 	t := ts.T()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -172,6 +173,7 @@ func (ts *IntegrationTestSuite) TestActivityHandoffDynamicConfigUpdateAdmission(
 	if path == "" {
 		ts.T().Skip("requires TEMPORAL_TEST_HANDOFF_DC_FILE for an isolated handoff server")
 	}
+	ts.startClient()
 	ts.requireActivityHandoff()
 	for _, tc := range []struct {
 		name           string

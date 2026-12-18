@@ -34,6 +34,7 @@ func (ts *IntegrationTestSuite) requireActivityHandoff() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityHandoffTimeouts() {
+	ts.startWorker()
 	ts.requireActivityHandoff()
 	for _, tc := range []struct {
 		name      string
@@ -166,6 +167,7 @@ func (ts *IntegrationTestSuite) TestActivityHandoffTimeouts() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityHandoffCompletion() {
+	ts.startWorker()
 	ts.requireActivityHandoff()
 	for _, options := range []string{"absent", "empty", "phase only"} {
 		ts.Run(options, func() {
@@ -237,6 +239,7 @@ func (ts *IntegrationTestSuite) TestActivityHandoffCompletion() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityHandoffRetry() {
+	ts.startWorker()
 	ts.requireActivityHandoff()
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
@@ -295,6 +298,7 @@ func (ts *IntegrationTestSuite) TestActivityHandoffRetry() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityHandoffInvalidOptions() {
+	ts.startClient()
 	ts.requireActivityHandoff()
 	for _, tc := range []struct {
 		name      string
