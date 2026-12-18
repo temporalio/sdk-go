@@ -56,19 +56,25 @@ func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	result := slices.Clone(payloads)
 	for j, i := range indices {
-		e := encoded[j]
-		// Codecs usually build a new payload, dropping the marker and the size
-		// details the server reads from ExternalPayloads.
-		if e.Metadata == nil {
-			e.Metadata = map[string][]byte{}
-		}
-		e.Metadata[metadataReferenceMarker] = []byte("true")
-		if len(e.ExternalPayloads) == 0 {
-			e.ExternalPayloads = references[j].ExternalPayloads
-		}
-		result[i] = e
+		RestoreReferenceDetails(encoded[j], references[j])
+		result[i] = encoded[j]
 	}
 	return result, nil
+}
+
+// RestoreReferenceDetails adds the reference marker to encoded, the payload that
+// a codec made from the storage reference reference. If encoded does not have
+// ExternalPayloads, RestoreReferenceDetails copies them from reference. A codec
+// usually makes a new payload without the marker and without ExternalPayloads.
+// The server reads the sizes of the stored payloads from ExternalPayloads.
+func RestoreReferenceDetails(encoded, reference *commonpb.Payload) {
+	if encoded.Metadata == nil {
+		encoded.Metadata = map[string][]byte{}
+	}
+	encoded.Metadata[metadataReferenceMarker] = []byte("true")
+	if len(encoded.ExternalPayloads) == 0 {
+		encoded.ExternalPayloads = reference.ExternalPayloads
+	}
 }
 
 type referenceDecodingVisitor struct {

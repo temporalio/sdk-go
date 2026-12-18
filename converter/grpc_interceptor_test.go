@@ -13,9 +13,12 @@ import (
 	"go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/history/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/internal/extstore"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 var zlibDataConverter = NewCodecDataConverter(
@@ -78,6 +81,207 @@ func TestPayloadCodecGRPCClientInterceptor(t *testing.T) {
 	require.Equal("json/plain", payloadEncoding(response.Input))
 }
 
+func storageReference(t *testing.T, marked bool) *commonpb.Payload {
+	t.Helper()
+	p, err := NewProtoJSONPayloadConverter().ToPayload(&sdkpb.ExternalStorageReference{
+		DriverName: "driver",
+		ClaimData:  map[string]string{"key": "value"},
+	})
+	require.NoError(t, err)
+	p.ExternalPayloads = []*commonpb.Payload_ExternalPayloadDetails{{SizeBytes: 1234}}
+	if marked {
+		extstore.RestoreReferenceDetails(p, p)
+	}
+	return p
+}
+
+func TestPayloadCodecGRPCClientInterceptorKeepsReferenceDetails(t *testing.T) {
+	require := require.New(t)
+
+	codec := NewZlibCodec(ZlibCodecOptions{AlwaysEncode: true})
+	encode := func(p *commonpb.Payload) *commonpb.Payload {
+		encoded, err := codec.Encode([]*commonpb.Payload{p})
+		require.NoError(err)
+		return encoded[0]
+	}
+	// asReference adds the reference marker and ExternalPayloads that an encoded
+	// storage reference has in history.
+	asReference := func(p *commonpb.Payload) *commonpb.Payload {
+		extstore.RestoreReferenceDetails(p, storageReference(t, false))
+		return p
+	}
+
+	server, err := startTestGRPCServer()
+	require.NoError(err)
+	// A codec that does not keep ExternalPayloads encoded the first reference.
+	// The second payload is a reference that the codec decodes to the stored
+	// payload. A codec server with external storage does this.
+	unsizedReference := storageReference(t, true)
+	unsizedReference.ExternalPayloads = nil
+	server.activityTaskInput = &commonpb.Payloads{Payloads: []*commonpb.Payload{
+		asReference(encode(unsizedReference)),
+		asReference(encode(unencodedPayloads().Payloads[0])),
+		encode(unencodedPayloads().Payloads[0]),
+	}}
+
+	// Make sure that the codec does not copy the reference marker or
+	// ExternalPayloads from the payload that it gets to the payload that it
+	// returns. If it copies them, this test passes without the interceptor.
+	bare := encode(storageReference(t, true))
+	require.False(extstore.HasReferenceMarker(bare))
+	require.Empty(bare.ExternalPayloads)
+	decoded, err := codec.Decode(server.activityTaskInput.Payloads[:1])
+	require.NoError(err)
+	require.Empty(decoded[0].ExternalPayloads)
+
+	interceptor, err := NewPayloadCodecGRPCClientInterceptor(
+		PayloadCodecGRPCClientInterceptorOptions{Codecs: []PayloadCodec{codec}},
+	)
+	require.NoError(err)
+
+	c, err := grpc.NewClient(
+		server.addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(interceptor),
+	)
+	require.NoError(err)
+
+	client := workflowservice.NewWorkflowServiceClient(c)
+
+	_, err = client.StartWorkflowExecution(
+		t.Context(),
+		&workflowservice.StartWorkflowExecutionRequest{
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{
+				unencodedPayloads().Payloads[0],
+				storageReference(t, true),
+				storageReference(t, false),
+			}},
+		},
+	)
+	require.NoError(err)
+
+	sent := server.startWorkflowExecutionRequest.Input.Payloads
+	require.Len(sent, 3)
+	require.Equal("binary/zlib", string(sent[0].Metadata[MetadataEncoding]))
+	require.False(extstore.HasReferenceMarker(sent[0]))
+	require.Empty(sent[0].ExternalPayloads)
+	for _, p := range sent[1:] {
+		require.Equal("binary/zlib", string(p.Metadata[MetadataEncoding]))
+		require.True(extstore.HasReferenceMarker(p))
+		require.Len(p.ExternalPayloads, 1)
+		require.Equal(int64(1234), p.ExternalPayloads[0].GetSizeBytes())
+	}
+
+	response, err := client.PollActivityTaskQueue(
+		t.Context(),
+		&workflowservice.PollActivityTaskQueueRequest{},
+	)
+	require.NoError(err)
+
+	received := response.Input.Payloads
+	require.Len(received, 3)
+	require.True(extstore.IsStorageReference(received[0]))
+	require.Len(received[0].ExternalPayloads, 1)
+	require.Equal(int64(1234), received[0].ExternalPayloads[0].GetSizeBytes())
+	for _, p := range received[1:] {
+		require.Equal(MetadataEncodingJSON, string(p.Metadata[MetadataEncoding]))
+		require.Empty(p.ExternalPayloads)
+	}
+}
+
+const packedEncoding = "binary/packed"
+
+// packingCodec encodes all of the payloads in a batch into one payload.
+type packingCodec struct{}
+
+func (packingCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	data, err := proto.Marshal(&commonpb.Payloads{Payloads: payloads})
+	if err != nil {
+		return nil, err
+	}
+	return []*commonpb.Payload{{
+		Metadata: map[string][]byte{MetadataEncoding: []byte(packedEncoding)},
+		Data:     data,
+	}}, nil
+}
+
+func (packingCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	var result []*commonpb.Payload
+	for _, p := range payloads {
+		if string(p.Metadata[MetadataEncoding]) != packedEncoding {
+			result = append(result, p)
+			continue
+		}
+		var packed commonpb.Payloads
+		if err := proto.Unmarshal(p.Data, &packed); err != nil {
+			return nil, err
+		}
+		result = append(result, packed.Payloads...)
+	}
+	return result, nil
+}
+
+func TestPayloadCodecGRPCClientInterceptorRoundTripsPackedPayloadWithSizes(t *testing.T) {
+	require := require.New(t)
+
+	server, err := startTestGRPCServer()
+	require.NoError(err)
+
+	interceptor, err := NewPayloadCodecGRPCClientInterceptor(
+		PayloadCodecGRPCClientInterceptorOptions{Codecs: []PayloadCodec{packingCodec{}}},
+	)
+	require.NoError(err)
+
+	c, err := grpc.NewClient(
+		server.addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(interceptor),
+	)
+	require.NoError(err)
+
+	client := workflowservice.NewWorkflowServiceClient(c)
+
+	first, err := defaultDataConverter.ToPayload("first")
+	require.NoError(err)
+	second, err := defaultDataConverter.ToPayload("second")
+	require.NoError(err)
+	otherReference := storageReference(t, false)
+	otherReference.ExternalPayloads[0].SizeBytes = 5678
+	input := []*commonpb.Payload{first, storageReference(t, true), second, otherReference}
+	var expected []*commonpb.Payload
+	for _, p := range input {
+		expected = append(expected, proto.Clone(p).(*commonpb.Payload))
+	}
+
+	_, err = client.StartWorkflowExecution(
+		t.Context(),
+		&workflowservice.StartWorkflowExecutionRequest{
+			Input: &commonpb.Payloads{Payloads: input},
+		},
+	)
+	require.NoError(err)
+
+	sent := server.startWorkflowExecutionRequest.Input.Payloads
+	require.Len(sent, 1)
+	require.False(extstore.HasReferenceMarker(sent[0]))
+	require.Len(sent[0].ExternalPayloads, 2)
+	require.Equal(int64(1234), sent[0].ExternalPayloads[0].GetSizeBytes())
+	require.Equal(int64(5678), sent[0].ExternalPayloads[1].GetSizeBytes())
+
+	server.activityTaskInput = server.startWorkflowExecutionRequest.Input
+	response, err := client.PollActivityTaskQueue(
+		t.Context(),
+		&workflowservice.PollActivityTaskQueueRequest{},
+	)
+	require.NoError(err)
+
+	received := response.Input.Payloads
+	require.Len(received, len(expected))
+	for i := range expected {
+		require.True(proto.Equal(expected[i], received[i]), "payload %d", i)
+	}
+}
+
 func TestFailureGRPCClientInterceptor(t *testing.T) {
 	require := require.New(t)
 
@@ -134,6 +338,9 @@ type testGRPCServer struct {
 	addr                             string
 	startWorkflowExecutionRequest    *workflowservice.StartWorkflowExecutionRequest
 	respondWorkflowTaskFailedRequest *workflowservice.RespondWorkflowTaskFailedRequest
+	// If activityTaskInput is not nil, PollActivityTaskQueue returns it as the
+	// activity task input.
+	activityTaskInput *commonpb.Payloads
 }
 
 func startTestGRPCServer() (*testGRPCServer, error) {
@@ -233,7 +440,11 @@ func (t *testGRPCServer) PollActivityTaskQueue(
 	ctx context.Context,
 	req *workflowservice.PollActivityTaskQueueRequest,
 ) (*workflowservice.PollActivityTaskQueueResponse, error) {
+	input := t.activityTaskInput
+	if input == nil {
+		input = encodedPayloads()
+	}
 	return &workflowservice.PollActivityTaskQueueResponse{
-		Input: encodedPayloads(),
+		Input: input,
 	}, nil
 }
