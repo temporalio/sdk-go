@@ -60,6 +60,9 @@ type (
 		StartToCloseTimeout    time.Duration
 		RetryPolicy            *RetryPolicy
 		Summary                string
+		// replication: the WithReplication context default for this local activity (SURF-W-LA); carried as a header on
+		// its marker command. Not settable per local activity (SDK-8).
+		replication *ReplicationOptions
 	}
 
 	// ExecuteActivityParams parameters for executing an activity

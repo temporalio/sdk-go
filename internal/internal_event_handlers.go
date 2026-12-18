@@ -1692,7 +1692,13 @@ func (weh *workflowExecutionEventHandlerImpl) handleLocalActivityMarker(details 
 		if err != nil {
 			return err
 		}
-		weh.commandsHelper.recordLocalActivityMarker(lamd.ActivityID, details, failure, startMetadata)
+		// Sync replication (SURF-W-LA): a replicated local activity carries ReplicationOptions as a header on its
+		// marker command. The SDK never compares marker headers on replay, so this is replay-safe.
+		markerHeader, err := withReplicationHeader(nil, la.params.replication)
+		if err != nil {
+			return err
+		}
+		weh.commandsHelper.recordLocalActivityMarker(lamd.ActivityID, details, failure, startMetadata, markerHeader)
 		if la.pastFirstWFT {
 			weh.completedLaAttemptsThisWFT += la.attemptsThisWFT
 		}

@@ -584,6 +584,7 @@ type registry struct {
 	workflowFuncMap               map[string]interface{}
 	workflowAliasMap              map[string]string
 	workflowVersioningBehaviorMap map[string]VersioningBehavior
+	workflowReplicationMap        map[string]*ReplicationOptions // RegisterWorkflowOptions.Replication (sync replication)
 	activityFuncMap               map[string]activity
 	activityAliasMap              map[string]string
 	dynamicWorkflow               interface{}
@@ -618,6 +619,7 @@ func (r *registry) RegisterWorkflowWithOptions(
 		defer r.Unlock()
 		r.workflowFuncMap[options.Name] = factory
 		r.workflowVersioningBehaviorMap[options.Name] = options.VersioningBehavior
+		r.setWorkflowReplicationLocked(options.Name, options.Replication)
 		return
 	}
 	// Validate that it is a function
@@ -646,6 +648,7 @@ func (r *registry) RegisterWorkflowWithOptions(
 	}
 	r.workflowFuncMap[registerName] = wf
 	r.workflowVersioningBehaviorMap[registerName] = options.VersioningBehavior
+	r.setWorkflowReplicationLocked(registerName, options.Replication)
 
 	if len(alias) > 0 && r.workflowAliasMap != nil {
 		r.workflowAliasMap[fnName] = alias
@@ -911,6 +914,33 @@ func (r *registry) getWorkflowDefinition(wt WorkflowType) (WorkflowDefinition, e
 	}
 	executor := &workflowExecutor{workflowType: lookup, fn: wf, interceptors: r.interceptors, dynamic: dynamic}
 	return newSyncWorkflowDefinition(executor), nil
+}
+
+// setWorkflowReplicationLocked records (or clears) the type-level sync replication default. Caller holds r's lock.
+func (r *registry) setWorkflowReplicationLocked(name string, opts *ReplicationOptions) {
+	if opts == nil {
+		delete(r.workflowReplicationMap, name)
+		return
+	}
+	if err := validateReplicationOptions(opts); err != nil {
+		panic(fmt.Sprintf("workflow %q: RegisterWorkflowOptions.Replication: %v", name, err))
+	}
+	if r.workflowReplicationMap == nil {
+		r.workflowReplicationMap = make(map[string]*ReplicationOptions)
+	}
+	r.workflowReplicationMap[name] = copyReplicationOptions(opts)
+}
+
+// getWorkflowReplication returns the type-level sync replication default of a workflow type
+// (RegisterWorkflowOptions.Replication), or nil.
+func (r *registry) getWorkflowReplication(wt WorkflowType) *ReplicationOptions {
+	lookup := wt.Name
+	if alias, ok := r.getWorkflowAlias(lookup); ok {
+		lookup = alias
+	}
+	r.Lock()
+	defer r.Unlock()
+	return copyReplicationOptions(r.workflowReplicationMap[lookup])
 }
 
 func (r *registry) getWorkflowVersioningBehavior(wt WorkflowType) (VersioningBehavior, bool) {

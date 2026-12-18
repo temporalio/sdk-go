@@ -559,6 +559,11 @@ func (d *syncWorkflowDefinition) Execute(env WorkflowEnvironment, header *common
 	if err != nil {
 		panic(err)
 	}
+	// Sync replication: the type-level default (RegisterWorkflowOptions.Replication) is the root context default,
+	// so the workflow function and its signal/update handlers inherit it.
+	if repl := env.GetRegistry().getWorkflowReplication(env.WorkflowInfo().WorkflowType); repl != nil {
+		rootCtx = WithReplication(rootCtx, *repl)
+	}
 
 	d.rootCtx, d.cancel = WithCancel(rootCtx)
 	d.dispatcher = dispatcher
