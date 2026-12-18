@@ -115,7 +115,7 @@ func replicatedClientChecked(ctx context.Context, c Client, fn string, replicati
 // CancelWorkflowWithReplication requests cancellation of a workflow and reports the replication status of the cancel
 // request. With ReplicationConfirmed the cancel request is on both clusters (it does NOT mean the workflow has
 // finished canceling). Retrying after ReplicationUnconfirmedError is safe: a repeated cancel request is idempotent
-// and re-runs the confirmation.
+// and re-runs the confirmation. Until confirmed, the workflow task that would deliver the request is held.
 //
 // Exposed as: [go.temporal.io/sdk/client.CancelWorkflowWithReplication]
 func CancelWorkflowWithReplication(ctx context.Context, c Client, opts CancelWorkflowOptions) (ReplicationStatus, error) {
@@ -143,7 +143,9 @@ func CancelWorkflowWithReplication(ctx context.Context, c Client, opts CancelWor
 // With ReplicationConfirmed the termination is on both clusters: no failover can resurrect the run. Until then every
 // consumer of the close (parent notification, parent close policy, visibility, callbacks, result waiters) is held.
 // Retrying after ReplicationUnconfirmedError is safe: terminating a run that is already terminated succeeds (and
-// re-runs the confirmation); a run that closed some other way returns today's error.
+// re-runs the confirmation); a run that closed some other way returns today's error. An unconfirmed termination is
+// either confirmed later, discarded by a forced failover, or applied later when the old active's branch is
+// reapplied: retry until it is confirmed.
 //
 // Exposed as: [go.temporal.io/sdk/client.TerminateWorkflowWithReplication]
 func TerminateWorkflowWithReplication(ctx context.Context, c Client, opts TerminateWorkflowOptions) (ReplicationStatus, error) {
