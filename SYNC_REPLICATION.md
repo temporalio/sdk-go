@@ -169,24 +169,56 @@ status, err := client.SignalWorkflowWithReplication(ctx, c, client.SignalWorkflo
 - From a workflow, `workflow.SignalExternalWorkflow` (and `SignalChildWorkflow`) carries the replication header on
   its command when the context has `workflow.WithReplication`: the source's dispatch is held until confirmed, the
   target signal is replicated, and the source's reaction is held. No new errors; the server just holds.
-- Cancel requests (`RequestCancelExternalWorkflow`) have no opt-in in the prototype.
+- Cancel requests (`RequestCancelExternalWorkflow`) have no header. A cancel issued by a REPLICATED run (one that was
+  sync-started, or that has issued any replicated command) is replicated implicitly (SURF-W-CANCEL).
+
+## Workflow-wide surface (surface-wf)
+
+```go
+// "This workflow type is always sync": every command it (and its signal/update handlers) issues is replicated.
+w.RegisterWorkflowWithOptions(Payment, workflow.RegisterOptions{
+    Replication: &workflow.ReplicationOptions{OnUnavailable: workflow.ReplicationFail},
+})
+
+// Local activities follow the context default. The local activity itself is NOT held: it runs inside the
+// workflow task, so after a failover it may run again, as after a worker crash. Everything the workflow does in
+// reaction to its result in that workflow task is held, and so is the next workflow task, until the result is on
+// both clusters.
+rctx := workflow.WithReplication(ctx, workflow.ReplicationOptions{})
+workflow.ExecuteLocalActivity(workflow.WithLocalActivityOptions(rctx, lao), Lookup, id)
+
+// Continue-as-new: the CAN close is held, and so is the next run's first workflow task; the chain stays replicated.
+return workflow.NewContinueAsNewErrorWithOptions(ctx, workflow.ContinueAsNewErrorOptions{
+    Replication: &workflow.ReplicationOptions{},
+}, Payment, state)
+```
+
+| Command | Replicable? | Notes |
+|---|---|---|
+| activities, children, SignalExternal | yes | per-command option or the context/type default |
+| local activities | yes (context/type default) | the local activity itself is at-least-once; its reaction is held (SURF-W-LA) |
+| continue-as-new | yes | `ContinueAsNewErrorOptions.Replication` or the context/type default (SURF-W-CAN) |
+| complete / fail / cancel / terminate / timeout | implied | the close of a replicated run is held (G20) |
+| RequestCancelExternal | implied for replicated runs | no header (SURF-W-CANCEL) |
+| timers, SideEffect, MutableSideEffect, GetVersion | no | nothing externally visible; use `AwaitReplicated` to pin |
+| UpsertSearchAttributes / UpsertMemo mid-run | no | close visibility is held; mid-run upserts are not (SURF-W-VIS) |
+| Nexus operations | no | deferred (SURF-W-NEXUS) |
+
+`AwaitReplicated` with `ReplicationAsync` is rejected (`workflow.ErrAwaitReplicatedAsync`), because an async barrier
+guarantees nothing. The server completes the barrier itself once it is confirmed (SDK-5), so it needs no activity
+poller.
 
 ## Limitations (prototype)
 
-- **Local activities** cannot be replicated (there is no option for it). The side effect runs inside the workflow
-  task, before the server records anything, so it cannot be held. `workflow.WithReplication` does not apply to local
-  activities. Call `AwaitReplicated` after a local activity to protect its recorded result.
+- **Local activities**: the local activity's own side effect cannot be held (see above). Only its reaction is held.
 - **Activities stay at-least-once.** Replication removes the failover "forget and re-issue" duplicate, not retries.
   Use idempotency keys.
 - **Heartbeat details** replicate asynchronously. After a failover an activity may resume from an older checkpoint.
 - **Eager activity execution** is disabled for replicated activities. The server should also refuse eager dispatch of
   tagged activities.
-- **Workers with `LocalActivityWorkerOnly`** do not register the barrier activity. `AwaitReplicated` needs an
-  activity poller on the workflow's task queue.
-  - With `FailDispatchAfter > 0`, a missing poller surfaces as an explained schedule-to-start error a minute after
-    `FailDispatchAfter`.
-  - In the default hold mode, the barrier deliberately has no schedule-to-start bound, because held time counts toward
-    it. A missing poller then looks like a long hold.
+- **AwaitReplicated without an activity poller** works: the server completes the barrier itself
+  (`history.syncReplicationServerCompletesBarrier`, default on). With that setting off, it needs an activity poller on
+  the workflow's task queue, as before.
 - **Transport** is a reserved header (`__temporal_replication`, json/plain
   `{"mode":"sync","onUnavailable":"fail|async","timeoutMs":N[,"failDispatchAfterMs":M]}`, where
   `failDispatchAfterMs` is only present for activities and only when > 0), a gRPC response header
