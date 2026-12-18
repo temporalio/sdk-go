@@ -103,6 +103,12 @@ func (c *replicationClientCall) headerValue() (string, error) {
 // a covered method it sends the request header, captures the status response header and maps the
 // final error to the typed replication errors.
 func replicationClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if sink, ok := ctx.Value(replicationCapabilitySinkKey{}).(*replicationCapabilitySink); ok && method == workflowservice.WorkflowService_GetSystemInfo_FullMethodName {
+		var header metadata.MD
+		err := invoker(ctx, method, req, reply, cc, append(opts, grpc.Header(&header))...)
+		sink.capable = err == nil && parseReplicationCapability(header)
+		return err
+	}
 	call := replicationClientCallFrom(ctx)
 	if call == nil || !call.active || !replicatedClientMethods[method] {
 		return invoker(ctx, method, req, reply, cc, opts...)
@@ -215,6 +221,12 @@ func replicatedClientRPCTimeout(ctx context.Context, current time.Duration) time
 // replicationCapabilityHeader is the GetSystemInfo response header with which a server advertises sync replication
 // (prototype stand-in for GetSystemInfoResponse.Capabilities.sync_replication, docs/api-proposal.md).
 const replicationCapabilityHeader = "temporal-capability-sync-replication"
+
+// replicationCapabilitySink receives the capability from the GetSystemInfo response header (captured by
+// replicationClientInterceptor, so the GetSystemInfo call itself is unchanged).
+type replicationCapabilitySink struct{ capable bool }
+
+type replicationCapabilitySinkKey struct{}
 
 func parseReplicationCapability(md metadata.MD) bool {
 	v := md.Get(replicationCapabilityHeader)

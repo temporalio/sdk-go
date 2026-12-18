@@ -345,3 +345,24 @@ func TestFailClosed_MissingStatusIsUnconfirmed(t *testing.T) {
 	require.True(t, errors.As(err, &u), "%v", err)
 	require.NotEmpty(t, u.RequestID())
 }
+
+// Schedules: ScheduleWorkflowAction.Replication travels in the action's header (each scheduled run is a sync start)
+// and round-trips through the proto conversion.
+func TestScheduleActionReplicationRoundTrip(t *testing.T) {
+	f := &opsFrontend{}
+	c := startFakeFrontendWith(t, f).(*WorkflowClient)
+	require.NoError(t, c.ensureInitialized(context.Background()))
+	action := &ScheduleWorkflowAction{ID: "wf", Workflow: "Wf", TaskQueue: "tq", Replication: failOpts()}
+	pb, err := convertToPBScheduleAction(contextWithNewHeader(context.Background()), c, action)
+	require.NoError(t, err)
+	p := pb.GetStartWorkflow().GetHeader().GetFields()[ReplicationHeaderKey]
+	require.NotNil(t, p)
+	require.JSONEq(t, `{"mode":"sync","onUnavailable":"fail","timeoutMs":1000}`, string(p.GetData()))
+	back, err := convertFromPBScheduleAction(c.logger, c.dataConverter, pb)
+	require.NoError(t, err)
+	require.Equal(t, failOpts(), back.(*ScheduleWorkflowAction).Replication)
+
+	plain, err := convertToPBScheduleAction(contextWithNewHeader(context.Background()), c, &ScheduleWorkflowAction{ID: "wf", Workflow: "Wf", TaskQueue: "tq"})
+	require.NoError(t, err)
+	require.Nil(t, plain.GetStartWorkflow().GetHeader().GetFields()[ReplicationHeaderKey])
+}

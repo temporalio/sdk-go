@@ -309,6 +309,18 @@ type (
 		// Priority - Optional priority settings that control relative ordering of
 		// task processing when tasks are backed up in a queue.
 		Priority Priority
+
+		// Replication - makes every run this schedule starts a synchronous ("sync + hold") start: the scheduler's start
+		// of each run is held until the namespace's passive cluster holds the run, so a scheduled run that was started
+		// survives the loss of either cluster. With ReplicationFail, a run the passive cannot confirm is retried (same
+		// request id) while unconfirmed, and SKIPPED (recorded as a failed action) when the passive is known degraded
+		// or sync replication is not enabled. The schedule's own definition (create / update / pause / delete) is
+		// replicated asynchronously as today.
+		//
+		// Optional: nil (default) starts runs with today's asynchronous replication.
+		//
+		// NOTE: Experimental
+		Replication *ReplicationOptions
 	}
 
 	// ScheduleOptions configure the parameters for creating a schedule.

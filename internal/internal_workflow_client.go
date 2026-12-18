@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
@@ -1388,8 +1387,9 @@ func (wc *WorkflowClient) loadCapabilities(ctx context.Context) (*workflowservic
 	// Fetch the capabilities
 	grpcCtx, cancel := newGRPCContext(ctx, grpcTimeout(wc.getSystemInfoTimeout))
 	defer cancel()
-	var sysInfoHeader metadata.MD
-	resp, err := wc.workflowService.GetSystemInfo(grpcCtx, &workflowservice.GetSystemInfoRequest{}, grpc.Header(&sysInfoHeader))
+	capSink := &replicationCapabilitySink{}
+	resp, err := wc.workflowService.GetSystemInfo(context.WithValue(grpcCtx, replicationCapabilitySinkKey{}, capSink),
+		&workflowservice.GetSystemInfoRequest{})
 	// We ignore unimplemented
 	if _, isUnimplemented := err.(*serviceerror.Unimplemented); err != nil && !isUnimplemented {
 		return nil, fmt.Errorf("failed reaching server: %w", err)
@@ -1404,7 +1404,7 @@ func (wc *WorkflowClient) loadCapabilities(ctx context.Context) (*workflowservic
 	// accept last-success-wins.
 	wc.capabilitiesLock.Lock()
 	wc.capabilities = capabilities
-	wc.syncReplicationCapable = parseReplicationCapability(sysInfoHeader)
+	wc.syncReplicationCapable = capSink.capable
 	// Also set whether we exclude internal from retry
 	wc.excludeInternalFromRetry.Store(capabilities.InternalErrorDifferentiation)
 	wc.capabilitiesLock.Unlock()
