@@ -468,6 +468,9 @@ type remotePayloadCodec struct {
 }
 
 // NewRemotePayloadCodec creates a PayloadCodec using the remote endpoint configured by RemotePayloadCodecOptions.
+//
+// When a client or worker uses this codec in its data converter, serve the
+// endpoint with [NewPayloadCodecHTTPHandler], not [NewPayloadHTTPHandler].
 func NewRemotePayloadCodec(options RemotePayloadCodecOptions) PayloadCodec {
 	options.Endpoint = strings.TrimSuffix(options.Endpoint, "/")
 	return &remotePayloadCodec{options}
@@ -546,6 +549,8 @@ type remoteDataConverter struct {
 
 // NewRemoteDataConverter wraps the given parent DataConverter and performs
 // encoding/decoding on the payload via the remote endpoint.
+//
+// Serve the endpoint with [NewPayloadCodecHTTPHandler], not [NewPayloadHTTPHandler].
 func NewRemoteDataConverter(parent DataConverter, options RemoteDataConverterOptions) DataConverter {
 	options.Endpoint = strings.TrimSuffix(options.Endpoint, "/")
 	payloadCodec := NewRemotePayloadCodec(RemotePayloadCodecOptions(options))
