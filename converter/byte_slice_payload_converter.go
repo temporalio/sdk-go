@@ -35,6 +35,10 @@ func (c *ByteSlicePayloadConverter) FromPayload(payload *commonpb.Payload, value
 	v := rv.Elem()
 	value := payload.Data
 	if v.Kind() == reflect.Interface {
+		// Set panics when []byte does not implement the target interface (for example io.Reader).
+		if !reflect.TypeOf(value).AssignableTo(v.Type()) {
+			return fmt.Errorf("type %T: %w", valuePtr, ErrTypeIsNotByteSlice)
+		}
 		v.Set(reflect.ValueOf(value))
 	} else if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
 		// Must be a []byte.
