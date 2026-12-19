@@ -2909,6 +2909,20 @@ func TestUpdate(t *testing.T) {
 		require.ErrorAs(t, err, &rpcErr)
 		require.Contains(t, err.Error(), "context canceled")
 	})
+	t.Run("poll error is not reported as a timeout", func(t *testing.T) {
+		svc, client := init(t)
+		handle := client.GetWorkflowUpdateHandle(GetWorkflowUpdateHandleOptions{})
+		want := serviceerror.NewNotFound("update not found")
+		svc.EXPECT().PollWorkflowExecutionUpdate(gomock.Any(), gomock.Any()).
+			Return(nil, want)
+		var got string
+		err := handle.Get(t.Context(), &got)
+		require.Error(t, err)
+		var rpcErr *WorkflowUpdateServiceTimeoutOrCanceledError
+		require.False(t, errors.As(err, &rpcErr), "unexpected timeout error: %v", err)
+		var notFound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notFound)
+	})
 	t.Run("sync delayed success", func(t *testing.T) {
 		svc, client := init(t)
 		want := t.Name()

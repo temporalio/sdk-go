@@ -3275,7 +3275,9 @@ func (w *workflowClientInterceptor) PollWorkflowUpdate(
 			continue
 		}
 		if err != nil {
-			if ctx.Err() != nil {
+			// Check the caller's context, not the per-attempt one: cancel() above has already
+			// cancelled ctx, so ctx.Err() is always non-nil here.
+			if parentCtx.Err() != nil {
 				return nil, NewWorkflowUpdateServiceTimeoutOrCanceledError(err)
 			}
 			if code := status.Code(err); code == codes.Canceled || code == codes.DeadlineExceeded {
