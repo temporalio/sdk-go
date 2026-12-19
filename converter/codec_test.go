@@ -12,6 +12,9 @@ import (
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	"google.golang.org/protobuf/proto"
@@ -623,4 +626,29 @@ func TestCodecDataConverter_ToPayload_EncodeError(t *testing.T) {
 	require.EqualError(err, "some encode error")
 	// Also assert that the original payload is returned on error.
 	require.True(proto.Equal(originalPayload, payload))
+}
+
+func TestRemotePayloadCodecClientErrorStatusCodes(t *testing.T) {
+	cases := []struct {
+		httpStatus int
+		grpcCode   codes.Code
+	}{
+		{http.StatusBadRequest, codes.InvalidArgument},
+		{http.StatusUnauthorized, codes.Unauthenticated},
+		{http.StatusForbidden, codes.PermissionDenied},
+		{http.StatusNotFound, codes.NotFound},
+		{http.StatusInternalServerError, codes.Unknown},
+	}
+	for _, tc := range cases {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.httpStatus)
+			_, _ = w.Write([]byte("codec rejected request"))
+		}))
+		codec := NewRemotePayloadCodec(RemotePayloadCodecOptions{Endpoint: server.URL})
+		_, err := codec.Encode([]*commonpb.Payload{{Data: []byte("hi")}})
+		server.Close()
+		require.Error(t, err)
+		require.Equal(t, tc.grpcCode, status.Code(err), "http status %d", tc.httpStatus)
+		require.Contains(t, err.Error(), "codec rejected request")
+	}
 }
