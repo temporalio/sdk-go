@@ -175,3 +175,84 @@ func TestPollReturnsItemsWithTopicFilter(t *testing.T) {
 	require.NoError(t, converter.GetDefaultDataConverter().FromPayload(payload, &v))
 	require.Equal(t, "3", v)
 }
+
+func TestWorkflowContinueAsNew(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withOptions bool
+		behavior    workflow.ContinueAsNewVersioningBehavior
+	}{
+		{name: "default", behavior: workflow.ContinueAsNewVersioningBehaviorUnspecified},
+		{name: "with options", withOptions: true, behavior: workflow.ContinueAsNewVersioningBehaviorAutoUpgrade},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ts testsuite.WorkflowTestSuite
+			env := ts.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(streamHostWorkflow)
+
+			var pollResult PollResult
+			var pollErr error
+			var pollCompleted, pollFinishedBeforeSnapshot bool
+			env.RegisterDelayedCallback(func() {
+				env.UpdateWorkflow(PollUpdateName, "poll1", &testsuite.TestUpdateCallback{
+					OnAccept: func() {},
+					OnReject: func(err error) { pollErr = err },
+					OnComplete: func(success any, err error) {
+						pollCompleted = true
+						pollErr = err
+						if err == nil {
+							pollResult = success.(PollResult)
+						}
+					},
+				}, PollInput{FromOffset: 1})
+				env.SignalWorkflow("continue", nil)
+			}, time.Millisecond)
+
+			env.ExecuteWorkflow(func(ctx workflow.Context) error {
+				stream, err := NewWorkflowStream(ctx, nil)
+				if err != nil {
+					return err
+				}
+				if err := stream.Topic("events").Publish("hello"); err != nil {
+					return err
+				}
+
+				workflow.GetSignalChannel(ctx, "continue").Receive(ctx, nil)
+				// Wait for the poll handler to start; its offset is past the published item.
+				if err := workflow.Await(ctx, func() bool { return !workflow.AllHandlersFinished(ctx) }); err != nil {
+					return err
+				}
+
+				buildArgs := func(state *WorkflowStreamState) []any {
+					pollFinishedBeforeSnapshot = pollCompleted
+					return []any{state}
+				}
+				if tc.withOptions {
+					return stream.NewContinueAsNewErrorWithOptions(ctx, workflow.ContinueAsNewErrorOptions{
+						InitialVersioningBehavior: tc.behavior,
+					}, streamHostWorkflow, buildArgs)
+				}
+				return stream.NewContinueAsNewError(ctx, streamHostWorkflow, buildArgs)
+			})
+
+			require.True(t, env.IsWorkflowCompleted())
+			var continueErr *workflow.ContinueAsNewError
+			require.ErrorAs(t, env.GetWorkflowError(), &continueErr)
+			require.Equal(t, tc.behavior, continueErr.InitialVersioningBehavior)
+			require.NoError(t, pollErr)
+			require.True(t, pollFinishedBeforeSnapshot, "the outstanding poll must finish before buildArgs runs")
+			require.Empty(t, pollResult.Items)
+			require.EqualValues(t, 1, pollResult.NextOffset)
+
+			var state WorkflowStreamState
+			require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(continueErr.Input, &state))
+			require.Len(t, state.Log, 1)
+			require.Equal(t, "events", state.Log[0].Topic)
+			payload, err := decodePayloadWire(state.Log[0].Data)
+			require.NoError(t, err)
+			var value string
+			require.NoError(t, converter.GetDefaultDataConverter().FromPayload(payload, &value))
+			require.Equal(t, "hello", value)
+		})
+	}
+}
