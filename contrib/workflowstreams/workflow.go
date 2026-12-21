@@ -210,6 +210,28 @@ func (s *WorkflowStream) NewContinueAsNewError(ctx workflow.Context, wfn any, bu
 	return workflow.NewContinueAsNewError(ctx, wfn, buildArgs(state)...)
 }
 
+// NewContinueAsNewErrorWithOptions returns a continue-as-new error for wfn using
+// opts, mirroring workflow.NewContinueAsNewErrorWithOptions. Like
+// NewContinueAsNewError, it drains pollers and waits for in-flight handlers before
+// passing the captured stream state to buildArgs. Return the resulting error from
+// your workflow function to end the current run, and carry the stream state into
+// the new run's input so the stream survives.
+//
+// State is captured with the default 15-minute publisher TTL. For a custom TTL,
+// use the manual recipe: DetachPollers, Await(AllHandlersFinished), GetState,
+// then workflow.NewContinueAsNewErrorWithOptions.
+func (s *WorkflowStream) NewContinueAsNewErrorWithOptions(ctx workflow.Context, opts workflow.ContinueAsNewErrorOptions, wfn any, buildArgs func(state *WorkflowStreamState) []any) error {
+	s.DetachPollers()
+	if err := workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) }); err != nil {
+		return err
+	}
+	state, err := s.GetState(defaultPublisherTTL)
+	if err != nil {
+		return err
+	}
+	return workflow.NewContinueAsNewErrorWithOptions(ctx, opts, wfn, buildArgs(state)...)
+}
+
 // Truncate discards log entries before upToOffset and advances the base offset.
 // After truncation, polls requesting an offset before the new base receive a
 // TruncatedOffset error. Truncate returns a non-retryable TruncateOutOfRange
