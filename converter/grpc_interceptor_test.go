@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,7 +91,7 @@ func storageReference(t *testing.T, marked bool) *commonpb.Payload {
 	require.NoError(t, err)
 	p.ExternalPayloads = []*commonpb.Payload_ExternalPayloadDetails{{SizeBytes: 1234}}
 	if marked {
-		extstore.RestoreReferenceDetails(p, p)
+		p = extstore.WithReferenceDetails(p, p)
 	}
 	return p
 }
@@ -107,8 +108,7 @@ func TestPayloadCodecGRPCClientInterceptorKeepsReferenceDetails(t *testing.T) {
 	// asReference adds the reference marker and ExternalPayloads that an encoded
 	// storage reference has in history.
 	asReference := func(p *commonpb.Payload) *commonpb.Payload {
-		extstore.RestoreReferenceDetails(p, storageReference(t, false))
-		return p
+		return extstore.WithReferenceDetails(p, storageReference(t, false))
 	}
 
 	server, err := startTestGRPCServer()
@@ -186,6 +186,68 @@ func TestPayloadCodecGRPCClientInterceptorKeepsReferenceDetails(t *testing.T) {
 	for _, p := range received[1:] {
 		require.Equal(MetadataEncodingJSON, string(p.Metadata[MetadataEncoding]))
 		require.Empty(p.ExternalPayloads)
+	}
+}
+
+// passThroughCodec returns the payloads that it gets. ZlibCodec does this when
+// compression does not make a payload smaller.
+type passThroughCodec struct{}
+
+func (passThroughCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
+func (passThroughCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
+func TestPayloadCodecGRPCClientInterceptorDoesNotChangeSharedReferences(t *testing.T) {
+	require := require.New(t)
+
+	interceptor, err := NewPayloadCodecGRPCClientInterceptor(
+		PayloadCodecGRPCClientInterceptorOptions{Codecs: []PayloadCodec{passThroughCodec{}}},
+	)
+	require.NoError(err)
+	invoker := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+		return nil
+	}
+
+	// All of the requests use the same reference payloads. The race detector
+	// finds writes to them.
+	marked := storageReference(t, true)
+	unmarked := storageReference(t, false)
+	wantMarked := proto.Clone(marked)
+	wantUnmarked := proto.Clone(unmarked)
+
+	requests := make([]*workflowservice.StartWorkflowExecutionRequest, 4)
+	errs := make([]error, len(requests))
+	var wg sync.WaitGroup
+	for i := range requests {
+		requests[i] = &workflowservice.StartWorkflowExecutionRequest{
+			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{marked, unmarked}},
+		}
+		wg.Go(func() {
+			errs[i] = interceptor(
+				t.Context(),
+				workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName,
+				requests[i],
+				&workflowservice.StartWorkflowExecutionResponse{},
+				nil,
+				invoker,
+			)
+		})
+	}
+	wg.Wait()
+
+	require.True(proto.Equal(wantMarked, marked))
+	require.True(proto.Equal(wantUnmarked, unmarked))
+	for i, req := range requests {
+		require.NoError(errs[i])
+		for _, p := range req.Input.Payloads {
+			require.True(extstore.HasReferenceMarker(p))
+			require.Len(p.ExternalPayloads, 1)
+			require.Equal(int64(1234), p.ExternalPayloads[0].GetSizeBytes())
+		}
 	}
 }
 

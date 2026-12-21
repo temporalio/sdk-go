@@ -53,7 +53,7 @@ func NewPayloadCodecGRPCClientInterceptor(options PayloadCodecGRPCClientIntercep
 }
 
 // encodeKeepingReferenceDetails encodes all of the payloads as one batch. If the
-// codecs return one payload for each payload, RestoreReferenceDetails adds the
+// codecs return one payload for each payload, WithReferenceDetails gives the
 // reference marker and ExternalPayloads to the result of each storage reference.
 // If the codecs return one payload for all of the payloads, that payload gets
 // the ExternalPayloads of all of the storage references. The server adds the
@@ -68,9 +68,11 @@ func encodeKeepingReferenceDetails(codecs codecChain, payloads []*commonpb.Paylo
 	switch len(result) {
 	case len(payloads):
 		for _, i := range references {
-			extstore.RestoreReferenceDetails(result[i], payloads[i])
+			result[i] = extstore.WithReferenceDetails(result[i], payloads[i])
 		}
 	case 1:
+		// The codecs made this payload from all of the payloads, so the caller
+		// does not have it.
 		if len(result[0].ExternalPayloads) == 0 {
 			for _, i := range references {
 				result[0].ExternalPayloads = append(result[0].ExternalPayloads, payloads[i].ExternalPayloads...)

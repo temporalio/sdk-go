@@ -7,6 +7,7 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/proxy"
+	"google.golang.org/protobuf/proto"
 )
 
 // ReferenceCodec encodes and decodes storage reference payloads.
@@ -56,18 +57,27 @@ func (v *referenceEncodingVisitor) Visit(ctx *proxy.VisitPayloadsContext, payloa
 
 	result := slices.Clone(payloads)
 	for j, i := range indices {
-		RestoreReferenceDetails(encoded[j], references[j])
-		result[i] = encoded[j]
+		result[i] = WithReferenceDetails(encoded[j], references[j])
 	}
 	return result, nil
 }
 
-// RestoreReferenceDetails adds the reference marker to encoded, the payload that
-// a codec made from the storage reference reference. If encoded does not have
-// ExternalPayloads, RestoreReferenceDetails copies them from reference. A codec
-// usually makes a new payload without the marker and without ExternalPayloads.
-// The server reads the sizes of the stored payloads from ExternalPayloads.
-func RestoreReferenceDetails(encoded, reference *commonpb.Payload) {
+// WithReferenceDetails returns encoded, the payload that a codec made from the
+// storage reference reference, with the reference marker. If encoded does not
+// have ExternalPayloads, the result gets the ExternalPayloads of reference. A
+// codec usually makes a new payload without the marker and without
+// ExternalPayloads. The server reads the sizes of the stored payloads from
+// ExternalPayloads.
+//
+// If encoded already has these details, WithReferenceDetails returns encoded.
+// If not, it changes a copy and does not change encoded, because a codec can
+// return the payload that it got. Other requests can use that payload at the
+// same time.
+func WithReferenceDetails(encoded, reference *commonpb.Payload) *commonpb.Payload {
+	if HasReferenceMarker(encoded) && (len(encoded.ExternalPayloads) > 0 || len(reference.ExternalPayloads) == 0) {
+		return encoded
+	}
+	encoded = proto.Clone(encoded).(*commonpb.Payload)
 	if encoded.Metadata == nil {
 		encoded.Metadata = map[string][]byte{}
 	}
@@ -75,6 +85,7 @@ func RestoreReferenceDetails(encoded, reference *commonpb.Payload) {
 	if len(encoded.ExternalPayloads) == 0 {
 		encoded.ExternalPayloads = reference.ExternalPayloads
 	}
+	return encoded
 }
 
 type referenceDecodingVisitor struct {
