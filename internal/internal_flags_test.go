@@ -14,10 +14,25 @@ var (
 	}
 )
 
+func TestSDKFlagDefaultPolicy(t *testing.T) {
+	policies := map[sdkFlag]sdkFlagPolicy{
+		SDKFlagCancelAwaitTimerOnCondition:  {},
+		SDKFlagBlockedSelectorSignalReceive: {enabled: true},
+	}
+	for _, version := range []string{"1.9.0", "2.0.0"} {
+		t.Run(version, func(t *testing.T) {
+			defaults := sdkFlagDefaults(version, policies)
+			require.Contains(t, defaults, sdkFlag(SDKFlagCancelAwaitTimerOnCondition))
+			require.False(t, defaults[SDKFlagCancelAwaitTimerOnCondition])
+			require.True(t, defaults[SDKFlagBlockedSelectorSignalReceive])
+		})
+	}
+}
+
 func TestSDKFlagAdoptionTarget(t *testing.T) {
 	const flag = SDKFlagBlockedSelectorSignalReceive
 	policies := map[sdkFlag]sdkFlagPolicy{
-		flag: {adoptionTarget: sdkReleaseLine{major: 1, minor: 10}},
+		flag: {adoptionTarget: &sdkReleaseLine{major: 1, minor: 10}},
 	}
 	original := sdkFlagsAllowed[flag]
 	t.Cleanup(func() { sdkFlagsAllowed[flag] = original })

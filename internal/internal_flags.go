@@ -49,26 +49,27 @@ type sdkReleaseLine struct {
 }
 
 type sdkFlagPolicy struct {
-	adoptionTarget sdkReleaseLine
-	disabled       bool
+	enabled        bool
+	adoptionTarget *sdkReleaseLine
 }
 
 // sdkFlagsAllowed holds the default eligibility for new adoption of each flag.
-// New flags should specify the first SDK release line that adopts them, normally
-// the next minor release after introduction. Patch releases do not advance eligibility.
+// Flags are off by default unless explicitly enabled or their adoption target
+// has been reached. For new flags, the target is normally the next minor release
+// after introduction. Patch releases do not advance eligibility.
 // Env vars can override these at init time via TEMPORAL_SDK_FLAG_<ID>=1|0.
 //
 // NOTE: The only time this setting is superseded is if a flag is already being used in history.
 var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
-	SDKFlagLimitChangeVersionSASize:       {},
-	SDKFlagChildWorkflowErrorExecution:    {},
-	SDKFlagProtocolMessageCommand:         {},
-	SDKPriorityUpdateHandling:             {},
-	SDKFlagBlockedSelectorSignalReceive:   {},
-	SDKFlagCancelAwaitTimerOnCondition:    {disabled: true},
-	SDKFlagMemoUserDCEncode:               {},
-	SDKFlagWorkflowNewChannelLostMessages: {},
-	SDKFlagOrderedChildCancel:             {},
+	SDKFlagLimitChangeVersionSASize:       {enabled: true},
+	SDKFlagChildWorkflowErrorExecution:    {enabled: true},
+	SDKFlagProtocolMessageCommand:         {enabled: true},
+	SDKPriorityUpdateHandling:             {enabled: true},
+	SDKFlagBlockedSelectorSignalReceive:   {enabled: true},
+	SDKFlagCancelAwaitTimerOnCondition:    {},
+	SDKFlagMemoUserDCEncode:               {enabled: true},
+	SDKFlagWorkflowNewChannelLostMessages: {enabled: true},
+	SDKFlagOrderedChildCancel:             {enabled: true},
 })
 
 func init() {
@@ -84,8 +85,8 @@ func sdkFlagDefaults(version string, policies map[sdkFlag]sdkFlagPolicy) map[sdk
 	defaults := make(map[sdkFlag]bool, len(policies))
 	for flag, policy := range policies {
 		target := policy.adoptionTarget
-		defaults[flag] = !policy.disabled &&
-			(current.major > target.major || (current.major == target.major && current.minor >= target.minor))
+		defaults[flag] = policy.enabled || (target != nil &&
+			(current.major > target.major || (current.major == target.major && current.minor >= target.minor)))
 	}
 	return defaults
 }
