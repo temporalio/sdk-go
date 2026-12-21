@@ -321,7 +321,9 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 			return invoke(ctx, workflowservice.WorkflowService_ServiceDesc.ServiceName+"/"+method, req, nil, nil)
 		}
 
-		var pollAttempts, replyAttempts int
+		var pollAttempts int
+		var replyAttempts atomic.Int32
+		var retryableReplyFailed atomic.Bool
 		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
 				require.Equal(t, queue, req.GetTaskQueue().GetName())
@@ -343,7 +345,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 					return nil, nil
 				}
 				return &workflowservice.PollNexusTaskQueueResponse{
-					TaskToken: []byte("task"),
+					TaskToken: []byte{byte(pollAttempts)},
 					Request: &nexuspb.Request{Variant: &nexuspb.Request_StartOperation{
 						StartOperation: &nexuspb.StartOperationRequest{},
 					}},
@@ -352,12 +354,12 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *workflowservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
 				err := runRPC(ctx, "RespondNexusTaskCompleted", req, func() error {
-					replyAttempts++
-					switch replyAttempts {
-					case 1:
-						return status.Error(codes.Unavailable, "retryable reply failure")
-					case 3:
+					replyAttempts.Add(1)
+					if bytes.Equal(req.GetTaskToken(), []byte{4}) {
 						return status.Error(codes.PermissionDenied, "terminal reply failure")
+					}
+					if !retryableReplyFailed.Swap(true) {
+						return status.Error(codes.Unavailable, "retryable reply failure")
 					}
 					return nil
 				})
@@ -375,7 +377,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		hw.runWorkerCommands(ctx)
 
 		require.Equal(t, 5, pollAttempts)
-		require.Equal(t, 3, replyAttempts)
+		require.EqualValues(t, 3, replyAttempts.Load())
 		lines := logger.Lines()
 		require.Len(t, lines, 2)
 		require.Regexp(t, "^WARN +Failed polling worker command task TaskQueue "+queue, lines[0])
