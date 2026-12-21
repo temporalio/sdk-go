@@ -201,54 +201,162 @@ func (passThroughCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payloa
 	return payloads, nil
 }
 
-func TestPayloadCodecGRPCClientInterceptorDoesNotChangeSharedReferences(t *testing.T) {
-	require := require.New(t)
+// cachingCodec returns the same slice and payloads from each call, as a codec
+// that keeps its results in a cache can do.
+type cachingCodec struct {
+	encoded []*commonpb.Payload
+	decoded []*commonpb.Payload
+}
 
-	interceptor, err := NewPayloadCodecGRPCClientInterceptor(
-		PayloadCodecGRPCClientInterceptorOptions{Codecs: []PayloadCodec{passThroughCodec{}}},
-	)
-	require.NoError(err)
-	invoker := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+func (c cachingCodec) Encode([]*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return c.encoded, nil
+}
+
+func (c cachingCodec) Decode([]*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return c.decoded, nil
+}
+
+// callConcurrently calls call with each index from 0 to n-1 at the same time.
+// The race detector finds writes to data that the calls share.
+func callConcurrently(t *testing.T, n int, call func(i int) error) {
+	t.Helper()
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() { errs[i] = call(i) })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
+	}
+}
+
+func TestPayloadCodecGRPCClientInterceptorDoesNotChangeSharedPayloads(t *testing.T) {
+	const requestCount = 4
+	newInterceptor := func(t *testing.T, codec PayloadCodec) grpc.UnaryClientInterceptor {
+		interceptor, err := NewPayloadCodecGRPCClientInterceptor(
+			PayloadCodecGRPCClientInterceptorOptions{Codecs: []PayloadCodec{codec}},
+		)
+		require.NoError(t, err)
+		return interceptor
+	}
+	noResponse := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
 		return nil
 	}
-
-	// All of the requests use the same reference payloads. The race detector
-	// finds writes to them.
-	marked := storageReference(t, true)
-	unmarked := storageReference(t, false)
-	wantMarked := proto.Clone(marked)
-	wantUnmarked := proto.Clone(unmarked)
-
-	requests := make([]*workflowservice.StartWorkflowExecutionRequest, 4)
-	errs := make([]error, len(requests))
-	var wg sync.WaitGroup
-	for i := range requests {
-		requests[i] = &workflowservice.StartWorkflowExecutionRequest{
-			Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{marked, unmarked}},
+	// Each request has its own Payloads message, because the interceptor puts
+	// the encoded payloads into that message.
+	startWorkflows := func(
+		t *testing.T,
+		interceptor grpc.UnaryClientInterceptor,
+		input []*commonpb.Payload,
+	) []*workflowservice.StartWorkflowExecutionRequest {
+		requests := make([]*workflowservice.StartWorkflowExecutionRequest, requestCount)
+		for i := range requests {
+			requests[i] = &workflowservice.StartWorkflowExecutionRequest{
+				Input: &commonpb.Payloads{Payloads: input},
+			}
 		}
-		wg.Go(func() {
-			errs[i] = interceptor(
+		callConcurrently(t, requestCount, func(i int) error {
+			return interceptor(
 				t.Context(),
 				workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName,
 				requests[i],
 				&workflowservice.StartWorkflowExecutionResponse{},
 				nil,
-				invoker,
+				noResponse,
 			)
 		})
+		return requests
 	}
-	wg.Wait()
 
-	require.True(proto.Equal(wantMarked, marked))
-	require.True(proto.Equal(wantUnmarked, unmarked))
-	for i, req := range requests {
-		require.NoError(errs[i])
-		for _, p := range req.Input.Payloads {
-			require.True(extstore.HasReferenceMarker(p))
+	t.Run("CodecReturnsItsInput", func(t *testing.T) {
+		require := require.New(t)
+		marked := storageReference(t, true)
+		unmarked := storageReference(t, false)
+		wantMarked := proto.Clone(marked)
+		wantUnmarked := proto.Clone(unmarked)
+		shared := []*commonpb.Payload{marked, unmarked}
+
+		requests := startWorkflows(t, newInterceptor(t, passThroughCodec{}), shared)
+
+		require.Same(marked, shared[0])
+		require.Same(unmarked, shared[1])
+		require.True(proto.Equal(wantMarked, marked))
+		require.True(proto.Equal(wantUnmarked, unmarked))
+		for _, req := range requests {
+			for _, p := range req.Input.Payloads {
+				require.True(extstore.HasReferenceMarker(p))
+				require.Len(p.ExternalPayloads, 1)
+				require.Equal(int64(1234), p.ExternalPayloads[0].GetSizeBytes())
+			}
+		}
+	})
+
+	t.Run("CodecKeepsPackedPayload", func(t *testing.T) {
+		require := require.New(t)
+		packed := &commonpb.Payload{
+			Metadata: map[string][]byte{MetadataEncoding: []byte(packedEncoding)},
+			Data:     []byte("packed"),
+		}
+		codec := cachingCodec{encoded: []*commonpb.Payload{packed}}
+		value, err := defaultDataConverter.ToPayload("value")
+		require.NoError(err)
+
+		requests := startWorkflows(t, newInterceptor(t, codec), []*commonpb.Payload{value, storageReference(t, true)})
+
+		require.Same(packed, codec.encoded[0])
+		require.Empty(packed.ExternalPayloads)
+		for _, req := range requests {
+			require.Len(req.Input.Payloads, 1)
+			p := req.Input.Payloads[0]
+			require.Equal(packedEncoding, string(p.Metadata[MetadataEncoding]))
 			require.Len(p.ExternalPayloads, 1)
 			require.Equal(int64(1234), p.ExternalPayloads[0].GetSizeBytes())
 		}
-	}
+	})
+
+	t.Run("CodecKeepsDecodedReference", func(t *testing.T) {
+		require := require.New(t)
+		// A codec that does not keep ExternalPayloads decoded this reference.
+		decoded := storageReference(t, false)
+		decoded.ExternalPayloads = nil
+		codec := cachingCodec{decoded: []*commonpb.Payload{decoded}}
+		interceptor := newInterceptor(t, codec)
+		encoded := storageReference(t, true)
+		// Each response has its own Payloads message, because the interceptor
+		// puts the decoded payloads into that message.
+		receive := func(_ context.Context, _ string, _, reply any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			reply.(*workflowservice.PollActivityTaskQueueResponse).Input = &commonpb.Payloads{
+				Payloads: []*commonpb.Payload{encoded},
+			}
+			return nil
+		}
+
+		responses := make([]*workflowservice.PollActivityTaskQueueResponse, requestCount)
+		for i := range responses {
+			responses[i] = &workflowservice.PollActivityTaskQueueResponse{}
+		}
+		callConcurrently(t, requestCount, func(i int) error {
+			return interceptor(
+				t.Context(),
+				workflowservice.WorkflowService_PollActivityTaskQueue_FullMethodName,
+				&workflowservice.PollActivityTaskQueueRequest{},
+				responses[i],
+				nil,
+				receive,
+			)
+		})
+
+		require.Same(decoded, codec.decoded[0])
+		require.Empty(decoded.ExternalPayloads)
+		for _, resp := range responses {
+			require.Len(resp.Input.Payloads, 1)
+			p := resp.Input.Payloads[0]
+			require.True(extstore.IsStorageReference(p))
+			require.Len(p.ExternalPayloads, 1)
+			require.Equal(int64(1234), p.ExternalPayloads[0].GetSizeBytes())
+		}
+	})
 }
 
 const packedEncoding = "binary/packed"

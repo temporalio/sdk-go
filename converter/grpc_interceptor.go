@@ -2,8 +2,10 @@ package converter
 
 import (
 	"fmt"
+	"slices"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	commonpb "go.temporal.io/api/common/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -59,41 +61,51 @@ func NewPayloadCodecGRPCClientInterceptor(options PayloadCodecGRPCClientIntercep
 // the ExternalPayloads of all of the storage references. The server adds the
 // ExternalPayloads of all of the payloads in an event, so its totals stay
 // correct. For other numbers of payloads, the result does not change.
+//
+// A codec can return the slice and the payloads that it got. A codec can also
+// keep the slice and the payloads that it returns, for example in a cache.
+// Other requests can use them at the same time. For this reason,
+// encodeKeepingReferenceDetails and decodeKeepingReferenceDetails change only
+// copies.
 func encodeKeepingReferenceDetails(codecs codecChain, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	references := storageReferenceIndexes(payloads)
 	result, err := codecs.Encode(payloads)
-	if err != nil {
+	if err != nil || len(references) == 0 {
 		return result, err
 	}
 	switch len(result) {
 	case len(payloads):
+		result = slices.Clone(result)
 		for _, i := range references {
 			result[i] = extstore.WithReferenceDetails(result[i], payloads[i])
 		}
 	case 1:
-		// The codecs made this payload from all of the payloads, so the caller
-		// does not have it.
-		if len(result[0].ExternalPayloads) == 0 {
-			for _, i := range references {
-				result[0].ExternalPayloads = append(result[0].ExternalPayloads, payloads[i].ExternalPayloads...)
-			}
+		var sizes []*commonpb.Payload_ExternalPayloadDetails
+		for _, i := range references {
+			sizes = append(sizes, payloads[i].ExternalPayloads...)
+		}
+		if len(sizes) > 0 && len(result[0].ExternalPayloads) == 0 {
+			packed := proto.Clone(result[0]).(*commonpb.Payload)
+			packed.ExternalPayloads = sizes
+			result = []*commonpb.Payload{packed}
 		}
 	}
 	return result, nil
 }
 
 // decodeKeepingReferenceDetails decodes all of the payloads as one batch. If the
-// codecs return one payload for each payload, restoreExternalPayloads copies
-// the ExternalPayloads of each storage reference to the result at the same
+// codecs return one payload for each payload, withExternalPayloads gives the
+// ExternalPayloads of each storage reference to the result at the same
 // position. For other numbers of payloads, the result does not change.
 func decodeKeepingReferenceDetails(codecs codecChain, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	references := storageReferenceIndexes(payloads)
 	result, err := codecs.Decode(payloads)
-	if err != nil || len(result) != len(payloads) {
+	if err != nil || len(references) == 0 || len(result) != len(payloads) {
 		return result, err
 	}
+	result = slices.Clone(result)
 	for _, i := range references {
-		restoreExternalPayloads(result[i], payloads[i])
+		result[i] = withExternalPayloads(result[i], payloads[i])
 	}
 	return result, nil
 }
@@ -110,15 +122,19 @@ func storageReferenceIndexes(payloads []*commonpb.Payload) []int {
 	return references
 }
 
-// restoreExternalPayloads copies ExternalPayloads from encoded to decoded if
-// decoded is a storage reference without ExternalPayloads. A codec can return
-// the stored payload in place of the reference. A codec server with external
-// storage does this. That payload must not have the ExternalPayloads of the
-// reference.
-func restoreExternalPayloads(decoded, encoded *commonpb.Payload) {
-	if len(decoded.ExternalPayloads) == 0 && (extstore.HasReferenceMarker(decoded) || extstore.IsStorageReference(decoded)) {
-		decoded.ExternalPayloads = encoded.ExternalPayloads
+// withExternalPayloads returns a copy of decoded with the ExternalPayloads of
+// encoded if decoded is a storage reference without ExternalPayloads. If not,
+// it returns decoded. A codec can return the stored payload in place of the
+// reference. A codec server with external storage does this. That payload must
+// not get the ExternalPayloads of the reference.
+func withExternalPayloads(decoded, encoded *commonpb.Payload) *commonpb.Payload {
+	if len(decoded.ExternalPayloads) > 0 || len(encoded.ExternalPayloads) == 0 ||
+		!(extstore.HasReferenceMarker(decoded) || extstore.IsStorageReference(decoded)) {
+		return decoded
 	}
+	decoded = proto.Clone(decoded).(*commonpb.Payload)
+	decoded.ExternalPayloads = encoded.ExternalPayloads
+	return decoded
 }
 
 // NewFailureGRPCClientInterceptorOptions holds interceptor options.
