@@ -321,7 +321,9 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 			return invoke(ctx, workflowservice.WorkflowService_ServiceDesc.ServiceName+"/"+method, req, nil, nil)
 		}
 
-		var pollAttempts, replyAttempts int
+		var pollAttempts int
+		var replyAttempts atomic.Int32
+		var retryableReplyFailed atomic.Bool
 		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
 				require.Equal(t, queue, req.GetTaskQueue().GetName())
@@ -343,7 +345,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 					return nil, nil
 				}
 				return &workflowservice.PollNexusTaskQueueResponse{
-					TaskToken: []byte("task"),
+					TaskToken: []byte{byte(pollAttempts)},
 					Request: &nexuspb.Request{Variant: &nexuspb.Request_StartOperation{
 						StartOperation: &nexuspb.StartOperationRequest{},
 					}},
@@ -352,12 +354,12 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *workflowservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
 				err := runRPC(ctx, "RespondNexusTaskCompleted", req, func() error {
-					replyAttempts++
-					switch replyAttempts {
-					case 1:
-						return status.Error(codes.Unavailable, "retryable reply failure")
-					case 3:
+					replyAttempts.Add(1)
+					if bytes.Equal(req.GetTaskToken(), []byte{4}) {
 						return status.Error(codes.PermissionDenied, "terminal reply failure")
+					}
+					if !retryableReplyFailed.Swap(true) {
+						return status.Error(codes.Unavailable, "retryable reply failure")
 					}
 					return nil
 				})
@@ -375,7 +377,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 		hw.runWorkerCommands(ctx)
 
 		require.Equal(t, 5, pollAttempts)
-		require.Equal(t, 3, replyAttempts)
+		require.EqualValues(t, 3, replyAttempts.Load())
 		lines := logger.Lines()
 		require.Len(t, lines, 2)
 		require.Regexp(t, "^WARN +Failed polling worker command task TaskQueue "+queue, lines[0])
@@ -686,7 +688,7 @@ func TestCanceledCommandNoPoll(t *testing.T) {
 	})
 }
 
-func TestCommandCompletionBound(t *testing.T) {
+func TestWorkerCommandSlots(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -696,37 +698,42 @@ func TestCommandCompletionBound(t *testing.T) {
 
 		commandPayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{})
 		require.NoError(t, err)
-		commandTask := &workflowservice.PollNexusTaskQueueResponse{
-			TaskToken: []byte("task-token"),
-			Request: &nexuspb.Request{
-				Variant: &nexuspb.Request_StartOperation{
-					StartOperation: &nexuspb.StartOperationRequest{
-						Payload: &commonpb.Payload{Data: commandPayload},
-					},
+		commandRequest := &nexuspb.Request{
+			Variant: &nexuspb.Request_StartOperation{
+				StartOperation: &nexuspb.StartOperationRequest{
+					Payload: &commonpb.Payload{Data: commandPayload},
 				},
 			},
 		}
 
-		completionStarted := make(chan struct{})
 		completionRelease := make(chan struct{})
-		var releaseCompletion sync.Once
-		defer releaseCompletion.Do(func() { close(completionRelease) })
+		defer close(completionRelease)
+		var completionCount atomic.Int32
 		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(context.Context, *workflowservice.RespondNexusTaskCompletedRequest, ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
-				close(completionStarted)
+				completionCount.Add(1)
 				<-completionRelease
 				return &workflowservice.RespondNexusTaskCompletedResponse{}, nil
-			})
+			}).AnyTimes()
 
-		secondPollStarted := make(chan struct{})
+		firstPollRelease := make(chan struct{})
 		var pollCount atomic.Int32
 		mockService.EXPECT().PollNexusTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, _ *workflowservice.PollNexusTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollNexusTaskQueueResponse, error) {
-				if pollCount.Add(1) == 1 {
-					return commandTask, nil
+				poll := pollCount.Add(1)
+				if poll == 1 {
+					select {
+					case <-firstPollRelease:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
-
-				close(secondPollStarted)
+				if poll <= 5 {
+					return &workflowservice.PollNexusTaskQueueResponse{
+						TaskToken: []byte{byte(poll)},
+						Request:   commandRequest,
+					}, nil
+				}
 				<-ctx.Done()
 				return nil, ctx.Err()
 			}).AnyTimes()
@@ -747,26 +754,22 @@ func TestCommandCompletionBound(t *testing.T) {
 			close(done)
 		}()
 
-		<-completionStarted
 		synctest.Wait()
-		// Completion must retain admission so another command cannot be polled.
-		select {
-		case <-secondPollStarted:
-			t.Fatal("second poll started before command completion")
-		default:
-		}
+		require.EqualValues(t, 1, pollCount.Load(), "only one poll should be in flight")
+		close(firstPollRelease)
 
-		releaseCompletion.Do(func() { close(completionRelease) })
 		synctest.Wait()
-		// Polling resumes after the command is acknowledged.
-		select {
-		case <-secondPollStarted:
-		default:
-			t.Fatal("second poll did not start after command completion")
-		}
+		require.EqualValues(t, 5, completionCount.Load(), "five commands can be awaiting acknowledgment")
+		require.EqualValues(t, 5, pollCount.Load(), "all slots are occupied until a command is acknowledged")
+
+		completionRelease <- struct{}{}
+		synctest.Wait()
+		require.EqualValues(t, 6, pollCount.Load(), "polling resumes when a slot becomes available")
 
 		cancel()
-		synctest.Wait()
+		for range 4 {
+			completionRelease <- struct{}{}
+		}
 		<-done
 	})
 }

@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -291,7 +292,9 @@ func (hw *sharedNamespaceWorker) sendHeartbeats() error {
 	return nil
 }
 
-func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
+const maxWorkerCommandSlots = 5
+
+func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {  
 	workerMetrics := metrics.NopHandler
 	if strings.EqualFold(os.Getenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS"), "true") {
 		workerMetrics = hw.metricsHandler.
@@ -310,32 +313,37 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 		}),
 		hw.pollerGroups,
 	)
-	var pollWG sync.WaitGroup
-	defer pollWG.Wait()
+	var commandWG sync.WaitGroup
+	defer commandWG.Wait()
 	hw.workerCommandsRunning.Store(true)
 	defer hw.workerCommandsRunning.Store(false)
+  
+  slots := semaphore.NewWeighted(maxWorkerCommandSlots)
 
 	for {
-		if hw.workerCtx.Err() != nil {
+		if err := slots.Acquire(hw.workerCtx, 1); err != nil {
 			return
 		}
 
 		admission, err := pollerRunner.acquire(hw.workerCtx)
 		if err != nil {
+			slots.Release(1)
 			return
 		}
 
-		pollWG.Go(func() {
-			defer admission.release()
+		commandWG.Go(func() {
+			defer slots.Release(1)
 
-			// Recheck for shutdown after waiting for a poll slot.
+			// Recheck for shutdown after waiting for poll admission.
 			if hw.workerCtx.Err() != nil {
+				admission.release()
 				return
 			}
 			numPollers.increment()
 			task, err := hw.pollWorkerCommand(pollCtx, admission.groupLease)
 			numPollers.decrement()
 			if err != nil {
+				defer admission.finish()
 				if hw.workerCtx.Err() == nil {
 					hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 				}
@@ -348,6 +356,8 @@ func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {
 				return
 			}
 
+			// The command keeps its slot until completion, while the poller can fetch more work.
+			admission.finish()
 			if task == nil {
 				return
 			}
