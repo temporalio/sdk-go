@@ -328,3 +328,18 @@ func TestIsWorkflowTaskCompletionBufferLost(t *testing.T) {
 	require.False(t, IsRetryable(bufferLostErr, &atomic.Bool{}))
 	require.True(t, IsRetryable(status.Error(codes.Aborted, "other"), &atomic.Bool{}))
 }
+
+func TestRetryInterceptor_DeadlineDuringBackoffPreservesLastError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		config := testGrpcRetryConfig(5)
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(5*time.Millisecond))
+		defer cancel()
+		ctx = context.WithValue(ctx, ConfigKey, config)
+
+		lastErr := status.Error(codes.Unknown, "Unauthorized: invalid codec token")
+		attempts, err := invokeWithRetry(NewRetryOptionsInterceptor(&atomic.Bool{}), ctx, lastErr)
+		require.Len(t, attempts, 1)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "Unauthorized: invalid codec token")
+	})
+}
