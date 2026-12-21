@@ -14,6 +14,56 @@ var (
 	}
 )
 
+func TestSDKFlagAdoptionTarget(t *testing.T) {
+	const flag = SDKFlagBlockedSelectorSignalReceive
+	policies := map[sdkFlag]sdkFlagPolicy{
+		flag: {adoptionTarget: sdkReleaseLine{major: 1, minor: 10}},
+	}
+	original := sdkFlagsAllowed[flag]
+	t.Cleanup(func() { sdkFlagsAllowed[flag] = original })
+
+	for _, tc := range []struct {
+		name     string
+		version  string
+		override string
+		eligible bool
+	}{
+		{name: "introduction", version: "1.9.0"},
+		{name: "patch does not advance eligibility", version: "1.9.99"},
+		{name: "target release", version: "1.10.0", eligible: true},
+		{name: "prerelease on target line", version: "1.10.0-rc.1", eligible: true},
+		{name: "later minor", version: "1.11.0", eligible: true},
+		{name: "later major", version: "2.0.0", eligible: true},
+		{name: "override opts in before target", version: "1.9.0", override: "1", eligible: true},
+		{name: "override opts out at target", version: "1.10.0", override: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TEMPORAL_SDK_FLAG_5", tc.override)
+			defaults := sdkFlagDefaults(tc.version, policies)
+			loadFlagOverridesFromEnv(defaults)
+			sdkFlagsAllowed[flag] = defaults[flag]
+
+			require.Equal(t, sdkFlag(flag), sdkFlagFromUint(flag), "flag is known before its adoption target")
+			flags := newSDKFlagSet(&metadataEnabled)
+			require.False(t, flags.tryUse(flag, false), "replay cannot adopt even an eligible flag")
+			require.Empty(t, flags.gatherNewSDKFlags())
+			require.Equal(t, tc.eligible, flags.tryUse(flag, true))
+			if tc.eligible {
+				require.Equal(t, []sdkFlag{flag}, flags.gatherNewSDKFlags())
+			} else {
+				require.Empty(t, flags.gatherNewSDKFlags())
+			}
+
+			flags = newSDKFlagSet(&metadataDisabled)
+			require.False(t, flags.tryUse(flag, true), "adoption requires SDK metadata support")
+			flags.set(sdkFlagFromUint(flag))
+			require.True(t, flags.tryUse(flag, false), "replay honors recorded flags")
+			require.True(t, flags.tryUse(flag, true), "live tasks honor recorded flags")
+			require.Empty(t, flags.gatherNewSDKFlags(), "recorded flags aren't sent again")
+		})
+	}
+}
+
 func TestLoadFlagOverridesFromEnv(t *testing.T) {
 	tests := []struct {
 		name    string

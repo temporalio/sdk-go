@@ -44,25 +44,50 @@ const (
 	SDKFlagUnknown            = math.MaxUint32
 )
 
-// sdkFlagsAllowed holds the enabled state for each flag.
+type sdkReleaseLine struct {
+	major, minor uint64
+}
+
+type sdkFlagPolicy struct {
+	adoptionTarget sdkReleaseLine
+	disabled       bool
+}
+
+// sdkFlagsAllowed holds the default eligibility for new adoption of each flag.
+// New flags should specify the first SDK release line that adopts them, normally
+// the next minor release after introduction. Patch releases do not advance eligibility.
 // Env vars can override these at init time via TEMPORAL_SDK_FLAG_<ID>=1|0.
-// New flags should default to false until at least one release after introduction.
 //
 // NOTE: The only time this setting is superseded is if a flag is already being used in history.
-var sdkFlagsAllowed = map[sdkFlag]bool{
-	SDKFlagLimitChangeVersionSASize:       true,
-	SDKFlagChildWorkflowErrorExecution:    true,
-	SDKFlagProtocolMessageCommand:         true,
-	SDKPriorityUpdateHandling:             true,
-	SDKFlagBlockedSelectorSignalReceive:   true,
-	SDKFlagCancelAwaitTimerOnCondition:    false,
-	SDKFlagMemoUserDCEncode:               true,
-	SDKFlagWorkflowNewChannelLostMessages: true,
-	SDKFlagOrderedChildCancel:             true,
-}
+var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
+	SDKFlagLimitChangeVersionSASize:       {},
+	SDKFlagChildWorkflowErrorExecution:    {},
+	SDKFlagProtocolMessageCommand:         {},
+	SDKPriorityUpdateHandling:             {},
+	SDKFlagBlockedSelectorSignalReceive:   {},
+	SDKFlagCancelAwaitTimerOnCondition:    {disabled: true},
+	SDKFlagMemoUserDCEncode:               {},
+	SDKFlagWorkflowNewChannelLostMessages: {},
+	SDKFlagOrderedChildCancel:             {},
+})
 
 func init() {
 	loadFlagOverridesFromEnv(sdkFlagsAllowed)
+}
+
+func sdkFlagDefaults(version string, policies map[sdkFlag]sdkFlagPolicy) map[sdkFlag]bool {
+	var current sdkReleaseLine
+	if _, err := fmt.Sscanf(version, "%d.%d.", &current.major, &current.minor); err != nil {
+		panic(fmt.Sprintf("invalid SDK version %q: %v", version, err))
+	}
+
+	defaults := make(map[sdkFlag]bool, len(policies))
+	for flag, policy := range policies {
+		target := policy.adoptionTarget
+		defaults[flag] = !policy.disabled &&
+			(current.major > target.major || (current.major == target.major && current.minor >= target.minor))
+	}
+	return defaults
 }
 
 // loadFlagOverridesFromEnv loads flag overrides from environment variables into the provided map.

@@ -1,0 +1,1 @@
+New internal workflow compatibility flags can be scheduled to adopt automatically at a target Go SDK minor release. Patch releases do not advance adoption, and replay continues to honor flags already recorded in workflow history. Existing flag defaults are unchanged.
