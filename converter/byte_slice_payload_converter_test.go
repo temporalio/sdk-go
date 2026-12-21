@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,4 +47,21 @@ func TestByteSliceConverter(t *testing.T) {
 
 	err = bc.FromPayload(payload, &s)
 	assert.ErrorIs(t, err, ErrTypeIsNotByteSlice)
+}
+
+func TestByteSliceConverterNonEmptyInterface(t *testing.T) {
+	bc := NewByteSlicePayloadConverter()
+	payload, err := bc.ToPayload([]byte("hello world"))
+	require.NoError(t, err)
+
+	// []byte does not implement io.Reader, so decoding must return an error instead of panicking.
+	var reader io.Reader
+	require.NotPanics(t, func() { err = bc.FromPayload(payload, &reader) })
+	assert.ErrorIs(t, err, ErrTypeIsNotByteSlice)
+	assert.Nil(t, reader)
+
+	// An interface that []byte satisfies is still filled in.
+	var empty interface{}
+	require.NoError(t, bc.FromPayload(payload, &empty))
+	assert.Equal(t, []byte("hello world"), empty)
 }
