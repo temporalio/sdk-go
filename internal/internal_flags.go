@@ -44,25 +44,60 @@ const (
 	SDKFlagUnknown            = math.MaxUint32
 )
 
-// sdkFlagsAllowed holds the enabled state for each flag.
+type sdkReleaseLine struct {
+	major, minor uint64
+}
+
+type sdkFlagPolicy interface {
+	canAdoptAt(sdkReleaseLine) bool
+}
+
+type sdkFlagEnabled struct{}
+
+func (sdkFlagEnabled) canAdoptAt(sdkReleaseLine) bool {
+	return true
+}
+
+type sdkFlagAdoptAt sdkReleaseLine
+
+func (target sdkFlagAdoptAt) canAdoptAt(current sdkReleaseLine) bool {
+	return current.major > target.major || (current.major == target.major && current.minor >= target.minor)
+}
+
+// sdkFlagsAllowed holds the default eligibility for new adoption of each flag.
+// A nil policy registers a known flag without enabling it by default. For new
+// flags, the adoption target is normally the next minor release after
+// introduction. Patch releases do not advance eligibility.
 // Env vars can override these at init time via TEMPORAL_SDK_FLAG_<ID>=1|0.
-// New flags should default to false until at least one release after introduction.
 //
 // NOTE: The only time this setting is superseded is if a flag is already being used in history.
-var sdkFlagsAllowed = map[sdkFlag]bool{
-	SDKFlagLimitChangeVersionSASize:       true,
-	SDKFlagChildWorkflowErrorExecution:    true,
-	SDKFlagProtocolMessageCommand:         true,
-	SDKPriorityUpdateHandling:             true,
-	SDKFlagBlockedSelectorSignalReceive:   true,
-	SDKFlagCancelAwaitTimerOnCondition:    false,
-	SDKFlagMemoUserDCEncode:               true,
-	SDKFlagWorkflowNewChannelLostMessages: true,
-	SDKFlagOrderedChildCancel:             true,
-}
+var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
+	SDKFlagLimitChangeVersionSASize:       sdkFlagEnabled{},
+	SDKFlagChildWorkflowErrorExecution:    sdkFlagEnabled{},
+	SDKFlagProtocolMessageCommand:         sdkFlagEnabled{},
+	SDKPriorityUpdateHandling:             sdkFlagEnabled{},
+	SDKFlagBlockedSelectorSignalReceive:   sdkFlagEnabled{},
+	SDKFlagCancelAwaitTimerOnCondition:    nil,
+	SDKFlagMemoUserDCEncode:               sdkFlagEnabled{},
+	SDKFlagWorkflowNewChannelLostMessages: sdkFlagEnabled{},
+	SDKFlagOrderedChildCancel:             sdkFlagEnabled{},
+})
 
 func init() {
 	loadFlagOverridesFromEnv(sdkFlagsAllowed)
+}
+
+func sdkFlagDefaults(version string, policies map[sdkFlag]sdkFlagPolicy) map[sdkFlag]bool {
+	var current sdkReleaseLine
+	if _, err := fmt.Sscanf(version, "%d.%d.", &current.major, &current.minor); err != nil {
+		panic(fmt.Sprintf("invalid SDK version %q: %v", version, err))
+	}
+
+	defaults := make(map[sdkFlag]bool, len(policies))
+	for flag, policy := range policies {
+		defaults[flag] = policy != nil && policy.canAdoptAt(current)
+	}
+	return defaults
 }
 
 // loadFlagOverridesFromEnv loads flag overrides from environment variables into the provided map.
