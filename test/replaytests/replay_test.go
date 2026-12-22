@@ -681,6 +681,14 @@ func (s *replayTestSuite) TestCancelUnsentNexusThenTimerLegacyHistory() {
 	))
 }
 
+func (s *replayTestSuite) TestCancelUnsentNexusThenActivityLegacyHistory() {
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(CancelUnsentNexusThenActivityWorkflow)
+	s.Require().NoError(replayer.ReplayWorkflowHistoryFromJSONFile(
+		ilog.NewDefaultLogger(), "nexus-cancel-before-sent-then-activity-legacy.json",
+	))
+}
+
 func (s *replayTestSuite) TestNexusSerializationContextReplayWithLegacyFallback() {
 	state := &replayNexusLegacyFallbackCodecState{}
 	codecDC := converter.NewCodecDataConverter(

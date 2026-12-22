@@ -753,6 +753,19 @@ func CancelUnsentNexusThenTimerWorkflow(ctx workflow.Context) error {
 	return workflow.Sleep(ctx, time.Second)
 }
 
+func CancelUnsentNexusThenActivityWorkflow(ctx workflow.Context) error {
+	opCtx, cancel := workflow.WithCancel(ctx)
+	op := workflow.NewNexusClient("replay-endpoint", "replay-service").ExecuteOperation(
+		opCtx, "unused-operation", nil, workflow.NexusOperationOptions{
+			CancellationType: workflow.NexusOperationCancellationTypeTryCancel,
+		},
+	)
+	cancel()
+	_ = op.Get(ctx, nil)
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+	return workflow.ExecuteActivity(ctx, "Activity").Get(ctx, nil)
+}
+
 func CancelNexusOperationBeforeStartWorkflow(ctx workflow.Context) (string, error) {
 	nc := workflow.NewNexusClient("replay-endpoint", "replay-service")
 	opCtx, cancel := workflow.NewDisconnectedContext(ctx)
