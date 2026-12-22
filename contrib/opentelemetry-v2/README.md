@@ -9,7 +9,7 @@ tracing and metrics for Temporal. Experimental: APIs may change between releases
 go get go.temporal.io/sdk/contrib/opentelemetry-v2@latest
 ```
 
-Create a tracer provider, install it as the OpenTelemetry global, and register
+Create the providers, install them as the OpenTelemetry globals, and register
 the plugin on the client (examples import this module as `temporalotel`):
 
 ```go
@@ -18,6 +18,9 @@ import (
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
+	"go.opentelemetry.io/otel/log/global"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.temporal.io/sdk/client"
 	temporalotel "go.temporal.io/sdk/contrib/opentelemetry-v2"
@@ -34,6 +37,15 @@ if err != nil {
 provider := temporalotel.NewReplaySafeTracerProvider(sdktrace.WithBatcher(exporter))
 otel.SetTracerProvider(provider)
 defer provider.Shutdown(ctx)
+
+// Workflow metrics and logs from Meter and Logger read these globals. Without
+// them, they go to the no-op providers.
+meterProvider := sdkmetric.NewMeterProvider( /* readers and exporters */ )
+otel.SetMeterProvider(meterProvider)
+defer meterProvider.Shutdown(ctx)
+loggerProvider := sdklog.NewLoggerProvider( /* processors and exporters */ )
+global.SetLoggerProvider(loggerProvider)
+defer loggerProvider.Shutdown(ctx)
 
 // Register the plugin on the client
 plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{})
@@ -74,19 +86,32 @@ func MyWorkflow(ctx workflow.Context) error {
 
 In client and activity code, use `otel.Tracer(...)` directly.
 
-## User logs and metrics in workflow code
+## Stable span IDs and accurate timing
 
-`Logger` and `Meter` work like `Tracer`: they take the `workflow.Context`, attach
-the current span, and drop records and measurements while the workflow is
-replaying. Read-only code, such as query handlers, is never replayed, so it always
-records. They resolve from the global logger and meter providers.
+`NewReplaySafeTracerProvider` keeps sequenced workflow span IDs stable and their
+start times accurate across retries and replays.
+
+## Temporal metrics
+
+Set `PluginOptions.Meter` to have the plugin record the SDK's metrics on that
+meter. Attach attributes shared by all metrics through the meter provider's
+resource or the meter's instrumentation scope.
+
+```go
+plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{
+	Meter: otel.Meter("temporal-sdk-go"),
+})
+```
+
+## User metrics in workflow code
+
+`Meter` works like `Tracer`: its instruments take the `workflow.Context`, attach
+the current span, and drop measurements while the workflow is replaying.
+Read-only code, such as query handlers, is never replayed, so it always records.
+`Meter` resolves from the global meter provider.
 
 ```go
 func MyWorkflow(ctx workflow.Context) error {
-	var record log.Record
-	record.SetBody(attribute.StringValue("order received"))
-	temporalotel.Logger("my-workflows").Emit(ctx, record)
-
 	counter, err := temporalotel.Meter("my-workflows").Int64Counter("orders")
 	if err != nil {
 		return err
@@ -98,25 +123,37 @@ func MyWorkflow(ctx workflow.Context) error {
 
 `Meter` offers synchronous instruments only. Observable instrument callbacks run
 outside workflow code, so create them with `otel.Meter(...)`. In client and
-activity code, use the OpenTelemetry logger and meter providers directly.
+activity code, use `otel.Meter(...)` directly.
 
-## Stable span IDs and accurate timing
+## Temporal logs
 
-`NewReplaySafeTracerProvider` keeps sequenced workflow span IDs stable and their
-start times accurate across retries and replays.
+Set `PluginOptions.Logger` to have the plugin replace the client's logger with
+one that emits OpenTelemetry log records. Logs from `workflow.GetLogger` are not
+emitted again during replay. Records logged within a span carry its trace and
+span IDs.
 
-## Metrics
+```go
+plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{
+	Logger: global.Logger("temporal-sdk-go"),
+})
+```
 
-Matches v1. Set `PluginOptions.MetricsHandlerOptions` to have the plugin install
-a metrics handler.
+## User logs in workflow code
 
-## Logs
+`Logger` works like `Tracer`: `Emit` takes the `workflow.Context`, attaches the
+current span, and drops records while the workflow is replaying, except in
+read-only code. `Logger` resolves from the global logger provider.
 
-Set `PluginOptions.LoggerOptions` to have the plugin replace the client's logger
-with one that emits OpenTelemetry log records. If `LoggerOptions.Logger` is not
-set, the logger comes from the global logger provider. Logs from
-`workflow.GetLogger` are not emitted again during replay. Records logged within a
-span carry its trace and span IDs.
+```go
+func MyWorkflow(ctx workflow.Context) error {
+	var record log.Record
+	record.SetBody(attribute.StringValue("order received"))
+	temporalotel.Logger("my-workflows").Emit(ctx, record)
+	return nil
+}
+```
+
+In client and activity code, use the global logger provider directly.
 
 ## Tests
 

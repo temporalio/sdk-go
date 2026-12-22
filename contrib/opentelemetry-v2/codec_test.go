@@ -73,12 +73,6 @@ func (s *codecTestSuite) TestMarshalSpan() {
 			headers: map[string]string{"baggage": "ok"},
 		},
 		{
-			name:    "baggage disabled",
-			options: PluginOptions{TextMapPropagator: s.propagator, DisableBaggage: true},
-			span:    &tracerSpan{Span: s.validSpan, Baggage: s.testBaggage},
-			headers: map[string]string{"span": "ok"},
-		},
-		{
 			name:    "only span",
 			options: PluginOptions{TextMapPropagator: s.propagator},
 			span:    &tracerSpan{Span: s.validSpan},
@@ -135,12 +129,6 @@ func (s *codecTestSuite) TestUnmarshalSpan() {
 			headers:         map[string]string{"span": "ok", "baggage": "ok"},
 			baggageLen:      1,
 			baggageKeyValue: "value",
-		},
-		{
-			name:        "baggage disabled",
-			options:     PluginOptions{TextMapPropagator: s.propagator, DisableBaggage: true},
-			headers:     map[string]string{"span": "ok", "baggage": "ok"},
-			spanContext: s.propagator.spanContext,
 		},
 		{
 			name:        "only span",
@@ -209,3 +197,21 @@ func (p testPropagator) Extract(ctx context.Context, carrier propagation.TextMap
 }
 
 func (testPropagator) Fields() []string { return []string{"span", "baggage"} }
+
+func (s *codecTestSuite) TestPropagatorWithoutBaggageDropsIt() {
+	codec := s.codec(PluginOptions{TextMapPropagator: propagation.TraceContext{}})
+
+	headers, err := codec.MarshalSpan(&tracerSpan{Span: s.validSpan, Baggage: s.testBaggage})
+	s.Require().NoError(err)
+	s.Require().Contains(headers, "traceparent")
+	s.Require().NotContains(headers, "baggage")
+
+	ref, err := codec.UnmarshalSpan(map[string]string{
+		"traceparent": headers["traceparent"],
+		"baggage":     "key=value",
+	})
+	s.Require().NoError(err)
+	span := asTracerSpan(ref)
+	s.Require().Equal(s.validSpan.SpanContext().TraceID(), span.SpanContext().TraceID())
+	s.Require().Zero(span.Baggage.Len())
+}

@@ -162,7 +162,7 @@ func (s *loggerTestSuite) TestPluginLoggerSkipsReplayAndAddsTraceContext() {
 
 	plugin, err := temporalotel.NewPlugin(temporalotel.PluginOptions{
 		TracerOptions: tracing.TracerOptions{AddTemporalSpans: true},
-		LoggerOptions: &temporalotel.LoggerOptions{Logger: provider.Logger("test")},
+		Logger:        provider.Logger("test"),
 	})
 	s.Require().NoError(err)
 	c := s.newDevServerClient(client.Options{Plugins: []client.Plugin{plugin}}, testsuite.DevServerOptions{})

@@ -3,11 +3,12 @@ package opentelemetry
 import (
 	"context"
 
+	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/propagation"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/interceptor/tracing"
-	"go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 )
 
@@ -21,22 +22,22 @@ type PluginOptions struct {
 	// TracerOptions configure generic Temporal tracing behavior.
 	TracerOptions tracing.TracerOptions
 
-	// DisableBaggage disables baggage propagation.
-	DisableBaggage bool
-
-	// TextMapPropagator serializes spans. It defaults to
-	// DefaultTextMapPropagator, not the OpenTelemetry global. Implementations
-	// must be thread-safe.
+	// TextMapPropagator serializes spans and baggage across Temporal
+	// boundaries. It defaults to DefaultTextMapPropagator, not the OpenTelemetry
+	// global. Leave out a baggage propagator to keep baggage from crossing them.
+	// Implementations must be thread-safe.
 	TextMapPropagator propagation.TextMapPropagator
 
-	// MetricsHandlerOptions replaces the client's metrics handler when set.
-	MetricsHandlerOptions *MetricsHandlerOptions
+	// Meter, when set, replaces the client's metrics handler with one that
+	// records SDK metrics on this meter. Attach attributes common to all
+	// metrics through the meter's resource or instrumentation scope.
+	Meter metric.Meter
 
-	// LoggerOptions replaces the client's logger with one that emits
-	// OpenTelemetry log records when set. Workflow log records are not emitted
-	// during replay, and records logged within a span carry its trace and span
-	// IDs.
-	LoggerOptions *LoggerOptions
+	// Logger, when set, replaces the client's logger with one that emits
+	// OpenTelemetry log records to this logger. Workflow log records are not
+	// emitted during replay, and records logged within a span carry its trace
+	// and span IDs.
+	Logger otellog.Logger
 }
 
 // NewPlugin configures OpenTelemetry tracing for a client and workers.
@@ -53,21 +54,13 @@ func NewPlugin(options PluginOptions) (*temporal.SimplePlugin, error) {
 		WorkerInterceptors: []interceptor.WorkerInterceptor{workerInterceptor},
 	}
 
-	if options.MetricsHandlerOptions != nil || options.LoggerOptions != nil {
-		var handler client.MetricsHandler
-		if options.MetricsHandlerOptions != nil {
-			handler = NewMetricsHandler(*options.MetricsHandlerOptions)
-		}
-		var logger log.Logger
-		if options.LoggerOptions != nil {
-			logger = newTemporalLogger(*options.LoggerOptions)
-		}
-		simpleOptions.ConfigureClient = func(ctx context.Context, configureOptions client.PluginConfigureClientOptions) error {
-			if handler != nil {
-				configureOptions.ClientOptions.MetricsHandler = handler
+	if options.Meter != nil || options.Logger != nil {
+		simpleOptions.ConfigureClient = func(ctx context.Context, opts client.PluginConfigureClientOptions) error {
+			if options.Meter != nil {
+				opts.ClientOptions.MetricsHandler = metricsHandler{Meter: options.Meter}
 			}
-			if logger != nil {
-				configureOptions.ClientOptions.Logger = logger
+			if options.Logger != nil {
+				opts.ClientOptions.Logger = &temporalLogger{logger: options.Logger}
 			}
 			return nil
 		}

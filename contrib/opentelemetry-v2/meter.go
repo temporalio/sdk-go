@@ -67,7 +67,7 @@ type workflowCounter[N int64 | float64] struct {
 }
 
 func (c *workflowCounter[N]) Add(ctx workflow.Context, incr N, options ...metric.AddOption) {
-	if skipInReplay(ctx) {
+	if shouldSuppress(ctx) {
 		return
 	}
 	c.add(c.contextBridge.fromWorkflow(ctx), incr, options...)
@@ -79,7 +79,7 @@ type workflowRecorder[N int64 | float64] struct {
 }
 
 func (r *workflowRecorder[N]) Record(ctx workflow.Context, value N, options ...metric.RecordOption) {
-	if skipInReplay(ctx) {
+	if shouldSuppress(ctx) {
 		return
 	}
 	r.record(r.contextBridge.fromWorkflow(ctx), value, options...)

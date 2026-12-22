@@ -29,7 +29,7 @@ func (b *contextBridge) SpanFromContext(ctx context.Context) tracing.TracerSpanR
 	}
 
 	bag := baggage.FromContext(ctx)
-	if !b.options.DisableBaggage && bag.Len() > 0 {
+	if bag.Len() > 0 {
 		res.Baggage = bag
 	}
 
@@ -42,7 +42,7 @@ func (b *contextBridge) ContextWithSpan(ctx context.Context, ref tracing.TracerS
 		ctx = trace.ContextWithSpan(ctx, span.Span)
 	}
 
-	if !b.options.DisableBaggage && span != nil && span.Baggage.Len() > 0 {
+	if span != nil && span.Baggage.Len() > 0 {
 		ctx = baggage.ContextWithBaggage(ctx, span.Baggage)
 	}
 
@@ -64,7 +64,7 @@ func (b *workflowContextBridge) SpanFromContext(ctx workflow.Context) tracing.Tr
 		res.Span = noop.Span{}
 	}
 
-	if !b.options.DisableBaggage && span != nil && span.Baggage.Len() > 0 {
+	if span != nil && span.Baggage.Len() > 0 {
 		res.Baggage = span.Baggage
 	}
 
@@ -83,7 +83,7 @@ func (b *workflowContextBridge) ContextWithSpan(ctx workflow.Context, ref tracin
 		newSpan.Span = currentSpan.Span
 	}
 
-	if !b.options.DisableBaggage && span != nil && span.Baggage.Len() > 0 {
+	if span != nil && span.Baggage.Len() > 0 {
 		newSpan.Baggage = span.Baggage
 	} else {
 		newSpan.Baggage = currentSpan.Baggage
@@ -100,9 +100,9 @@ func (b *contextBridge) fromWorkflow(ctx workflow.Context) context.Context {
 	return b.ContextWithSpan(context.Background(), ctx.Value(spanContextKey{}))
 }
 
-// skipInReplay reports whether telemetry recorded by workflow code must be
+// shouldSuppress reports whether telemetry recorded by workflow code must be
 // dropped because it was already recorded before this replay. Read-only code,
-// such as query handlers, is never replayed.
-func skipInReplay(ctx workflow.Context) bool {
+// such as query handlers, is never replayed. The name matches the Java SDK.
+func shouldSuppress(ctx workflow.Context) bool {
 	return !workflow.IsReadOnly(ctx) && workflow.IsReplaying(ctx)
 }

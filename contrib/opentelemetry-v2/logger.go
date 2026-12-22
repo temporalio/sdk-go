@@ -15,15 +15,6 @@ import (
 	"go.temporal.io/sdk/workflow"
 )
 
-// LoggerOptions configure the Temporal logger that [PluginOptions.LoggerOptions] installs.
-//
-// NOTE: Experimental
-type LoggerOptions struct {
-	// Logger receives the log records. If not set, one is obtained from the
-	// global logger provider using the name "temporal-sdk-go".
-	Logger otellog.Logger
-}
-
 // WorkflowLogger emits OpenTelemetry log records from workflow code. Records
 // carry the workflow's current span. Records emitted while the workflow is
 // replaying are dropped, because they were emitted when the code first ran.
@@ -56,7 +47,7 @@ func Logger(name string) WorkflowLogger {
 }
 
 func (l *workflowLogger) Emit(ctx workflow.Context, record otellog.Record) {
-	if skipInReplay(ctx) {
+	if shouldSuppress(ctx) {
 		return
 	}
 	l.logger.Emit(l.contextBridge.fromWorkflow(ctx), record)
@@ -77,13 +68,6 @@ var (
 type temporalLogger struct {
 	logger  otellog.Logger
 	keyvals []any
-}
-
-func newTemporalLogger(options LoggerOptions) *temporalLogger {
-	if options.Logger == nil {
-		options.Logger = global.GetLoggerProvider().Logger("temporal-sdk-go")
-	}
-	return &temporalLogger{logger: options.Logger}
 }
 
 func (l *temporalLogger) Debug(msg string, keyvals ...any) {

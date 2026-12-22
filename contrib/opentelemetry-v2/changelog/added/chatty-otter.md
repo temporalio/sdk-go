@@ -1,2 +1,2 @@
-**Experimental**: Added `PluginOptions.LoggerOptions`, which installs a client logger that emits OpenTelemetry log records. Workflow records are not emitted again during replay, and records logged within a span carry its trace and span IDs.
+**Experimental**: Added `PluginOptions.Logger`, which installs a client logger that emits OpenTelemetry log records. Workflow records are not emitted again during replay, and records logged within a span carry its trace and span IDs.
 **Experimental**: Added `Logger` and `Meter`, which emit OpenTelemetry log records and measurements from workflow code with the current span attached, and drop them during replay.

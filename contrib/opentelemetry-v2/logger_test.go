@@ -12,6 +12,7 @@ import (
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 
@@ -152,7 +153,7 @@ func (s *loggerTestSuite) newOTelLogger() (*temporalLogger, *logRecorder) {
 	recorder := &logRecorder{}
 	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(recorder))
 	s.T().Cleanup(func() { s.Require().NoError(provider.Shutdown(context.Background())) })
-	return newTemporalLogger(LoggerOptions{Logger: provider.Logger("test")}), recorder
+	return &temporalLogger{logger: provider.Logger("test")}, recorder
 }
 
 func recordAttributes(record sdklog.Record) map[string]attribute.Value {
@@ -211,16 +212,29 @@ func (s *loggerTestSuite) TestOTelLoggerUsesSpanFromGetLogger() {
 	s.Require().Empty(recordAttributes(records[0]), "trace keyvals should not be duplicated as attributes")
 }
 
-func (s *loggerTestSuite) TestPluginLoggerOptionsReplaceClientLogger() {
+func (s *loggerTestSuite) TestPluginReplacesClientLoggerAndMetricsHandler() {
 	s.newSpanRecorder()
 	logger, _ := s.newOTelLogger()
-	plugin, err := NewPlugin(PluginOptions{LoggerOptions: &LoggerOptions{Logger: logger.logger}})
-	s.Require().NoError(err)
+	meter := sdkmetric.NewMeterProvider().Meter("test")
 
-	options := client.Options{Logger: ilog.NewMemoryLogger()}
-	s.Require().NoError(plugin.ConfigureClient(context.Background(), client.PluginConfigureClientOptions{ClientOptions: &options}))
-	s.Require().IsType(&temporalLogger{}, options.Logger)
-	s.Require().Nil(options.MetricsHandler)
+	s.Run("logger only", func() {
+		plugin, err := NewPlugin(PluginOptions{Logger: logger.logger})
+		s.Require().NoError(err)
+		options := client.Options{Logger: ilog.NewMemoryLogger()}
+		s.Require().NoError(plugin.ConfigureClient(context.Background(), client.PluginConfigureClientOptions{ClientOptions: &options}))
+		s.Require().IsType(&temporalLogger{}, options.Logger)
+		s.Require().Nil(options.MetricsHandler)
+	})
+
+	s.Run("meter only", func() {
+		plugin, err := NewPlugin(PluginOptions{Meter: meter})
+		s.Require().NoError(err)
+		previousLogger := ilog.NewMemoryLogger()
+		options := client.Options{Logger: previousLogger}
+		s.Require().NoError(plugin.ConfigureClient(context.Background(), client.PluginConfigureClientOptions{ClientOptions: &options}))
+		s.Require().IsType(metricsHandler{}, options.MetricsHandler)
+		s.Require().Same(previousLogger, options.Logger)
+	})
 }
 
 func workflowLoggerWorkflow(ctx workflow.Context) error {
