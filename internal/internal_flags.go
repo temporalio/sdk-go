@@ -48,28 +48,39 @@ type sdkReleaseLine struct {
 	major, minor uint64
 }
 
-type sdkFlagPolicy struct {
-	enabled        bool
-	adoptionTarget *sdkReleaseLine
+type sdkFlagPolicy interface {
+	canAdoptAt(sdkReleaseLine) bool
+}
+
+type sdkFlagEnabled struct{}
+
+func (sdkFlagEnabled) canAdoptAt(sdkReleaseLine) bool {
+	return true
+}
+
+type sdkFlagAdoptAt sdkReleaseLine
+
+func (target sdkFlagAdoptAt) canAdoptAt(current sdkReleaseLine) bool {
+	return current.major > target.major || (current.major == target.major && current.minor >= target.minor)
 }
 
 // sdkFlagsAllowed holds the default eligibility for new adoption of each flag.
-// Flags are off by default unless explicitly enabled or their adoption target
-// has been reached. For new flags, the target is normally the next minor release
-// after introduction. Patch releases do not advance eligibility.
+// A nil policy registers a known flag without enabling it by default. For new
+// flags, the adoption target is normally the next minor release after
+// introduction. Patch releases do not advance eligibility.
 // Env vars can override these at init time via TEMPORAL_SDK_FLAG_<ID>=1|0.
 //
 // NOTE: The only time this setting is superseded is if a flag is already being used in history.
 var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
-	SDKFlagLimitChangeVersionSASize:       {enabled: true},
-	SDKFlagChildWorkflowErrorExecution:    {enabled: true},
-	SDKFlagProtocolMessageCommand:         {enabled: true},
-	SDKPriorityUpdateHandling:             {enabled: true},
-	SDKFlagBlockedSelectorSignalReceive:   {enabled: true},
-	SDKFlagCancelAwaitTimerOnCondition:    {},
-	SDKFlagMemoUserDCEncode:               {enabled: true},
-	SDKFlagWorkflowNewChannelLostMessages: {enabled: true},
-	SDKFlagOrderedChildCancel:             {enabled: true},
+	SDKFlagLimitChangeVersionSASize:       sdkFlagEnabled{},
+	SDKFlagChildWorkflowErrorExecution:    sdkFlagEnabled{},
+	SDKFlagProtocolMessageCommand:         sdkFlagEnabled{},
+	SDKPriorityUpdateHandling:             sdkFlagEnabled{},
+	SDKFlagBlockedSelectorSignalReceive:   sdkFlagEnabled{},
+	SDKFlagCancelAwaitTimerOnCondition:    nil,
+	SDKFlagMemoUserDCEncode:               sdkFlagEnabled{},
+	SDKFlagWorkflowNewChannelLostMessages: sdkFlagEnabled{},
+	SDKFlagOrderedChildCancel:             sdkFlagEnabled{},
 })
 
 func init() {
@@ -84,9 +95,7 @@ func sdkFlagDefaults(version string, policies map[sdkFlag]sdkFlagPolicy) map[sdk
 
 	defaults := make(map[sdkFlag]bool, len(policies))
 	for flag, policy := range policies {
-		target := policy.adoptionTarget
-		defaults[flag] = policy.enabled || (target != nil &&
-			(current.major > target.major || (current.major == target.major && current.minor >= target.minor)))
+		defaults[flag] = policy != nil && policy.canAdoptAt(current)
 	}
 	return defaults
 }

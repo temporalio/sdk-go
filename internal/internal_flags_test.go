@@ -16,8 +16,8 @@ var (
 
 func TestSDKFlagDefaultPolicy(t *testing.T) {
 	policies := map[sdkFlag]sdkFlagPolicy{
-		SDKFlagCancelAwaitTimerOnCondition:  {},
-		SDKFlagBlockedSelectorSignalReceive: {enabled: true},
+		SDKFlagCancelAwaitTimerOnCondition:  nil,
+		SDKFlagBlockedSelectorSignalReceive: sdkFlagEnabled{},
 	}
 	for _, version := range []string{"1.9.0", "2.0.0"} {
 		t.Run(version, func(t *testing.T) {
@@ -32,7 +32,7 @@ func TestSDKFlagDefaultPolicy(t *testing.T) {
 func TestSDKFlagAdoptionTarget(t *testing.T) {
 	const flag = SDKFlagBlockedSelectorSignalReceive
 	policies := map[sdkFlag]sdkFlagPolicy{
-		flag: {adoptionTarget: &sdkReleaseLine{major: 1, minor: 10}},
+		flag: sdkFlagAdoptAt{major: 1, minor: 10},
 	}
 	original := sdkFlagsAllowed[flag]
 	t.Cleanup(func() { sdkFlagsAllowed[flag] = original })
