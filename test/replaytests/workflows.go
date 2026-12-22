@@ -2,6 +2,7 @@ package replaytests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"time"
@@ -996,4 +997,36 @@ func ChannelWorkerWorkflow(ctx workflow.Context) error {
 		}
 	}
 	return nil
+}
+
+// ChildWorkflowEncodingErrorWorkflow starts children whose memo and search attributes cannot be encoded.
+// It schedules a timer for each ChildWorkflowExecutionAlreadyStartedError and an activity for any other error,
+// so the reported error determines the commands in history.
+func ChildWorkflowEncodingErrorWorkflow(ctx workflow.Context) ([]string, error) {
+	ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+
+	var executionErrors []string
+	for _, cwo := range []workflow.ChildWorkflowOptions{
+		{WorkflowID: "bad-memo-child", Memo: map[string]any{"bad": make(chan int)}},
+		{WorkflowID: "bad-search-attribute-child", SearchAttributes: map[string]any{"bad": make(chan int)}},
+	} {
+		child := workflow.ExecuteChildWorkflow(workflow.WithChildOptions(ctx, cwo), ChildWorkflowWaitOnSignal)
+		childErr := child.GetChildWorkflowExecution().Get(ctx, nil)
+		if childErr == nil {
+			return nil, errors.New("child workflow must fail to start")
+		}
+		executionErrors = append(executionErrors, childErr.Error())
+
+		var err error
+		var alreadyStarted *temporal.ChildWorkflowExecutionAlreadyStartedError
+		if errors.As(childErr, &alreadyStarted) {
+			err = workflow.Sleep(ctx, time.Second)
+		} else {
+			err = workflow.ExecuteActivity(ctx, helloworldActivity, "encoding error").Get(ctx, nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return executionErrors, nil
 }
