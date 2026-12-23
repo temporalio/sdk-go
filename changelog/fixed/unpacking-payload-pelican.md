@@ -1,0 +1,1 @@
+**Experimental**: `/decode` and `/download` of `converter.NewPayloadHTTPHandler` now return all of the payloads that its codecs return, if a codec changes the number of payloads. Before, they returned only the first payload that a codec decoded from each payload.

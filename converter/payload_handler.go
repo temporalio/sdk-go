@@ -6,6 +6,7 @@ package converter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -220,8 +221,12 @@ func (c codecChain) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, e
 	return decodePayloads(payloads, c)
 }
 
-// decodeNonReferences decodes non-storage-reference payloads through the given
-// codec chain. Storage references pass through as-is.
+// decodeNonReferences decodes the payloads that are not storage references with
+// the given codecs. Storage references do not change. If there are no storage
+// references, the codecs decode all of the payloads as one batch, so a codec
+// can change the number of payloads. With storage references, a codec must
+// return one payload for each payload, because the result keeps the position
+// of each storage reference.
 func decodeNonReferences(payloads []*commonpb.Payload, codecs []PayloadCodec) ([]*commonpb.Payload, error) {
 	result := make([]*commonpb.Payload, len(payloads))
 	var nonRefIdxs []int
@@ -234,9 +239,17 @@ func decodeNonReferences(payloads []*commonpb.Payload, codecs []PayloadCodec) ([
 			nonRefPayloads = append(nonRefPayloads, p)
 		}
 	}
+	if len(nonRefPayloads) == len(payloads) {
+		return decodePayloads(payloads, codecs)
+	}
 	decoded, err := decodePayloads(nonRefPayloads, codecs)
 	if err != nil {
 		return nil, err
+	}
+	if len(decoded) != len(nonRefPayloads) {
+		return nil, fmt.Errorf("payload codecs returned %d payloads for %d payloads that are not storage references, "+
+			"expected one for each: a codec that changes the number of payloads can't decode a batch that also has storage references",
+			len(decoded), len(nonRefPayloads))
 	}
 	for j, idx := range nonRefIdxs {
 		result[idx] = decoded[j]
