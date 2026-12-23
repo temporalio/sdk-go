@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 
 	"go.temporal.io/api/workflowservice/v1"
 )
@@ -41,7 +43,10 @@ const (
 	// SDKFlagOrderedChildCancel preserves child-context creation order when
 	// propagating cancellation.
 	SDKFlagOrderedChildCancel = 9
-	SDKFlagUnknown            = math.MaxUint32
+	// SDKFlagAwaitWithOptionsCheckBeforeYield restores checking the condition before
+	// yielding in AwaitWithTimeout and AwaitWithOptions.
+	SDKFlagAwaitWithOptionsCheckBeforeYield sdkFlag = 10
+	SDKFlagUnknown                                  = math.MaxUint32
 )
 
 type sdkReleaseLine struct {
@@ -64,24 +69,75 @@ func (target sdkFlagAdoptAt) canAdoptAt(current sdkReleaseLine) bool {
 	return current.major > target.major || (current.major == target.major && current.minor >= target.minor)
 }
 
-// sdkFlagsAllowed holds the default eligibility for new adoption of each flag.
+// sdkFlagPolicies defines the default eligibility for new adoption of each flag.
 // A nil policy registers a known flag without enabling it by default. For new
 // flags, the adoption target is normally the next minor release after
 // introduction. Patch releases do not advance eligibility.
 // Env vars can override these at init time via TEMPORAL_SDK_FLAG_<ID>=1|0.
-//
-// NOTE: The only time this setting is superseded is if a flag is already being used in history.
-var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
-	SDKFlagLimitChangeVersionSASize:       sdkFlagEnabled{},
-	SDKFlagChildWorkflowErrorExecution:    sdkFlagEnabled{},
-	SDKFlagProtocolMessageCommand:         sdkFlagEnabled{},
-	SDKPriorityUpdateHandling:             sdkFlagEnabled{},
-	SDKFlagBlockedSelectorSignalReceive:   sdkFlagEnabled{},
-	SDKFlagCancelAwaitTimerOnCondition:    nil,
-	SDKFlagMemoUserDCEncode:               sdkFlagEnabled{},
-	SDKFlagWorkflowNewChannelLostMessages: sdkFlagEnabled{},
-	SDKFlagOrderedChildCancel:             sdkFlagEnabled{},
-})
+var sdkFlagPolicies = map[sdkFlag]sdkFlagPolicy{
+	SDKFlagLimitChangeVersionSASize:         sdkFlagEnabled{},
+	SDKFlagChildWorkflowErrorExecution:      sdkFlagEnabled{},
+	SDKFlagProtocolMessageCommand:           sdkFlagEnabled{},
+	SDKPriorityUpdateHandling:               sdkFlagEnabled{},
+	SDKFlagBlockedSelectorSignalReceive:     sdkFlagEnabled{},
+	SDKFlagCancelAwaitTimerOnCondition:      nil,
+	SDKFlagMemoUserDCEncode:                 sdkFlagEnabled{},
+	SDKFlagWorkflowNewChannelLostMessages:   sdkFlagEnabled{},
+	SDKFlagOrderedChildCancel:               sdkFlagEnabled{},
+	SDKFlagAwaitWithOptionsCheckBeforeYield: sdkFlagAdoptAt{major: 1, minor: 55},
+}
+
+var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, sdkFlagPolicies)
+
+type sdkFlagReplayContext struct {
+	sdkName    string
+	sdkVersion string
+}
+
+type sdkFlagReplayCondition func(sdkFlagReplayContext) bool
+
+var sdkFlagReplayConditions = map[sdkFlag]sdkFlagReplayCondition{
+	SDKFlagAwaitWithOptionsCheckBeforeYield: awaitCheckBeforeYieldReplayPolicy,
+}
+
+func awaitCheckBeforeYieldReplayPolicy(ctx sdkFlagReplayContext) bool {
+	if ctx.sdkVersion == "" {
+		// Treat missing SDK version metadata as pre-1.40, even though servers before 1.22 also dropped it for newer SDKs.
+		return ctx.sdkName == "" || ctx.sdkName == SDKName
+	}
+	return sdkVersionBefore(1, 40, 0)(ctx)
+}
+
+func parseSDKVersion(v string) (major, minor, patch uint64, ok bool) {
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	majorPart, rest, _ := strings.Cut(v, ".")
+	minorPart, patchPart, _ := strings.Cut(rest, ".")
+	major, majorErr := strconv.ParseUint(majorPart, 10, 64)
+	minor, minorErr := strconv.ParseUint(minorPart, 10, 64)
+	patch, patchErr := strconv.ParseUint(patchPart, 10, 64)
+	return major, minor, patch, majorErr == nil && minorErr == nil && patchErr == nil
+}
+
+func sdkVersionBefore(major, minor, patch uint64) sdkFlagReplayCondition {
+	return func(ctx sdkFlagReplayContext) bool {
+		if ctx.sdkName != "" && ctx.sdkName != SDKName {
+			return false
+		}
+		sdkMajor, sdkMinor, sdkPatch, ok := parseSDKVersion(ctx.sdkVersion)
+		if !ok {
+			return false
+		}
+		if sdkMajor != major {
+			return sdkMajor < major
+		}
+		if sdkMinor != minor {
+			return sdkMinor < minor
+		}
+		return sdkPatch < patch
+	}
+}
 
 func init() {
 	loadFlagOverridesFromEnv(sdkFlagsAllowed)
@@ -137,6 +193,7 @@ func (f sdkFlag) isValid() bool {
 // sdkFlags represents all the flags that are currently set in a workflow execution.
 type sdkFlags struct {
 	capabilities *workflowservice.GetSystemInfoResponse_Capabilities
+	replayCtx    sdkFlagReplayContext
 	// Flags that have been received from the server
 	currentFlags map[sdkFlag]bool
 	// Flags that have been set this WFT that have not been sent to the server.
@@ -152,17 +209,22 @@ func newSDKFlagSet(capabilities *workflowservice.GetSystemInfoResponse_Capabilit
 	}
 }
 
+func (sf *sdkFlags) setReplayContext(sdkName, sdkVersion string) {
+	sf.replayCtx = sdkFlagReplayContext{sdkName: sdkName, sdkVersion: sdkVersion}
+}
+
 // tryUse returns true if this flag may currently be used.
 func (sf *sdkFlags) tryUse(flag sdkFlag, record bool) bool {
 	if sf.currentFlags[flag] || sf.newFlags[flag] {
 		return true
 	}
 
-	if !sf.capabilities.GetSdkMetadata() {
-		return false
+	if !record {
+		cond := sdkFlagReplayConditions[flag]
+		return cond != nil && cond(sf.replayCtx)
 	}
 
-	if !record {
+	if !sf.capabilities.GetSdkMetadata() {
 		return false
 	}
 

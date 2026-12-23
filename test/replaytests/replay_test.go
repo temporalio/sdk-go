@@ -715,6 +715,25 @@ func (s *replayTestSuite) TestAwaitWithTimeoutNoTimerCancel() {
 	s.NoError(err)
 }
 
+func (s *replayTestSuite) TestAwaitWithTimeoutScheduling() {
+	for _, tc := range []struct {
+		name    string
+		history string
+	}{
+		{"CheckBeforeYield", "await-with-timeout-scheduling-v1-39-0.json"},
+		{"YieldBeforeCheck", "await-with-timeout-scheduling-v1-46-0.json"},
+		{"CustomSDKVersion", "await-with-timeout-scheduling-custom-build.json"},
+		{"RecordedCorrection", "await-with-timeout-scheduling-flagged-v1-54-0.json"},
+	} {
+		s.Run(tc.name, func() {
+			replayer := worker.NewWorkflowReplayer()
+			replayer.RegisterWorkflow(AwaitWithTimeoutSchedulingWorkflow)
+			err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), tc.history)
+			s.NoError(err)
+		})
+	}
+}
+
 type captureConverter struct {
 	converter.DataConverter
 	toPayloads   []any
