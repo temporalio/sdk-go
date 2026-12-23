@@ -1618,7 +1618,7 @@ func (w *workflowExecutionContextImpl) SetCurrentTask(task *workflowservice.Poll
 	}
 }
 
-func (w *workflowExecutionContextImpl) SetPreviousStartedEventID(eventID int64) {
+func (w *workflowExecutionContextImpl) resetSpeculativeWorkflowTask(eventID int64) {
 	// We must reset the last event we handled to be after the last WFT we really completed
 	// + any command events (since the SDK "processed" those when it emitted the commands). This
 	// is also equal to what we just processed in the speculative task, minus two, since we
@@ -1626,6 +1626,11 @@ func (w *workflowExecutionContextImpl) SetPreviousStartedEventID(eventID int64) 
 	// schedule event just before it.
 	w.lastHandledEventID = w.lastHandledEventID - 2
 	w.previousStartedEventID = eventID
+
+	// The discarded completion did not record its SDK identity in history.
+	eventHandler := w.getEventHandler()
+	eventHandler.sdkNameUpdated = true
+	eventHandler.sdkVersionUpdated = true
 }
 
 func (w *workflowExecutionContextImpl) ResetIfStale(task *workflowservice.PollWorkflowTaskQueueResponse, historyIterator HistoryIterator) error {
