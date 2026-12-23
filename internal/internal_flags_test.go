@@ -79,6 +79,82 @@ func TestSDKFlagAdoptionTarget(t *testing.T) {
 	}
 }
 
+func TestParseSDKVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    [3]uint64
+		ok      bool
+	}{
+		{version: "1.40.0", want: [3]uint64{1, 40, 0}, ok: true},
+		{version: "12.345.678-rc.1+build", want: [3]uint64{12, 345, 678}, ok: true},
+		{version: "1.40.1+build", want: [3]uint64{1, 40, 1}, ok: true},
+		{version: ""},
+		{version: "1.40"},
+		{version: "1.40.x"},
+		{version: "1.40.0extra"},
+		{version: "1.40.0.1"},
+		{version: "18446744073709551616.40.0"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			major, minor, patch, ok := parseSDKVersion(tc.version)
+			require.Equal(t, tc.ok, ok)
+			if ok {
+				require.Equal(t, tc.want, [3]uint64{major, minor, patch})
+			}
+		})
+	}
+}
+
+func TestSDKFlagVersionBefore(t *testing.T) {
+	for _, tc := range []struct {
+		sdkName, version string
+		before, missing  bool
+	}{
+		{sdkName: SDKName, version: "1.39.9", before: true},
+		{sdkName: SDKName, version: "1.40.0"},
+		{sdkName: SDKName, version: "1.40.1"},
+		{sdkName: SDKName, version: "1.46.0"},
+		{sdkName: SDKName, version: "2.0.0"},
+		{sdkName: SDKName, version: "1.40.0-rc.1"},
+		{sdkName: SDKName, version: "1.39.9-rc.1", before: true},
+		{sdkName: SDKName, version: "", missing: true},
+		{sdkName: SDKName, version: "malformed", missing: true},
+		{sdkName: "", version: "1.39.9", before: true},
+		{sdkName: "temporal-typescript", version: "1.39.9"},
+		{sdkName: "temporal-typescript", version: ""},
+	} {
+		t.Run(tc.sdkName+"/"+tc.version, func(t *testing.T) {
+			ctx := sdkFlagReplayContext{sdkName: tc.sdkName, sdkVersion: tc.version}
+			require.Equal(t, tc.before || tc.missing, sdkVersionBefore(1, 40, 0, true)(ctx))
+			require.Equal(t, tc.before, sdkVersionBefore(1, 40, 0, false)(ctx))
+		})
+	}
+}
+
+func TestSDKFlagAwaitWithOptionsAdoption(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	defaults := sdkFlagDefaults("1.53.99", sdkFlagPolicies)
+	require.Contains(t, defaults, flag)
+	require.False(t, defaults[flag])
+	require.True(t, sdkFlagDefaults("1.54.0", sdkFlagPolicies)[flag])
+}
+
+func TestTryUseReplayCondition(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	flags := newSDKFlagSet(&metadataDisabled)
+	require.True(t, flags.tryUse(flag, false), "fall back to pre-1.40 behavior without SDK metadata")
+	flags.setReplayContext(SDKName, "1.39.9")
+	require.True(t, flags.tryUse(flag, false))
+	require.False(t, flags.tryUse(flag, true), "live tasks do not use replay conditions")
+	require.Empty(t, flags.currentFlags)
+	require.Empty(t, flags.gatherNewSDKFlags())
+
+	flags.setReplayContext(SDKName, "1.40.0")
+	require.False(t, flags.tryUse(flag, false), "evaluate the condition using the current task's SDK version")
+	flags.set(flag)
+	require.True(t, flags.tryUse(flag, false), "recorded flags take precedence over replay conditions")
+}
+
 func TestLoadFlagOverridesFromEnv(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -611,6 +611,99 @@ func createTestEventTimerFired(eventID int64, id int) *historypb.HistoryEvent {
 	}
 }
 
+func awaitWithOptionsSchedulingWorkflow(ctx Context) error {
+	GetSignalChannel(ctx, "ready").Receive(ctx, nil)
+	ch := NewBufferedChannel(ctx, 1)
+	ch.Send(ctx, true)
+
+	childRan := false
+	Go(ctx, func(ctx Context) {
+		NewTimer(ctx, time.Second)
+		childRan = true
+	})
+
+	if ok, _ := ch.ReceiveWithTimeout(ctx, time.Minute, nil); !ok {
+		return errors.New("buffered receive timed out")
+	}
+	if err := UpsertMemo(ctx, map[string]any{"received": true}); err != nil {
+		return err
+	}
+	return Await(ctx, func() bool { return childRan })
+}
+
+func TestAwaitWithOptionsSchedulingReplay(t *testing.T) {
+	const workflowName = "awaitWithOptionsSchedulingWorkflow"
+	for _, tc := range []struct {
+		name, firstVersion, secondVersion string
+		recorded, yieldFirst, mismatch    bool
+	}{
+		{name: "before 1.40", firstVersion: "1.39.0"},
+		{name: "since 1.40", firstVersion: "1.39.0", secondVersion: "1.40.0", yieldFirst: true},
+		{name: "recorded correction", firstVersion: "1.54.0", recorded: true},
+		{name: "carry forward", firstVersion: "1.40.0", yieldFirst: true},
+		{name: "missing metadata"},
+		{name: "mismatched scheduling", firstVersion: "1.40.0", mismatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var firstMetadata, secondMetadata *sdk.WorkflowTaskCompletedMetadata
+			if tc.firstVersion != "" {
+				firstMetadata = &sdk.WorkflowTaskCompletedMetadata{SdkName: SDKName, SdkVersion: tc.firstVersion}
+			}
+			if tc.secondVersion != "" || tc.recorded {
+				secondMetadata = &sdk.WorkflowTaskCompletedMetadata{SdkVersion: tc.secondVersion}
+				if tc.recorded {
+					secondMetadata.LangUsedFlags = []uint32{uint32(SDKFlagAwaitWithOptionsCheckBeforeYield)}
+				}
+			}
+			events := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+					WorkflowType: &commonpb.WorkflowType{Name: workflowName},
+					TaskQueue:    &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+				}),
+				createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+				createTestEventWorkflowTaskStarted(3),
+				createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{SdkMetadata: firstMetadata}),
+				createTestEventWorkflowExecutionSignaled(5, "ready"),
+				createTestEventWorkflowTaskScheduled(6, &historypb.WorkflowTaskScheduledEventAttributes{}),
+				createTestEventWorkflowTaskStarted(7),
+				createTestEventWorkflowTaskCompleted(8, &historypb.WorkflowTaskCompletedEventAttributes{SdkMetadata: secondMetadata}),
+				createTestEventTimerStarted(9, 9),
+			}
+			received, err := converter.GetDefaultDataConverter().ToPayload(true)
+			require.NoError(t, err)
+			memoEvent := &historypb.HistoryEvent{
+				EventId:   10,
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED,
+				Attributes: &historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{
+					WorkflowPropertiesModifiedEventAttributes: &historypb.WorkflowPropertiesModifiedEventAttributes{
+						WorkflowTaskCompletedEventId: 8,
+						UpsertedMemo:                 &commonpb.Memo{Fields: map[string]*commonpb.Payload{"received": received}},
+					},
+				},
+			}
+			if tc.yieldFirst {
+				memoEvent.EventId = 11
+				events = append(events, createTestEventTimerStarted(10, 10), memoEvent)
+			} else {
+				events = append(events, memoEvent, createTestEventTimerStarted(11, 11))
+			}
+			events = append(events, createTestEventWorkflowExecutionCompleted(12, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 8,
+			}))
+
+			replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{})
+			require.NoError(t, err)
+			replayer.RegisterWorkflow(awaitWithOptionsSchedulingWorkflow)
+			err = replayer.ReplayWorkflowHistory(getLogger(), &historypb.History{Events: events})
+			if tc.mismatch {
+				require.ErrorContains(t, err, "[TMPRL1100]")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func createTestEventTimerCanceled(eventID int64, id int) *historypb.HistoryEvent {
 	timerID := fmt.Sprintf("%v", id)
 	attr := &historypb.TimerCanceledEventAttributes{

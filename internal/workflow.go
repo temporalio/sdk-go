@@ -808,8 +808,12 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 		timerCtx, cancelTimer = WithCancel(ctx)
 	}
 	timer := NewTimerWithOptions(timerCtx, options.Timeout, options.TimerOptions)
+	checkBeforeYield := cancelTimerOnCondition || wc.env.TryUse(SDKFlagAwaitWithOptionsCheckBeforeYield)
 
 	for {
+		if checkBeforeYield && condition() {
+			break
+		}
 		doneCh := ctx.Done()
 		// TODO: Consider always returning a channel
 		if doneCh != nil {
@@ -821,7 +825,7 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 			return false, nil
 		}
 		state.yield(functionName)
-		if condition() {
+		if !checkBeforeYield && condition() {
 			break
 		}
 	}

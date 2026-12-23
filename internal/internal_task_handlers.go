@@ -413,8 +413,12 @@ func (eh *history) nextTask() (*preparedTask, error) {
 		eh.next = nextTaskEvents.events
 		eh.nextMessages = nextTaskEvents.admittedMsgs
 		eh.nextFlags = nextTaskEvents.flags
-		eh.sdkName = nextTaskEvents.sdkName
-		eh.sdkVersion = nextTaskEvents.sdkVersion
+		if nextTaskEvents.sdkName != "" {
+			eh.sdkName = nextTaskEvents.sdkName
+		}
+		if nextTaskEvents.sdkVersion != "" {
+			eh.sdkVersion = nextTaskEvents.sdkVersion
+		}
 		markers = nextTaskEvents.markers
 		acceptedMsgs = nextTaskEvents.acceptedMsgs
 		buildID = nextTaskEvents.buildID
@@ -1188,8 +1192,13 @@ ProcessEvents:
 			}
 			msgs = indexMessagesByEventID(historyMessages)
 
-			eventHandler.sdkVersion = nextTask.sdkVersion
-			eventHandler.sdkName = nextTask.sdkName
+			if nextTask.sdkVersion != "" {
+				eventHandler.sdkVersion = nextTask.sdkVersion
+			}
+			if nextTask.sdkName != "" {
+				eventHandler.sdkName = nextTask.sdkName
+			}
+			eventHandler.sdkFlags.setReplayContext(eventHandler.sdkName, eventHandler.sdkVersion)
 		} else {
 			taskMessages = append(taskMessages, admittedUpdates...)
 			msgs = indexMessagesByEventID(taskMessages)

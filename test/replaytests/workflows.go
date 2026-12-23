@@ -806,6 +806,26 @@ func AwaitWithTimeoutNoTimerCancelWorkflow(ctx workflow.Context) (bool, error) {
 	})
 }
 
+func AwaitWithTimeoutSchedulingWorkflow(ctx workflow.Context) error {
+	childRan := false
+	workflow.Go(ctx, func(ctx workflow.Context) {
+		workflow.NewTimer(ctx, time.Second)
+		childRan = true
+	})
+
+	ok, err := workflow.AwaitWithTimeout(ctx, time.Minute, func() bool { return true })
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("condition was not satisfied")
+	}
+	if err := workflow.UpsertMemo(ctx, map[string]any{"received": true}); err != nil {
+		return err
+	}
+	return workflow.Await(ctx, func() bool { return childRan })
+}
+
 func MemoChildWorkflowGob(ctx workflow.Context, input string) (string, error) {
 	info := workflow.GetInfo(ctx)
 
