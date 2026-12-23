@@ -108,7 +108,7 @@ func TestParseSDKVersion(t *testing.T) {
 func TestSDKFlagVersionBefore(t *testing.T) {
 	for _, tc := range []struct {
 		sdkName, version string
-		before, missing  bool
+		before           bool
 	}{
 		{sdkName: SDKName, version: "1.39.9", before: true},
 		{sdkName: SDKName, version: "1.40.0"},
@@ -117,16 +117,33 @@ func TestSDKFlagVersionBefore(t *testing.T) {
 		{sdkName: SDKName, version: "2.0.0"},
 		{sdkName: SDKName, version: "1.40.0-rc.1"},
 		{sdkName: SDKName, version: "1.39.9-rc.1", before: true},
-		{sdkName: SDKName, version: "", missing: true},
-		{sdkName: SDKName, version: "malformed", missing: true},
+		{sdkName: SDKName, version: ""},
+		{sdkName: SDKName, version: "malformed"},
 		{sdkName: "", version: "1.39.9", before: true},
 		{sdkName: "temporal-typescript", version: "1.39.9"},
 		{sdkName: "temporal-typescript", version: ""},
 	} {
 		t.Run(tc.sdkName+"/"+tc.version, func(t *testing.T) {
 			ctx := sdkFlagReplayContext{sdkName: tc.sdkName, sdkVersion: tc.version}
-			require.Equal(t, tc.before || tc.missing, sdkVersionBefore(1, 40, 0, true)(ctx))
-			require.Equal(t, tc.before, sdkVersionBefore(1, 40, 0, false)(ctx))
+			require.Equal(t, tc.before, sdkVersionBefore(1, 40, 0)(ctx))
+		})
+	}
+}
+
+func TestSDKFlagAwaitWithOptionsReplayPolicy(t *testing.T) {
+	policy := sdkFlagReplayConditions[SDKFlagAwaitWithOptionsCheckBeforeYield]
+	for _, tc := range []struct {
+		sdkName, version string
+		checkBeforeYield bool
+	}{
+		{checkBeforeYield: true},
+		{sdkName: SDKName, checkBeforeYield: true},
+		{sdkName: SDKName, version: "custom-build"},
+		{sdkName: SDKName, version: "1.39.x"},
+		{sdkName: "temporal-typescript"},
+	} {
+		t.Run(tc.sdkName+"/"+tc.version, func(t *testing.T) {
+			require.Equal(t, tc.checkBeforeYield, policy(sdkFlagReplayContext{sdkName: tc.sdkName, sdkVersion: tc.version}))
 		})
 	}
 }

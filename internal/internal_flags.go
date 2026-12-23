@@ -97,7 +97,15 @@ type sdkFlagReplayContext struct {
 type sdkFlagReplayCondition func(sdkFlagReplayContext) bool
 
 var sdkFlagReplayConditions = map[sdkFlag]sdkFlagReplayCondition{
-	SDKFlagAwaitWithOptionsCheckBeforeYield: sdkVersionBefore(1, 40, 0, true),
+	SDKFlagAwaitWithOptionsCheckBeforeYield: awaitCheckBeforeYieldReplayPolicy,
+}
+
+func awaitCheckBeforeYieldReplayPolicy(ctx sdkFlagReplayContext) bool {
+	if ctx.sdkVersion == "" {
+		// Assume histories without SDK version metadata (added in server 1.20) predate Go SDK 1.40.
+		return ctx.sdkName == "" || ctx.sdkName == SDKName
+	}
+	return sdkVersionBefore(1, 40, 0)(ctx)
 }
 
 func parseSDKVersion(v string) (major, minor, patch uint64, ok bool) {
@@ -112,14 +120,14 @@ func parseSDKVersion(v string) (major, minor, patch uint64, ok bool) {
 	return major, minor, patch, majorErr == nil && minorErr == nil && patchErr == nil
 }
 
-func sdkVersionBefore(major, minor, patch uint64, missingDefault bool) sdkFlagReplayCondition {
+func sdkVersionBefore(major, minor, patch uint64) sdkFlagReplayCondition {
 	return func(ctx sdkFlagReplayContext) bool {
 		if ctx.sdkName != "" && ctx.sdkName != SDKName {
 			return false
 		}
 		sdkMajor, sdkMinor, sdkPatch, ok := parseSDKVersion(ctx.sdkVersion)
 		if !ok {
-			return missingDefault
+			return false
 		}
 		if sdkMajor != major {
 			return sdkMajor < major

@@ -722,6 +722,7 @@ func (s *replayTestSuite) TestAwaitWithTimeoutScheduling() {
 	}{
 		{"CheckBeforeYield", "await-with-timeout-scheduling-v1-39-0.json"},
 		{"YieldBeforeCheck", "await-with-timeout-scheduling-v1-46-0.json"},
+		{"CustomSDKVersion", "await-with-timeout-scheduling-custom-build.json"},
 		{"RecordedCorrection", "await-with-timeout-scheduling-flagged-v1-54-0.json"},
 	} {
 		s.Run(tc.name, func() {
