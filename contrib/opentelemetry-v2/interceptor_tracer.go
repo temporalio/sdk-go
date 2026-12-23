@@ -70,11 +70,7 @@ func (b *interceptorTracerBase) buildSpan(
 
 	_, span := b.otelTracer.Start(otelCtx, b.SpanName(opts), otelOpts...)
 
-	tSpan := &tracerSpan{Span: span}
-	if !b.options.DisableBaggage {
-		tSpan.Baggage = baggage.FromContext(otelCtx)
-	}
-	return tSpan
+	return &tracerSpan{Span: span, Baggage: baggage.FromContext(otelCtx)}
 }
 
 func newTracingInterceptors(
