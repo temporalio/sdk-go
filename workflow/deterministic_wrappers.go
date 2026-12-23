@@ -78,6 +78,10 @@ func Await(ctx Context, condition func() bool) error {
 // AwaitWithTimeout blocks the calling thread until condition() returns true
 // or blocking time exceeds the passed timeout value.
 // Returns ok=false if timed out, and err CanceledError if the ctx is canceled.
+// For replay compatibility, the order of these checks can vary. If the condition
+// is checked first and is already true, returns ok=true and err=nil without
+// waiting, even if ctx is already canceled or the timeout is zero.
+//
 // The following code will block until the captured count
 // variable is set to 5, or one hour passes.
 //
@@ -91,6 +95,10 @@ func AwaitWithTimeout(ctx Context, timeout time.Duration, condition func() bool)
 // AwaitWithOptions blocks the calling thread until condition() returns true
 // or blocking time exceeds the passed timeout value.
 // Returns ok=false if timed out, and err CanceledError if the ctx is canceled.
+// For replay compatibility, the order of these checks can vary. If the condition
+// is checked first and is already true, returns ok=true and err=nil without
+// waiting, even if ctx is already canceled or the timeout is zero.
+//
 // The following code will block until the captured count
 // variable is set to 5, or one hour passes.
 //
