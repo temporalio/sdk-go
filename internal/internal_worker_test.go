@@ -118,11 +118,13 @@ func testInternalWorkerRegister(r *registry) {
 	r.RegisterActivity(testActivityReturnNilStructPtrPtr)
 	r.RegisterActivity(testActivityReturnStructPtrPtr)
 
-	r.RegisterActivityWithOptions(&testActivityStructWithFns{}, RegisterActivityOptions{
-		Name:                       "testActivityStructWithFns_",
-		SkipInvalidStructFunctions: true,
-	})
-	r.RegisterActivity(&testActivityStruct{})
+	if testStructActivitiesEnabled {
+		r.RegisterActivityWithOptions(&testActivityStructWithFns{}, RegisterActivityOptions{
+			Name:                       "testActivityStructWithFns_",
+			SkipInvalidStructFunctions: true,
+		})
+		r.RegisterActivity(&testActivityStruct{})
+	}
 }
 
 func testInternalWorkerRegisterWithTestEnv(env *TestWorkflowEnvironment) {
@@ -157,11 +159,13 @@ func testInternalWorkerRegisterWithTestEnv(env *TestWorkflowEnvironment) {
 	env.RegisterActivity(testActivityReturnNilStructPtrPtr)
 	env.RegisterActivity(testActivityReturnStructPtrPtr)
 
-	env.RegisterActivityWithOptions(&testActivityStructWithFns{}, RegisterActivityOptions{
-		Name:                       "testActivityStructWithFns_",
-		SkipInvalidStructFunctions: true,
-	})
-	env.RegisterActivity(&testActivityStruct{})
+	if testStructActivitiesEnabled {
+		env.RegisterActivityWithOptions(&testActivityStructWithFns{}, RegisterActivityOptions{
+			Name:                       "testActivityStructWithFns_",
+			SkipInvalidStructFunctions: true,
+		})
+		env.RegisterActivity(&testActivityStruct{})
+	}
 }
 
 type internalWorkerTestSuite struct {
@@ -3081,15 +3085,17 @@ func (w activitiesCallingOptionsWorkflow) Execute(ctx Context, input []byte) (re
 		require.NoError(w.t, err, err)
 		require.Equal(w.t, testActivityResult{}, r2Struct)
 
-		f = executor.exe("testActivityStructWithFns_ValidActivity")
-		err = f.Get(executor.ctx, nil)
-		require.NoError(w.t, err, err)
+		if testStructActivitiesEnabled {
+			f = executor.exe("testActivityStructWithFns_ValidActivity")
+			err = f.Get(executor.ctx, nil)
+			require.NoError(w.t, err, err)
 
-		// By struct
-		actStruct := &testActivityStruct{}
-		f = executor.exe(actStruct.SomeActivity)
-		err = f.Get(executor.ctx, nil)
-		require.NoError(w.t, err, err)
+			// By struct
+			actStruct := &testActivityStruct{}
+			f = executor.exe(actStruct.SomeActivity)
+			err = f.Get(executor.ctx, nil)
+			require.NoError(w.t, err, err)
+		}
 
 	}
 
@@ -3211,6 +3217,9 @@ func testRegisterStructWithInvalidFnsWithoutSkipFails() {
 }
 
 func TestRegisterStructWithInvalidFnsWithoutSkipFails(t *testing.T) {
+	if !testStructActivitiesEnabled {
+		t.Skip("struct activity registration disabled by temporalnostructactivities build tag")
+	}
 	assert.Panics(t, testRegisterStructWithInvalidFnsWithoutSkipFails)
 }
 
@@ -3229,6 +3238,9 @@ func testRegisterStructWithInvalidWorkflowContextFnFails() {
 }
 
 func TestRegisterStructWithInvalidWorkflowContextFnFails(t *testing.T) {
+	if !testStructActivitiesEnabled {
+		t.Skip("struct activity registration disabled by temporalnostructactivities build tag")
+	}
 	assert.Panics(t, testRegisterStructWithInvalidWorkflowContextFnFails)
 }
 

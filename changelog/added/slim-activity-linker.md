@@ -1,0 +1,1 @@
+Added the `temporalnostructactivities` build tag to compile out struct activity registration (`reflect.Value.Method`), allowing Go's linker to keep method dead-code elimination enabled for smaller worker binaries when paired with `grpcnotrace` and `google.golang.org/protobuf >= v1.36.12`.

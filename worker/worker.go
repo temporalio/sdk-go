@@ -121,6 +121,10 @@ type (
 		// This method panics if activityFunc doesn't comply with the expected format or an activity with the same
 		// type name is registered more than once.
 		// To register function literals (closures), use [ActivityRegistry.RegisterActivityWithOptions] to assign a type name explicitly.
+		//
+		// Building with -tags temporalnostructactivities disables struct activity registration so Go's linker can
+		// keep method dead-code elimination enabled (pair with -tags grpcnotrace and google.golang.org/protobuf >= v1.36.12
+		// to clear the other <ReflectMethod> triggers). Register individual methods with RegisterActivityWithOptions instead.
 		RegisterActivity(a any)
 
 		// RegisterActivityWithOptions registers the activity function or struct pointer with options.
