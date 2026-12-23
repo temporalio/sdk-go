@@ -161,8 +161,7 @@ func (ts *IntegrationTestSuite) SetupTest() {
 
 func (ts *IntegrationTestSuite) startClient(configure ...ConfigureClientOptions) {
 	ts.trafficController = test.NewSimpleTrafficController()
-	c, err := ts.newDefaultClient(func(options *client.Options) {
-		options.WorkerHeartbeatInterval = -1
+	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
 		options.ContextPropagators = []workflow.ContextPropagator{
 			NewKeysPropagator([]string{testContextKey1}),
 			NewKeysPropagator([]string{testContextKey2}),
