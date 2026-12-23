@@ -4771,6 +4771,26 @@ func (s *WorkflowTestSuiteUnitTest) Test_AwaitWithTimeoutConditionMet_WithoutFla
 	s.True(timerExists, "Timer should NOT be cancelled (still in map) when SDKFlagCancelAwaitTimerOnCondition is disabled")
 }
 
+func (s *WorkflowTestSuiteUnitTest) Test_AwaitWithTimeoutCancelTimerPreservesYield() {
+	env := s.NewTestWorkflowEnvironment()
+	env.impl.sdkFlags.set(SDKFlagCancelAwaitTimerOnCondition, SDKFlagAwaitWithOptionsCheckBeforeYield)
+
+	ready := false
+	env.SetOnTimerScheduledListener(func(string, time.Duration) {
+		ready = true
+	})
+	env.ExecuteWorkflow(func(ctx Context) (bool, error) {
+		childRan := false
+		Go(ctx, func(Context) { childRan = true })
+		ok, err := AwaitWithTimeout(ctx, time.Minute, func() bool { return ready })
+		return ok && childRan, err
+	})
+	s.NoError(env.GetWorkflowError())
+	var yielded bool
+	s.NoError(env.GetWorkflowResult(&yielded))
+	s.True(yielded)
+}
+
 func (s *WorkflowTestSuiteUnitTest) Test_NoDetachedChildWait() {
 	// One cron+abandon and one request-cancel
 	childOptionSet := []ChildWorkflowOptions{

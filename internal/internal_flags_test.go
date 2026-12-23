@@ -133,10 +133,12 @@ func TestSDKFlagVersionBefore(t *testing.T) {
 
 func TestSDKFlagAwaitWithOptionsAdoption(t *testing.T) {
 	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
-	defaults := sdkFlagDefaults("1.53.99", sdkFlagPolicies)
-	require.Contains(t, defaults, flag)
-	require.False(t, defaults[flag])
-	require.True(t, sdkFlagDefaults("1.54.0", sdkFlagPolicies)[flag])
+	for _, version := range []string{"1.53.0", "1.54.0", "1.54.99"} {
+		defaults := sdkFlagDefaults(version, sdkFlagPolicies)
+		require.Contains(t, defaults, flag)
+		require.False(t, defaults[flag], "adoption in %s", version)
+	}
+	require.True(t, sdkFlagDefaults("1.55.0", sdkFlagPolicies)[flag])
 }
 
 func TestTryUseReplayCondition(t *testing.T) {
@@ -145,7 +147,6 @@ func TestTryUseReplayCondition(t *testing.T) {
 	require.True(t, flags.tryUse(flag, false), "fall back to pre-1.40 behavior without SDK metadata")
 	flags.setReplayContext(SDKName, "1.39.9")
 	require.True(t, flags.tryUse(flag, false))
-	require.False(t, flags.tryUse(flag, true), "live tasks do not use replay conditions")
 	require.Empty(t, flags.currentFlags)
 	require.Empty(t, flags.gatherNewSDKFlags())
 
@@ -153,6 +154,19 @@ func TestTryUseReplayCondition(t *testing.T) {
 	require.False(t, flags.tryUse(flag, false), "evaluate the condition using the current task's SDK version")
 	flags.set(flag)
 	require.True(t, flags.tryUse(flag, false), "recorded flags take precedence over replay conditions")
+}
+
+func TestTryUseWithoutSDKMetadata(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	flags := newSDKFlagSet(&metadataDisabled)
+	flags.setReplayContext(SDKName, "1.40.0")
+	require.True(t, flags.tryUse(flag, true), "live execution uses the unknown-version fallback")
+	require.False(t, flags.tryUse(SDKFlagCancelAwaitTimerOnCondition, true))
+	require.Empty(t, flags.currentFlags)
+	require.Empty(t, flags.gatherNewSDKFlags())
+
+	coldReplay := newSDKFlagSet(&metadataDisabled)
+	require.True(t, coldReplay.tryUse(flag, false))
 }
 
 func TestLoadFlagOverridesFromEnv(t *testing.T) {

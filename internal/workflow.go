@@ -808,7 +808,7 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 		timerCtx, cancelTimer = WithCancel(ctx)
 	}
 	timer := NewTimerWithOptions(timerCtx, options.Timeout, options.TimerOptions)
-	checkBeforeYield := cancelTimerOnCondition || wc.env.TryUse(SDKFlagAwaitWithOptionsCheckBeforeYield)
+	checkBeforeYield := !cancelTimerOnCondition && wc.env.TryUse(SDKFlagAwaitWithOptionsCheckBeforeYield)
 
 	for {
 		if checkBeforeYield && condition() {

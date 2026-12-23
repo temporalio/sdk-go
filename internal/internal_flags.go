@@ -84,7 +84,7 @@ var sdkFlagPolicies = map[sdkFlag]sdkFlagPolicy{
 	SDKFlagMemoUserDCEncode:                 sdkFlagEnabled{},
 	SDKFlagWorkflowNewChannelLostMessages:   sdkFlagEnabled{},
 	SDKFlagOrderedChildCancel:               sdkFlagEnabled{},
-	SDKFlagAwaitWithOptionsCheckBeforeYield: sdkFlagAdoptAt{major: 1, minor: 54},
+	SDKFlagAwaitWithOptionsCheckBeforeYield: sdkFlagAdoptAt{major: 1, minor: 55},
 }
 
 var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, sdkFlagPolicies)
@@ -217,7 +217,8 @@ func (sf *sdkFlags) tryUse(flag sdkFlag, record bool) bool {
 	}
 
 	if !sf.capabilities.GetSdkMetadata() {
-		return false
+		cond := sdkFlagReplayConditions[flag]
+		return cond != nil && cond(sdkFlagReplayContext{})
 	}
 
 	if !sdkFlagsAllowed[flag] {
