@@ -1,0 +1,1 @@
+Added disabled-by-default SDK flag 10 to make `ChildWorkflowFuture.GetChildWorkflowExecution` return the memo or search attribute encoding error that prevented a child workflow from starting, instead of a `ChildWorkflowExecutionAlreadyStartedError`. Currently no behavior is changed by default; the flag is expected to be enabled in a future release.
