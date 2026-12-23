@@ -556,7 +556,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedBehaviorThreeWorkers() {
 	ts.waitForWorkerDeploymentRoutingConfigPropagation(ctx, deploymentName, v1.BuildID, "")
 
 	// start workflow1 with 1.0, WaitSignalToStartVersionedOne, auto-upgrade
-	handle1, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("1"), "WaitSignalToStartVersioned")
+	handle1, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(deploymentName+"-1"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
 	ts.waitForWorkflowRunningOnVersion(ctx, handle1, v1.BuildID)
@@ -571,7 +571,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedBehaviorThreeWorkers() {
 	ts.waitForWorkerDeploymentRoutingConfigPropagation(ctx, deploymentName, v2.BuildID, "")
 
 	// start workflow2 with 2.0, WaitSignalToStartVersionedOne, pinned
-	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("2"), "WaitSignalToStartVersioned")
+	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(deploymentName+"-2"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
 	ts.waitForWorkflowRunningOnVersion(ctx, handle2, v2.BuildID)
@@ -608,7 +608,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedBehaviorThreeWorkers() {
 	ts.Equal(client.WorkerDeploymentVersionDrainageStatus(client.WorkerDeploymentVersionDrainageStatusUnspecified), desc.Info.VersionSummaries[2].DrainageStatus)
 
 	// start workflow3 with 3.0, WaitSignalToStartVersionedTwo, auto-upgrade
-	handle3, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("3"), "WaitSignalToStartVersioned")
+	handle3, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(deploymentName+"-3"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
 	ts.waitForWorkflowRunningOnVersion(ctx, handle3, v3.BuildID)
@@ -714,7 +714,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 	ts.waitForWorkerDeploymentVersion(ctx, dHandle, v2)
 
 	// start workflow1 with 2.0, WaitSignalToStartVersionedTwo
-	options := ts.startWorkflowOptions("1")
+	options := ts.startWorkflowOptions(deploymentName + "-1")
 	options.VersioningOverride = &client.PinnedVersioningOverride{
 		Version: v2,
 	}
@@ -749,7 +749,7 @@ func (ts *WorkerDeploymentTestSuite) TestPinnedOverrideInWorkflowOptions() {
 	}()
 
 	// No override
-	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("2"), "WaitSignalToStartVersioned")
+	handle2, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(deploymentName+"-2"), "WaitSignalToStartVersioned")
 	ts.NoError(err)
 
 	ts.NoError(ts.client.SignalWorkflow(ctx, handle1.GetID(), handle1.GetRunID(), "start-signal", "prefix"))
