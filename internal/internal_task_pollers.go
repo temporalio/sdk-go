@@ -686,7 +686,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		}
 
 		if eventLevel := response.GetResetHistoryEventId(); eventLevel != 0 {
-			wfctx.SetPreviousStartedEventID(eventLevel)
+			wfctx.resetSpeculativeWorkflowTask(eventLevel)
 		}
 
 		if response == nil || response.WorkflowTask == nil || taskErr != nil {

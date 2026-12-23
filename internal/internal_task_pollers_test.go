@@ -935,6 +935,7 @@ func TestWFTReset(t *testing.T) {
 	})
 	var (
 		taskQueue = taskqueuepb.TaskQueue{Name: t.Name() + "task-queue"}
+		oldSDK    = &sdkpb.WorkflowTaskCompletedMetadata{SdkName: SDKName, SdkVersion: "1.39.0"}
 		history0  = historypb.History{Events: []*historypb.HistoryEvent{
 			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
 				TaskQueue: &taskQueue,
@@ -948,6 +949,7 @@ func TestWFTReset(t *testing.T) {
 			createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: 2,
 				StartedEventId:   3,
+				SdkMetadata:      oldSDK,
 			}),
 			createTestEventTimerStarted(5, 5),
 			createTestEventWorkflowTaskScheduled(6, &historypb.WorkflowTaskScheduledEventAttributes{
@@ -971,6 +973,7 @@ func TestWFTReset(t *testing.T) {
 			createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: 2,
 				StartedEventId:   3,
+				SdkMetadata:      oldSDK,
 			}),
 			createTestEventTimerStarted(5, 5),
 			createTestEventWorkflowTaskScheduled(6, &historypb.WorkflowTaskScheduledEventAttributes{
@@ -984,6 +987,7 @@ func TestWFTReset(t *testing.T) {
 			createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{
 				ScheduledEventId: 2,
 				StartedEventId:   3,
+				SdkMetadata:      oldSDK,
 			}),
 			createTestEventTimerStarted(5, 5),
 			createTestEventTimerFired(6, 5),
@@ -1029,14 +1033,18 @@ func TestWFTReset(t *testing.T) {
 		task2 = workflowTask{task: &pollResp2}
 	)
 
-	// Return a workflow task to reset the workflow to a previous state
-	client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
-		Return(&workflowservice.RespondWorkflowTaskCompletedResponse{
-			ResetHistoryEventId: 3,
-		}, nil).Times(3)
-	// Return a workflow task to complete the workflow
-	client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
-		Return(&workflowservice.RespondWorkflowTaskCompletedResponse{}, nil)
+	var completions []*workflowservice.RespondWorkflowTaskCompletedRequest
+	recordCompletion := func(_ context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest, _ ...grpc.CallOption) {
+		completions = append(completions, req)
+	}
+	gomock.InOrder(
+		client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
+			Do(recordCompletion).
+			Return(&workflowservice.RespondWorkflowTaskCompletedResponse{ResetHistoryEventId: 3}, nil).Times(3),
+		client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
+			Do(recordCompletion).
+			Return(&workflowservice.RespondWorkflowTaskCompletedResponse{}, nil),
+	)
 
 	poller := newWorkflowTaskProcessor(taskHandler, contextManager, client, params, uuid.NewString())
 	// Send a full history as part of the speculative WFT
@@ -1061,6 +1069,17 @@ func TestWFTReset(t *testing.T) {
 	require.NoError(t, poller.processWorkflowTask(&task2))
 	cachedExecution = cache.getWorkflowContext(runID)
 	require.True(t, originalCachedExecution == cachedExecution)
+
+	require.Len(t, completions, 4)
+	require.Empty(t, completions[0].GetCommands())
+	require.Len(t, completions[0].GetMessages(), 1)
+	require.True(t, completions[0].GetMessages()[0].GetBody().MessageIs(&update.Rejection{}))
+	require.Empty(t, completions[0].GetSdkMetadata().GetSdkName())
+	require.Equal(t, SDKVersion, completions[0].GetSdkMetadata().GetSdkVersion())
+	for _, completion := range completions[1:] {
+		require.Equal(t, SDKName, completion.GetSdkMetadata().GetSdkName())
+		require.Equal(t, SDKVersion, completion.GetSdkMetadata().GetSdkVersion())
+	}
 }
 
 type panickingTaskHandler struct {
