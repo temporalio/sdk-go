@@ -46,6 +46,8 @@ type ReceiveChannel interface {
 	// Returns more value of false when Channel is closed.
 	// Returns ok value of false when no value was found in the channel for the duration of timeout or
 	// the ctx was canceled.
+	// For replay compatibility, the order of these checks can vary. If the channel is checked first,
+	// an already-buffered value is received with ok=true even if ctx is already canceled or timeout is zero.
 	// The valuePtr is not modified if ok is false.
 	// Parameter valuePtr is a pointer to the expected data structure to be received. For example:
 	//  var v string

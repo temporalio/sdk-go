@@ -102,7 +102,10 @@ var sdkFlagReplayConditions = map[sdkFlag]sdkFlagReplayCondition{
 
 func awaitCheckBeforeYieldReplayPolicy(ctx sdkFlagReplayContext) bool {
 	if ctx.sdkVersion == "" {
-		// Assume histories without SDK version metadata (added in server 1.20) predate Go SDK 1.40.
+		// Assume histories without an SDK version predate Go SDK 1.40. Server 1.21 can
+		// persist SDK flags, but only Server 1.22 and later persist the SDK name and version.
+		// An unflagged Go 1.40+ history written on Server 1.21 may have yielded first,
+		// but will replay with check-before-yield if no SDK version was recorded.
 		return ctx.sdkName == "" || ctx.sdkName == SDKName
 	}
 	return sdkVersionBefore(1, 40, 0)(ctx)
