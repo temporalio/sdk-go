@@ -704,6 +704,77 @@ func TestAwaitWithOptionsSchedulingReplay(t *testing.T) {
 	}
 }
 
+func TestAwaitWithOptionsSchedulingReplayWithoutAdvertisedSDKMetadata(t *testing.T) {
+	const workflowName = "awaitWithOptionsSchedulingWorkflow"
+	registry := newRegistry()
+	registry.RegisterWorkflow(awaitWithOptionsSchedulingWorkflow)
+	handler := newWorkflowTaskHandler(workerExecutionParameters{
+		TaskQueue:      testWorkflowTaskTaskqueue,
+		Namespace:      testNamespace,
+		Logger:         getLogger(),
+		MetricsHandler: metrics.NopHandler,
+		cache:          newTestWorkerCache(t),
+		capabilities:   &workflowservice.GetSystemInfoResponse_Capabilities{},
+	}, nil, registry)
+	task := createWorkflowTask([]*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			WorkflowType: &commonpb.WorkflowType{Name: workflowName},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+		createTestEventWorkflowExecutionSignaled(2, "ready"),
+	}, 0, workflowName)
+	wftask := &workflowTask{task: task}
+	wfctx, err := handler.GetOrCreateWorkflowContext(task, nil)
+	require.NoError(t, err)
+	completion, err := handler.ProcessWorkflowTask(wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	require.NoError(t, err)
+	require.NotNil(t, completion)
+	response, ok := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	require.True(t, ok)
+	require.Equal(t, SDKName, response.GetSdkMetadata().GetSdkName())
+	require.Equal(t, SDKVersion, response.GetSdkMetadata().GetSdkVersion())
+	require.Empty(t, response.GetSdkMetadata().GetLangUsedFlags())
+
+	// Model the server persisting both the SDK version and the live command order.
+	events := append(task.History.Events, createTestEventWorkflowTaskCompleted(5, &historypb.WorkflowTaskCompletedEventAttributes{
+		SdkMetadata: response.GetSdkMetadata(),
+	}))
+	for _, cmd := range response.GetCommands() {
+		eventID := int64(len(events) + 1)
+		switch cmd.GetCommandType() {
+		case enumspb.COMMAND_TYPE_START_TIMER:
+			timerID, err := strconv.Atoi(cmd.GetStartTimerCommandAttributes().GetTimerId())
+			require.NoError(t, err)
+			events = append(events, createTestEventTimerStarted(eventID, timerID))
+		case enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
+			events = append(events, &historypb.HistoryEvent{
+				EventId:   eventID,
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_PROPERTIES_MODIFIED,
+				Attributes: &historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes{
+					WorkflowPropertiesModifiedEventAttributes: &historypb.WorkflowPropertiesModifiedEventAttributes{
+						WorkflowTaskCompletedEventId: 5,
+						UpsertedMemo:                 cmd.GetModifyWorkflowPropertiesCommandAttributes().GetUpsertedMemo(),
+					},
+				},
+			})
+		case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
+			events = append(events, createTestEventWorkflowExecutionCompleted(eventID, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 5,
+				Result:                       cmd.GetCompleteWorkflowExecutionCommandAttributes().GetResult(),
+			}))
+		default:
+			t.Fatalf("unexpected live command: %s", cmd.GetCommandType())
+		}
+	}
+	require.Len(t, response.GetCommands(), 4)
+
+	replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{})
+	require.NoError(t, err)
+	replayer.RegisterWorkflow(awaitWithOptionsSchedulingWorkflow)
+	require.NoError(t, replayer.ReplayWorkflowHistory(getLogger(), &historypb.History{Events: events}))
+}
+
 func createTestEventTimerCanceled(eventID int64, id int) *historypb.HistoryEvent {
 	timerID := fmt.Sprintf("%v", id)
 	attr := &historypb.TimerCanceledEventAttributes{

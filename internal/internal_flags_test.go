@@ -159,8 +159,7 @@ func TestTryUseReplayCondition(t *testing.T) {
 func TestTryUseWithoutSDKMetadata(t *testing.T) {
 	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
 	flags := newSDKFlagSet(&metadataDisabled)
-	flags.setReplayContext(SDKName, "1.40.0")
-	require.True(t, flags.tryUse(flag, true), "live execution uses the unknown-version fallback")
+	require.False(t, flags.tryUse(flag, true), "live execution cannot adopt the correction without SDK metadata support")
 	require.False(t, flags.tryUse(SDKFlagCancelAwaitTimerOnCondition, true))
 	require.Empty(t, flags.currentFlags)
 	require.Empty(t, flags.gatherNewSDKFlags())

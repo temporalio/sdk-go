@@ -217,8 +217,7 @@ func (sf *sdkFlags) tryUse(flag sdkFlag, record bool) bool {
 	}
 
 	if !sf.capabilities.GetSdkMetadata() {
-		cond := sdkFlagReplayConditions[flag]
-		return cond != nil && cond(sdkFlagReplayContext{})
+		return false
 	}
 
 	if !sdkFlagsAllowed[flag] {
