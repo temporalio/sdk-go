@@ -63,6 +63,7 @@ func TestPaginateWorkflowTaskCompletion_SplitsCommandsAcrossPages(t *testing.T) 
 		commands = append(commands, paginationTestCommand(400))
 	}
 	request := paginationTestRequest(commands)
+	request.NotificationTriggeredHeartbeat = true
 	require.Greater(t, proto.Size(request), maxPageBytes)
 
 	intermediate, final := paginateWorkflowTaskCompletion(request, maxPageBytes)
@@ -70,6 +71,7 @@ func TestPaginateWorkflowTaskCompletion_SplitsCommandsAcrossPages(t *testing.T) 
 
 	// The final page carries no commands and is numbered after every intermediate page.
 	require.False(t, final.IntermediatePage)
+	require.True(t, final.NotificationTriggeredHeartbeat)
 	require.Empty(t, final.Commands)
 	require.EqualValues(t, len(intermediate), final.PageNumber)
 	require.LessOrEqual(t, proto.Size(final), maxPageBytes)
@@ -77,6 +79,7 @@ func TestPaginateWorkflowTaskCompletion_SplitsCommandsAcrossPages(t *testing.T) 
 	totalCommands := 0
 	for i, page := range intermediate {
 		require.True(t, page.IntermediatePage)
+		require.False(t, page.NotificationTriggeredHeartbeat)
 		require.EqualValues(t, i, page.PageNumber)
 		require.Equal(t, []byte("task-token"), page.TaskToken)
 		require.Equal(t, request.ResourceId, page.ResourceId)
