@@ -2,14 +2,18 @@ package internal
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/facebookgo/clock"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/converter"
+	ilog "go.temporal.io/sdk/internal/log"
 )
 
 const (
@@ -59,6 +63,124 @@ func TestDeadlockDetectorConcurrentLifecycle(t *testing.T) {
 	wg.Wait()
 	require.Empty(t, d.tickers)
 	require.False(t, d.paused)
+}
+
+func TestWorkflowEnvironmentChildRegistrationAfterDeadlock(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: 50 * time.Millisecond})
+	registered := make(chan error, 1)
+	env.ExecuteWorkflow(func(ctx Context) error {
+		state := getState(ctx)
+		for !state.closed.Load() {
+			runtime.Gosched()
+		}
+		// Exercise just the registration step of an in-flight ExecuteChildWorkflow.
+		_, err := env.impl.newTestWorkflowEnvironmentForChild(&ExecuteWorkflowParams{
+			WorkflowOptions: WorkflowOptions{TaskQueueName: defaultTestTaskQueue, WorkflowID: "late"},
+		}, nil, nil)
+		registered <- err
+		return nil
+	})
+	select {
+	case err := <-registered:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("child registration did not finish")
+	}
+	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+}
+
+func TestWorkflowEnvironmentTimeSkippingAfterDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var suite WorkflowTestSuite
+		// Logger locks would order the two accesses this test is meant to race.
+		suite.SetLogger(ilog.NewNopLogger())
+		env := suite.NewTestWorkflowEnvironment()
+		env.impl.wallClock = clock.NewMock()
+
+		childRan := make(chan struct{})
+		env.RegisterWorkflowWithOptions(func(Context) error {
+			close(childRan)
+			return nil
+		}, RegisterWorkflowOptions{Name: "late-child"})
+
+		resume := make(chan struct{})
+		scheduled := make(chan struct{})
+		d := createNewDispatcher(func(Context) {
+			<-resume
+			// Resume an in-flight child start after the dispatcher times out.
+			env.impl.ExecuteChildWorkflow(ExecuteWorkflowParams{
+				WorkflowType: &WorkflowType{Name: "late-child"},
+				WorkflowOptions: WorkflowOptions{
+					TaskQueueName:     defaultTestTaskQueue,
+					WorkflowID:        "late-child",
+					ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+				},
+			}, func(*commonpb.Payloads, error) {}, func(WorkflowExecution, error) {})
+			close(scheduled)
+		})
+		defer d.Close()
+		require.ErrorContains(t, d.ExecuteUntilAllBlocked(time.Second), "TMPRL1101")
+
+		addTimer := func() {
+			env.impl.newTimer(time.Hour, TimerOptions{}, func(*commonpb.Payloads, error) {}, false)
+		}
+		addTimer()
+		close(resume)
+		// Neither the counter increment nor the timer decision is ordered after the other.
+		env.impl.autoFireNextTimer()
+		<-scheduled
+
+		addTimer()
+		skippedWhileStarting := env.impl.autoFireNextTimer()
+
+		env.impl.isWorkflowCompleted = true
+		env.impl.startMainLoop() // Still runs the detached child to completion.
+		<-childRan
+		require.False(t, skippedWhileStarting, "child startup must prevent a time skip")
+		require.True(t, env.impl.autoFireNextTimer(), "time skipping must resume once the child is done")
+	})
+}
+
+type encodeAfterDeadlock struct {
+	converter.DataConverter
+	state *coroutineState
+}
+
+func (dc encodeAfterDeadlock) ToPayloads(values ...any) (*commonpb.Payloads, error) {
+	for !dc.state.closed.Load() {
+		runtime.Gosched()
+	}
+	return dc.DataConverter.ToPayloads(values...)
+}
+
+func TestWorkflowEnvironmentActivityRegistrationAfterDeadlock(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetWorkerOptions(WorkerOptions{DeadlockDetectionTimeout: 50 * time.Millisecond})
+	finished := make(chan struct{}, 2)
+	activity := func(context.Context, int) error {
+		finished <- struct{}{}
+		return nil
+	}
+	env.RegisterActivity(activity)
+	env.ExecuteWorkflow(func(ctx Context) error {
+		ctx = WithActivityOptions(ctx, ActivityOptions{ScheduleToCloseTimeout: time.Hour})
+		ExecuteActivity(ctx, activity, 1)
+		// Resume the second schedule after timeout, while the first activity looks up its handle.
+		ctx = WithDataConverter(ctx, encodeAfterDeadlock{converter.GetDefaultDataConverter(), getState(ctx)})
+		ExecuteActivity(ctx, activity, 2)
+		return nil
+	})
+	require.ErrorContains(t, env.GetWorkflowError(), "TMPRL1101")
+	for range 2 {
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("activity did not finish")
+		}
+	}
 }
 
 func TestDataConverterWithoutDeadlockDetection(t *testing.T) {
