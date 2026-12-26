@@ -19,11 +19,11 @@ do not count as cross-validated cases.
 ## Configured integration coverage
 
 The current checkout has 309 `IntegrationTestSuite` methods across its test
-files. The 103 explicit opt-ins comprise:
+files. The 109 explicit integration opt-ins comprise:
 
 | Source | Original definitions | Opted in | Scenario families |
 |---|---:|---:|---|
-| `integration_test.go` | 266 | 87 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
+| `integration_test.go` | 266 | 93 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
 | `event_groups_test.go` | 20 | 16 | Commands, local activity backoff/cancel, child/external operations, scope/nesting/re-entry/concurrency, aggregation, implicit update groups, labels and continue-as-new |
 | Other files extending `IntegrationTestSuite` | 23 | 0 | Separate fixture/configuration audit still needed |
 
@@ -33,6 +33,31 @@ suite-client owner and separate default-converter factory. Its body registers
 heartbeat settings, not workflow conversion or interceptors. The Nexus service
 registered for worker-heartbeat metrics does not supply this workflow's commands.
 Other heartbeat methods are not implicitly covered by that fixture review.
+
+### Individually reviewed default-fixture additions
+
+These original methods use `startWorker()` without per-test converter,
+interceptor or registration replacement, and the integration factory uses their
+original `Workflows.register` entries:
+
+| Method | Original workflow/configuration evidence |
+|---|---|
+| `TestCancellationWithOptions` | `Basic`; cancel request reason and concrete first-run ID, no worker configuration change |
+| `TestAwaitWithTimeoutConditionAlreadyTrue` | `AwaitWithTimeoutConditionAlreadyTrue`; already-true predicate, no timer/fixture override |
+| `TestAwaitWithTimeoutTimerNotCancelledByDefault` | `AwaitWithTimeoutCancelTimerOnCondition`; recorded SDK flags select the original timer behavior |
+| `TestAwaitWithOptionsTimeout` | `AwaitWithOptions`; default-converter timer summary payload |
+| `TestSelectorNoBlock` | `SelectorBlockSignal`; original registered `Prefix_ToUpper` normal activity name |
+| `TestWorkflowLocalVar` | `WorkflowLocalVar`, parent/child and continue-as-new helpers; workflow-local state, query/update/signal handlers, no process-global state substitution |
+
+These reviews establish factory/ownership eligibility, not runtime success.
+`TestAwaitWithTimeoutCancelTimerOnCondition` and the three
+`TestUpsertMemoFromNil`, `TestUpsertMemoFromEmptyMap`,
+`TestUpsertMemoWithExistingMemo` methods contain unconditional original skips.
+Their skip statements remain unchanged; no recordings are inferred from the
+start syntax below those skips. `TestWorkflowTaskCompletionPagination` uses the
+default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion,
+and conditionally skips on the server capability. It remains a separate bounded
+large-payload validation candidate, not an architectural exclusion.
 
 The maps are the source of truth for selection. Factories register named original
 implementations, including helpers used by children/successors; opting in never

@@ -134,6 +134,12 @@ var historyCorpusTests = map[string]bool{
 	"TestScheduleTrigger":                                    true,
 	"TestScheduleBackfillCreate":                             true,
 	"TestScheduleBackfill":                                   true,
+	"TestCancellationWithOptions":                            true,
+	"TestAwaitWithTimeoutConditionAlreadyTrue":               true,
+	"TestAwaitWithTimeoutTimerNotCancelledByDefault":         true,
+	"TestAwaitWithOptionsTimeout":                            true,
+	"TestSelectorNoBlock":                                    true,
+	"TestWorkflowLocalVar":                                   true,
 }
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
