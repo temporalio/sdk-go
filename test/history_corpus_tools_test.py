@@ -71,6 +71,7 @@ var unrelated = map[string]bool{"TestOutside": true}
 \t\toptions.Plugins = []client.Plugin{clientPlugin}
 }
 func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) client.Client {
+\tc, err := ts.newDefaultClient(func(options *client.Options) {
 \t\toptions.ConnectionOptions.DialOptions = []grpc.DialOption{
 \t\t\tgrpc.WithUnaryInterceptor(originalObserver),
 \t\t}
@@ -81,6 +82,14 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
         self.assertEqual(2, patched.count("ts.observeHistoryClient(options)"))
         self.assertEqual(original, patched.replace("\t\tts.observeHistoryClient(options)\n", ""))
         self.assertEqual(patched, TOOLS["backport_heartbeat_alternate_clients"](patched))
+        inline = original.replace("newWorkerCommandClient(ctx context.Context) client.Client", "TestActivityCancelDeliveredWithoutHeartbeat()")
+        self.assertEqual(2, TOOLS["backport_heartbeat_alternate_clients"](inline).count("ts.observeHistoryClient(options)"))
+        suite_owned = original[:original.index("func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient")] + '''func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
+\tw := worker.New(ts.client, tq, worker.Options{})
+\trun, err := ts.client.ExecuteWorkflow(ctx, opts, originalWorkflow)
+}
+'''
+        self.assertEqual(1, TOOLS["backport_heartbeat_alternate_clients"](suite_owned).count("ts.observeHistoryClient(options)"))
         with self.assertRaisesRegex(ValueError, "unavailable"):
             TOOLS["backport_heartbeat_alternate_clients"]("package test_test")
 

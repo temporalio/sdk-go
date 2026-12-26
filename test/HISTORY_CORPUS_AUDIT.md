@@ -31,6 +31,13 @@ Raw histories are fetched through the still-live same-namespace suite client,
 not through an alternate client that the original test has already closed.
 Uncertain ownership or cross-namespace/server attachment fails closed.
 
+Current receipts distinguish the six passing producer definitions (12 normal
+histories, all strict replay passes) from the original worker-command
+`worker_commands` capability skip (zero histories). The focused no-cache
+standard-fixture subset contributes eight separate replay-passing variants.
+The skipped row remains a server-capability blocker, not validated coverage or
+an expected replay failure. No original capability gate is removed.
+
 ### Original methods that do not start workflows
 
 | Original test | Concrete evidence |
@@ -46,6 +53,25 @@ The four time-skipping rows above are classified by their actual bodies, not
 merely the suite name. Their private `timeskipping.StartDevServer` fixture is
 also not a permitted source for this real-server corpus. Other methods in that
 fixture require separate action/start review and are not excluded by this table.
+
+### Worker-cache unit fixture
+
+Each of the following `internal/internal_worker_cache_test.go` methods was
+reviewed through its complete body. They construct in-process
+`sharedWorkerCache`/`newWorkerCache` instances and synthetic
+`workflowExecutionContextImpl` objects with metrics-only task handlers and
+literal run IDs. No client, workflow service, server, workflow run or schedule
+action is constructed. Their unresolved calls are promoted testify assertions.
+
+| Original `WorkerCacheSuite` method | Operations inspected |
+|---|---|
+| `TestBulkClearDoesNotCountForcedEviction` | In-memory context put, bulk cache clear and metrics assertions |
+| `TestConcurrentReleaseIsIdempotent` | 100 joined goroutines releasing the same local lease; reference-count assertions |
+| `TestCreateAndFree` | Local cache generations, context put and lease release |
+| `TestFinalReleaseClearsWithoutMetric` | Synthetic context, final lease release and metrics assertions |
+| `TestOldHandleCannotAffectLaterGeneration` | Local cache generations and stale-handle context removal |
+| `TestReleasedHandleRejectsPut` | Released local lease rejects a synthetic context put |
+| `TestStaleContextCannotRemoveReplacement` | Synthetic replacement/stale contexts and mutex unlock/error handling |
 
 ### Original unconditional skips
 

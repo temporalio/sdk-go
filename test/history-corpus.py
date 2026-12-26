@@ -110,7 +110,9 @@ def backport_heartbeat_capture(text):
 
 
 def backport_heartbeat_alternate_clients(text):
-    for method in ["TestWorkerHeartbeatPlugins", "newWorkerCommandClient"]:
+    command_method = ("newWorkerCommandClient" if "func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(" in text
+                      else "TestActivityCancelDeliveredWithoutHeartbeat")
+    for method in ["TestWorkerHeartbeatPlugins", command_method]:
         opening = re.search(r"^func \(ts \*WorkerHeartbeatTestSuite\) " + method + r"\(", text, re.M)
         if opening is None:
             raise ValueError(f"Original {method} unavailable; alternate-client capture requires review")
@@ -118,6 +120,11 @@ def backport_heartbeat_alternate_clients(text):
         end = opening.end() + following.start() if following else len(text)
         body = text[opening.start():end]
         if "ts.observeHistoryClient(options)" in body:
+            continue
+        if method == "TestActivityCancelDeliveredWithoutHeartbeat" and "ts.newDefaultClient(" not in body:
+            if "ts.client.ExecuteWorkflow(" not in body or "worker.New(ts.client," not in body:
+                raise ValueError("Unknown original worker-command client ownership; capture requires review")
+            # v1.51 uses the already-observed original suite client.
             continue
         marker = ("\t\toptions.Plugins = []client.Plugin{clientPlugin}\n"
                   if method == "TestWorkerHeartbeatPlugins" else "\t\t}\n\t})")
