@@ -3,7 +3,6 @@ package converter
 import (
 	"encoding/base64"
 	"fmt"
-	"reflect"
 
 	gogoproto "github.com/gogo/protobuf/proto"
 	commonpb "go.temporal.io/api/common/v1"
@@ -46,27 +45,20 @@ func (c *ProtoPayloadConverter) ToPayload(value any) (*commonpb.Payload, error) 
 	// Case 4 implements gogoproto.Message.
 	// It is important to check for proto.Message first because cases 2 and 3 also implements gogoproto.Message.
 
-	builtPointer := false
-	for {
-		if valueProto, ok := value.(proto.Message); ok {
-			byteSlice, err := proto.Marshal(valueProto)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
-			}
-			return newProtoPayload(byteSlice, c, string(valueProto.ProtoReflect().Descriptor().FullName())), nil
+	valueProto, valueGogoProto, _ := asProtoMessage(value, false)
+	if valueProto != nil {
+		byteSlice, err := proto.Marshal(valueProto)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
 		}
-		if valueGogoProto, ok := value.(gogoproto.Message); ok {
-			data, err := gogoproto.Marshal(valueGogoProto)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
-			}
-			return newProtoPayload(data, c, gogoproto.MessageName(valueGogoProto)), nil
+		return newProtoPayload(byteSlice, c, string(valueProto.ProtoReflect().Descriptor().FullName())), nil
+	}
+	if valueGogoProto != nil {
+		data, err := gogoproto.Marshal(valueGogoProto)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
 		}
-		if builtPointer {
-			break
-		}
-		value = pointerTo(value).Interface()
-		builtPointer = true
+		return newProtoPayload(data, c, gogoproto.MessageName(valueGogoProto)), nil
 	}
 
 	return nil, nil
@@ -74,55 +66,16 @@ func (c *ProtoPayloadConverter) ToPayload(value any) (*commonpb.Payload, error) 
 
 // FromPayload converts single proto value from payload.
 func (c *ProtoPayloadConverter) FromPayload(payload *commonpb.Payload, valuePtr any) error {
-	originalValue := reflect.ValueOf(valuePtr)
-	if originalValue.Kind() != reflect.Pointer {
-		return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
+	protoMessage, gogoProtoMessage, err := resolveProtoTarget(valuePtr)
+	if err != nil {
+		return err
 	}
 
-	originalValue = originalValue.Elem()
-	if !originalValue.CanSet() {
-		return fmt.Errorf("type: %T: %w", valuePtr, ErrUnableToSetValue)
-	}
-
-	if originalValue.Kind() == reflect.Interface {
-		return fmt.Errorf("value type: %s: %w", originalValue.Type().String(), ErrValuePtrMustConcreteType)
-	}
-
-	value := originalValue
-	// If original value is of value type (i.e. commonpb.WorkflowType), create a pointer to it.
-	if originalValue.Kind() != reflect.Pointer {
-		value = pointerTo(originalValue.Interface())
-	}
-
-	protoValue := value.Interface() // protoValue is for sure of pointer type (i.e. *commonpb.WorkflowType).
-	gogoProtoMessage, isGogoProtoMessage := protoValue.(gogoproto.Message)
-	protoMessage, isProtoMessage := protoValue.(proto.Message)
-	if !isGogoProtoMessage && !isProtoMessage {
-		return fmt.Errorf("type: %T: %w", protoValue, ErrTypeNotImplementProtoMessage)
-	}
-
-	// If original value is nil, create new instance.
-	if originalValue.Kind() == reflect.Pointer && originalValue.IsNil() {
-		value = newOfSameType(originalValue)
-		protoValue = value.Interface()
-		if isProtoMessage {
-			protoMessage = protoValue.(proto.Message) // type assertion must always succeed
-		} else if isGogoProtoMessage {
-			gogoProtoMessage = protoValue.(gogoproto.Message) // type assertion must always succeed
-		}
-	}
-
-	var err error
-	if isProtoMessage {
+	if protoMessage != nil {
 		err = proto.Unmarshal(payload.GetData(), protoMessage)
-	} else if isGogoProtoMessage {
+	} else {
 		err = gogoproto.Unmarshal(payload.GetData(), gogoProtoMessage)
 	}
-	// If original value wasn't a pointer then set value back to where valuePtr points to.
-	if originalValue.Kind() != reflect.Pointer {
-		originalValue.Set(value.Elem())
-	}
-
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnableToDecode, err)
 	}

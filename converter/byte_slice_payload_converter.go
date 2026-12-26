@@ -28,6 +28,20 @@ func (c *ByteSlicePayloadConverter) ToPayload(value any) (*commonpb.Payload, err
 
 // FromPayload converts single []byte value from payload.
 func (c *ByteSlicePayloadConverter) FromPayload(payload *commonpb.Payload, valuePtr any) error {
+	if ptr, ok := valuePtr.(*[]byte); ok {
+		if ptr == nil {
+			return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
+		}
+		*ptr = payload.Data
+		return nil
+	}
+	if ptr, ok := valuePtr.(*any); ok {
+		if ptr == nil {
+			return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
+		}
+		*ptr = payload.Data
+		return nil
+	}
 	rv := reflect.ValueOf(valuePtr)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
@@ -36,7 +50,7 @@ func (c *ByteSlicePayloadConverter) FromPayload(payload *commonpb.Payload, value
 	value := payload.Data
 	if v.Kind() == reflect.Interface {
 		// Set panics when []byte does not implement the target interface (for example io.Reader).
-		if !reflect.TypeOf(value).AssignableTo(v.Type()) {
+		if !byteSliceType.AssignableTo(v.Type()) {
 			return fmt.Errorf("type %T: %w", valuePtr, ErrTypeIsNotByteSlice)
 		}
 		v.Set(reflect.ValueOf(value))
@@ -51,12 +65,7 @@ func (c *ByteSlicePayloadConverter) FromPayload(payload *commonpb.Payload, value
 
 // ToString converts payload object into human readable string.
 func (c *ByteSlicePayloadConverter) ToString(payload *commonpb.Payload) string {
-	var byteSlice []byte
-	err := c.FromPayload(payload, &byteSlice)
-	if err != nil {
-		return err.Error()
-	}
-	return base64.RawStdEncoding.EncodeToString(byteSlice)
+	return base64.RawStdEncoding.EncodeToString(payload.GetData())
 }
 
 // Encoding returns MetadataEncodingBinary.
