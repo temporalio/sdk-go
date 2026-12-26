@@ -72,7 +72,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     sample = sub.add_parser("sample", help="Capture and replay one original release on its SDK, then on this SDK")
     sample.add_argument("release")
-    sample.add_argument("--run", default="TestIntegrationSuite/^(TestBasic|TestActivityRetryOnError|TestContinueAsNew|TestCancellation|TestSignalWorkflow|TestChildWFWithMemoAndSearchAttributes|TestCancelTimer|TestCancelTimerAfterActivity|TestWorkflowWithParallelLocalActivities|TestWorkflowWithLocalActivityRetries|TestWorkflowWithParallelSideEffects|TestWorkflowWithParallelMutableSideEffects|TestVersionLoopWorkflow)$")
+    sample.add_argument("--run", help="Override the default selection of every explicit test opt-in")
     sample.add_argument("--dev-server", action="store_true", help="Start the canonical real CLI dev server")
     plan = sub.add_parser("publication-plan", help="Conservative post-validation plan; never modifies cases")
     plan.add_argument("corpus", type=Path)
@@ -92,6 +92,13 @@ def main():
     if git("status", "--porcelain", "--untracked-files=normal", "--", "test"):
         raise SystemExit("Commit tests and corpus tooling before sampling")
     factory = git("rev-parse", "HEAD")
+    plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"], text=True)
+    opt_ins = re.search(r"var historyCorpusTests = map\[string\]bool\{(.*?)\n\}", plumbing, re.S).group(1)
+    definitions = sorted(re.findall(r'"(Test\w+)":\s*true', opt_ins))
+    if not definitions:
+        raise SystemExit("Committed factory has no explicit test opt-ins")
+    if args.run is None:
+        args.run = "TestIntegrationSuite/^(" + "|".join(definitions) + ")$"
     source, dest, archive_sum = prepare(args.release, factory)
     cases = STAGE / "cases" / factory / args.release
     logs = STAGE / "logs" / factory / args.release
@@ -104,7 +111,7 @@ def main():
              "sdk_under_test_revision": git("rev-parse", "HEAD"),
              "sdk_under_test_status": git("status", "--porcelain", "--untracked-files=normal"),
              "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
-             "run": args.run, "phases": {}}
+             "run": args.run, "opted_in_definitions": definitions, "phases": {}}
     STAGE.mkdir(parents=True, exist_ok=True)
     report = STAGE / f"{args.release}-{factory}-experiment.json"
 

@@ -24,6 +24,10 @@ depending on mutable process globals need a separate reproducible factory before
 opting in. The current selection uses default payload conversion and no external
 storage. Its replay interceptor restores the original worker's `FailNTimes`
 local-activity alias, since the public replayer cannot register activity aliases.
+The factory preserves the suite's original two context propagators. Explicit
+opt-ins cover activity retries/timeouts, cancellation, child workflows, local
+activities, context propagation, side effects/version markers, typed search
+attributes, signals, updates, start delay, and cron/continue-as-new successors.
 
 Successful start, signal-with-start, update-with-start and reset RPC responses
 supply concrete run IDs. The suite fetches full paginated histories before the client closes and
@@ -82,6 +86,9 @@ replays on that SDK, then replaces only the SDK module in the original test modu
 to replay with the current SDK. SDK module identity, command logs, archive checksum
 and phase outcomes are staged alongside the cases. It never copies current
 workflow implementations into old releases.
+The default selection comes from the committed Go opt-in map; `--run` can narrow
+the experiment. Each distinct factory revision gets its own source archive,
+recordings, logs and report.
 Only after both replay phases pass are cases copied into
 `.build/history-corpus/validated/<factory-revision>/<release>`. The `cases` tree
 contains fresh experimental recordings, including failures, and is not an import
