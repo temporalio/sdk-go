@@ -76,16 +76,16 @@ func TestHistoryCorpusActivityAliasMatchesWorkerRegistration(t *testing.T) {
 func TestHistoryCorpusStarts(t *testing.T) {
 	start := &workflowservice.StartWorkflowExecutionRequest{Namespace: "ns", WorkflowId: "wf"}
 	response := &workflowservice.StartWorkflowExecutionResponse{RunId: "concrete"}
-	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "concrete"}}, historyCorpusStarts(start, response))
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "concrete", ""}}, historyCorpusStarts(start, response))
 	require.Empty(t, historyCorpusStarts(start, &workflowservice.StartWorkflowExecutionResponse{}))
 	require.Empty(t, historyCorpusStarts("not proto", response))
-	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "signal-run"}}, historyCorpusStarts(
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "signal-run", ""}}, historyCorpusStarts(
 		&workflowservice.SignalWithStartWorkflowExecutionRequest{Namespace: "ns", WorkflowId: "wf"},
 		&workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: "signal-run"}))
-	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "reset-run"}}, historyCorpusStarts(
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "reset-run", ""}}, historyCorpusStarts(
 		&workflowservice.ResetWorkflowExecutionRequest{Namespace: "ns", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "old"}},
 		&workflowservice.ResetWorkflowExecutionResponse{RunId: "reset-run"}))
-	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "multi-run"}}, historyCorpusStarts(
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "multi-run", ""}}, historyCorpusStarts(
 		&workflowservice.ExecuteMultiOperationRequest{Namespace: "ns", Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{{
 			Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: &workflowservice.StartWorkflowExecutionRequest{WorkflowId: "wf"}},
 		}}},
@@ -95,7 +95,7 @@ func TestHistoryCorpusStarts(t *testing.T) {
 }
 
 func TestHistoryCorpusLinks(t *testing.T) {
-	e := historyCorpusExecution{"ns", "parent", "first"}
+	e := historyCorpusExecution{"ns", "parent", "first", "TestIntegrationSuite/TestParent/subtest"}
 	h := &historypb.History{Events: []*historypb.HistoryEvent{
 		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED},
 		{EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED, Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{
@@ -108,7 +108,10 @@ func TestHistoryCorpusLinks(t *testing.T) {
 		}},
 	}}
 	refs, completed, closed := historyCorpusLinks(e, h)
-	require.Equal(t, []historyCorpusExecution{{"ns", "child", "child-run"}, {"ns", "parent", "next"}}, refs)
+	require.Equal(t, []historyCorpusExecution{
+		{"ns", "child", "child-run", e.TestID},
+		{"ns", "parent", "next", e.TestID},
+	}, refs)
 	require.False(t, completed)
 	require.True(t, closed)
 	h.Events = append(h.Events, &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED})
@@ -150,4 +153,13 @@ func TestHistoryCorpusWritePreservesPayloads(t *testing.T) {
 	require.NoError(t, err)
 	var manifest historyCorpusManifest
 	require.NoError(t, json.Unmarshal(b, &manifest))
+}
+
+func TestHistoryCorpusOptInsHaveOriginalTestMethods(t *testing.T) {
+	suiteType := reflect.TypeOf(&IntegrationTestSuite{})
+	for name := range historyCorpusTests {
+		_, ok := suiteType.MethodByName(name)
+		require.True(t, ok, "history opt-in %s must name an existing original test method", name)
+	}
+	require.NotPanics(t, func() { newHistoryCorpusReplayer() })
 }

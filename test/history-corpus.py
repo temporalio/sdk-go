@@ -136,7 +136,7 @@ def main():
                 shutil.copytree(test_logs, logs / f"{name}-test-logs", dirs_exist_ok=True)
             manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
             notes["coverage"] = {
-                "test_definitions_with_histories": len({m["test_id"] for m in manifests}),
+                "test_definitions_with_histories": len({m["test_id"].split("/")[1] for m in manifests}),
                 "test_instances_with_histories": len({m["test_id"] for m in manifests}),
                 "histories": len(manifests),
                 "histories_by_test": dict(sorted(Counter(m["test_id"] for m in manifests).items())),

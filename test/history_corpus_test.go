@@ -70,6 +70,66 @@ var historyCorpusTests = map[string]bool{
 	"TestStartDelay":                                         true,
 	"TestStartDelaySignalWithStart":                          true,
 	"TestFailurePropagation":                                 true,
+	"TestPanicActivityWorkflow":                              true,
+	"TestHeartbeatOnActivityFailure":                         true,
+	"TestSDKNameAndVersionWritten":                           true,
+	"TestContinueAsNewCarryOver":                             true,
+	"TestContinueAsNewWithRetryPolicy":                       true,
+	"TestContinueAsNewWithWithChildWF":                       true,
+	"TestCascadingCancellation":                              true,
+	"TestStackTraceQuery":                                    true,
+	"TestConsistentQuery":                                    true,
+	"TestWorkflowIDReuseRejectDuplicateNoChildWorkflow":      true,
+	"TestWorkflowIDReuseRejectDuplicate":                     true,
+	"TestWorkflowIDReuseAllowDuplicateFailedOnly1":           true,
+	"TestWorkflowIDReuseAllowDuplicateFailedOnly2":           true,
+	"TestWorkflowIDReuseAllowDuplicate":                      true,
+	"TestWorkflowIDReuseIgnoreDuplicateWhileRunning":         true,
+	"TestWorkflowIDConflictPolicy":                           true,
+	"TestChildWFWithRetryPolicy_LongRunning":                 true,
+	"TestChildWFWithRetryPolicy_LongRunningWithCustomRetry":  true,
+	"TestChildWFWithParentClosePolicyTerminate":              true,
+	"TestChildWFWithParentClosePolicyAbandon":                true,
+	"TestWaitForCancelWithDisconnectedContext":               true,
+	"TestBasicSession":                                       true,
+	"TestAsyncActivityCompletion":                            true,
+	"TestTooFewParams":                                       true,
+	"TestActivityOnlyWorker":                                 true,
+	"TestReturnCancelError":                                  true,
+	"TestUpdateBasic":                                        true,
+	"TestLongUpdateWaitOnCompleted":                          true,
+	"TestUpdateWithNoHandlerRejected":                        true,
+	"TestUpdateWithWrongHandleRejected":                      true,
+	"TestWaitOnUpdate":                                       true,
+	"TestUpdateHandlerRegisteredLate":                        true,
+	"TestUpdateSDKFlag":                                      true,
+	"TestUpdateOrdering":                                     true,
+	"TestMultipleUpdateOrderingCancel":                       true,
+	"TestMultipleUpdateOrdering":                             true,
+	"TestUpdateAlwaysHandled":                                true,
+	"TestUpdateRejected":                                     true,
+	"TestUpdateRejectedDuplicated":                           true,
+	"TestSpeculativeUpdate":                                  true,
+	"TestUpdateSettingHandlerInGoroutine":                    true,
+	"TestUpdateSettingHandlerInHandler":                      true,
+	"TestUpdateWithStartWorkflow":                            true,
+	"TestResetWorkflowExecution":                             true,
+	"TestEventGroups_Commands":                               true,
+	"TestEventGroups_LocalActivityBackoff":                   true,
+	"TestEventGroups_LocalActivityCancel":                    true,
+	"TestEventGroups_CancelInherits":                         true,
+	"TestEventGroups_Child":                                  true,
+	"TestEventGroups_External":                               true,
+	"TestEventGroups_ScopeAndAggregation":                    true,
+	"TestEventGroups_UpdateImplicit":                         true,
+	"TestEventGroups_ContinueAsNew":                          true,
+	"TestEventGroups_LabelPayload":                           true,
+	"TestEventGroups_ScopeBaseline":                          true,
+	"TestEventGroups_ScopeNesting":                           true,
+	"TestEventGroups_ScopeReenter":                           true,
+	"TestEventGroups_ScopeConcurrent":                        true,
+	"TestEventGroups_Aggregation":                            true,
+	"TestEventGroups_LabelIDs":                               true,
 }
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
@@ -103,6 +163,23 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 		w.WorkflowWithLocalActivityRetriesAndDefaultRetryPolicy,
 		w.WorkflowWithLocalActivityRetriesAndPartialRetryPolicy,
 		w.MutableSideEffect, w.WaitSignalReturnParam, w.CronWorkflow,
+		w.PanickedActivity, w.ActivityHeartbeatWithRetry,
+		w.ContinueAsNewWithOptions, w.ContinueAsNewWithRetryPolicy, w.ContinueAsNewWithChildWF,
+		w.CascadingCancellation, w.timer, w.ConsistentQueryWorkflow, w.IDReusePolicy, w.IDConflictPolicy,
+		w.ChildWorkflowWithCustomRetryPolicy, w.childWithCustomRetryPolicy,
+		w.ChildWorkflowSuccessWithParentClosePolicyTerminate, w.ChildWorkflowSuccessWithParentClosePolicyAbandon,
+		w.WaitForCancelWithDisconnectedContextWorkflow, w.BasicSession, w.ActivityCompletionUsingID,
+		w.TooFewParams, w.ExecuteRemoteActivityToUpper, w.ReturnCancelError,
+		w.UpdateBasicWorkflow, w.WaitOnUpdate, w.UpdateHandlerRegisteredLate, w.UpdateOrdering,
+		w.UpdateSetHandlerOnly, w.UpdateRejectedWithOtherGoRoutine, w.WorkflowWithRejectableUpdate,
+		w.WorkflowWithUpdate, w.UpdateSettingHandlerInGoroutine, w.UpdateSettingHandlerInHandler,
+		w.UpdateEntityWorkflow,
+		eventGroupsCommandsWorkflow, eventGroupsLocalActivityBackoffWorkflow, eventGroupsLocalActivityCancelWorkflow,
+		eventGroupsCancelWorkflow, eventGroupsChildWorkflow, eventGroupChild, eventGroupSleepChild,
+		eventGroupsExternalWorkflow, eventGroupsScopeWorkflow, eventGroupsUpdateWorkflow, eventGroupsCANWorkflow,
+		eventGroupsLabelWorkflow, eventGroupsScopeBaselineWorkflow, eventGroupNoopChildWorkflow,
+		eventGroupsScopeNestingWorkflow, eventGroupsScopeReenterWorkflow, eventGroupsScopeConcurrentWorkflow,
+		eventGroupsAggregationWorkflow, eventGroupsLabelIDsWorkflow,
 	} {
 		r.RegisterWorkflow(f)
 	}
@@ -156,6 +233,7 @@ type historyCorpusExecution struct {
 	Namespace  string
 	WorkflowID string
 	RunID      string
+	TestID     string
 }
 
 type historyCorpusCase struct {
@@ -205,11 +283,15 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 	var starts []historyCorpusExecution
 	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions,
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			testID := ts.T().Name()
 			err := invoke(ctx, method, req, reply, cc, opts...)
 			if err == nil {
 				executions := historyCorpusStarts(req, reply)
 				mu.Lock()
-				starts = append(starts, executions...)
+				for _, execution := range executions {
+					execution.TestID = testID
+					starts = append(starts, execution)
+				}
 				mu.Unlock()
 			}
 			return err
@@ -269,7 +351,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 			sum := sha256.Sum256(data)
 			m := historyCorpusManifest{
 				SchemaVersion: 1, SDKVersion: version, SourceRevision: source, ReplayFactoryRevision: factoryRevision,
-				TestID: t.Name(), ReplayFactory: "go.temporal.io/sdk/test:newHistoryCorpusReplayer",
+				TestID: e.TestID, ReplayFactory: "go.temporal.io/sdk/test:newHistoryCorpusReplayer",
 				Environment: "local", Namespace: e.Namespace, WorkflowID: e.WorkflowID, RunID: e.RunID,
 				Closed: closed, WorkflowType: h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName(),
 				HistorySHA256: hex.EncodeToString(sum[:]),
@@ -335,7 +417,7 @@ func historyCorpusStarts(req, reply interface{}) []historyCorpusExecution {
 		}
 		run := historyCorpusString(response.ProtoReflect(), "run_id")
 		if id != "" && run != "" {
-			return []historyCorpusExecution{{historyCorpusString(m, "namespace"), id, run}}
+			return []historyCorpusExecution{{historyCorpusString(m, "namespace"), id, run, ""}}
 		}
 	}
 	return nil
@@ -347,29 +429,29 @@ func historyCorpusLinks(e historyCorpusExecution, h *historypb.History) (refs []
 			completed = true
 		}
 		if child := event.GetChildWorkflowExecutionStartedEventAttributes(); child != nil {
-			refs = append(refs, historyCorpusExecution{e.Namespace, child.WorkflowExecution.WorkflowId, child.WorkflowExecution.RunId})
+			refs = append(refs, historyCorpusExecution{e.Namespace, child.WorkflowExecution.WorkflowId, child.WorkflowExecution.RunId, e.TestID})
 		}
 		if a := event.GetWorkflowExecutionCompletedEventAttributes(); a != nil {
 			closed = true
 			if a.NewExecutionRunId != "" {
-				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId})
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
 			}
 		}
 		if a := event.GetWorkflowExecutionFailedEventAttributes(); a != nil {
 			closed = true
 			if a.NewExecutionRunId != "" {
-				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId})
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
 			}
 		}
 		if a := event.GetWorkflowExecutionTimedOutEventAttributes(); a != nil {
 			closed = true
 			if a.NewExecutionRunId != "" {
-				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId})
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
 			}
 		}
 		if a := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
 			closed = true
-			refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId})
+			refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
 		}
 		if event.GetWorkflowExecutionCanceledEventAttributes() != nil || event.GetWorkflowExecutionTerminatedEventAttributes() != nil {
 			closed = true

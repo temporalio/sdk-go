@@ -28,9 +28,15 @@ The factory preserves the suite's original two context propagators. Explicit
 opt-ins cover activity retries/timeouts, cancellation, child workflows, local
 activities, context propagation, side effects/version markers, typed search
 attributes, signals, updates, start delay, and cron/continue-as-new successors.
+Additional opt-ins cover sessions, asynchronous completion, ID reuse/conflict,
+queries, reset, update-with-start, update ordering/handler lifecycle, and Event
+Groups. See [coverage boundaries](HISTORY_CORPUS_COVERAGE.md) for the suite audit
+and the distinction between configured, current-validated and release-validated
+coverage.
 
 Successful start, signal-with-start, update-with-start and reset RPC responses
-supply concrete run IDs. The suite fetches full paginated histories before the client closes and
+supply concrete run IDs. Starts retain the actual nested `ts.Run` test identity;
+children and successor runs inherit it. The suite fetches full paginated histories before the client closes and
 follows recorded same-namespace children and continue-as-new, retry and cron successors.
 Other clients created directly by tests, server-side schedules and broader suite
 setup are not observed. These are
