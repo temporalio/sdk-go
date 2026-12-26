@@ -67,9 +67,9 @@ From the repository root, with Go satisfying the current `go.mod`, Python 3.12+
 and Temporal CLI available:
 
 ```sh
-python3 test/history-corpus.py sample v1.26.1 --dev-server
-python3 test/history-corpus.py sample v1.32.1 --dev-server
-python3 test/history-corpus.py sample v1.39.0 --dev-server
+python3 test/history-corpus.py sample v1.51.0 --dev-server
+python3 test/history-corpus.py sample v1.52.0 --dev-server
+python3 test/history-corpus.py sample v1.53.0 --dev-server
 ```
 
 The driver extracts plain source archives under ignored

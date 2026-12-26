@@ -47,13 +47,17 @@ def prepare(revision, factory):
     text = integration.read_text()
     if "ts.configureHistoryCorpus(options)" not in text:
         opening = "\tts.client, err = client.Dial(client.Options{"
-        if text.count(opening) != 1:
+        callback = "\t\toptions.Interceptors = clientInterceptors\n\t})"
+        if text.count(opening) == 1:
+            start = text.index(opening)
+            end = text.index("\n\t})", start)
+            text = (text[:start] + text[start:end].replace(opening, "\tcorpusOptions := client.Options{", 1)
+                    + "\n\t}\n\tts.configureHistoryCorpus(&corpusOptions)\n\tts.client, err = client.Dial(corpusOptions)"
+                    + text[end + len("\n\t})"):])
+        elif text.count(callback) == 1:
+            text = text.replace(callback, "\t\toptions.Interceptors = clientInterceptors\n\t\tts.configureHistoryCorpus(options)\n\t})", 1)
+        else:
             raise SystemExit("Unknown client setup; capture backport needs review")
-        start = text.index(opening)
-        end = text.index("\n\t})", start)
-        text = (text[:start] + text[start:end].replace(opening, "\tcorpusOptions := client.Options{", 1)
-                + "\n\t}\n\tts.configureHistoryCorpus(&corpusOptions)\n\tts.client, err = client.Dial(corpusOptions)"
-                + text[end + len("\n\t})"):])
         teardown = "func (ts *IntegrationTestSuite) TearDownTest() {\n"
         if text.count(teardown) != 1:
             raise SystemExit("Unknown teardown; capture backport needs review")
