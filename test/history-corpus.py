@@ -103,7 +103,8 @@ def main():
     cases = STAGE / "cases" / factory / args.release
     logs = STAGE / "logs" / factory / args.release
     env = dict(os.environ, TEMPORAL_HISTORY_SOURCE_REVISION=source,
-               TEMPORAL_HISTORY_FACTORY_REVISION=factory, TEMPORAL_HISTORY_SDK_VERSION=args.release)
+               TEMPORAL_HISTORY_FACTORY_REVISION=factory, TEMPORAL_HISTORY_SDK_VERSION=args.release,
+               GOWORK="off")
     env.pop("TEMPORAL_TEST_HISTORY_DIR", None)
     env.pop("TEMPORAL_REPLAY_HISTORY_DIR", None)
     notes = {"release": args.release, "source_revision": source, "factory_revision": factory,
@@ -115,16 +116,24 @@ def main():
     STAGE.mkdir(parents=True, exist_ok=True)
     report = STAGE / f"{args.release}-{factory}-experiment.json"
 
-    def phase(name, command, cwd, extra):
+    def phase(name, command, cwd, extra, expected_module_dir=None):
         notes["phases"][name] = "started"
         report.write_text(json.dumps(notes, indent=2) + "\n")
         try:
             run(command, cwd, dict(env, **extra), logs / f"{name}.log")
+            if expected_module_dir is not None:
+                identity = json.loads((logs / f"{name}.log").read_text())
+                if Path(identity["Dir"]).resolve() != expected_module_dir.resolve():
+                    raise SystemExit(f"{name}: loaded SDK directory {identity['Dir']}, expected {expected_module_dir}")
+                notes.setdefault("module_identities", {})[name] = identity
             notes["phases"][name] = "passed"
         except SystemExit:
             notes["phases"][name] = "failed"
             raise
         finally:
+            test_logs = dest / ".build/test-logs"
+            if name in ("capture", "producing-replay", "current-replay") and test_logs.exists():
+                shutil.copytree(test_logs, logs / f"{name}-test-logs", dirs_exist_ok=True)
             manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
             notes["coverage"] = {
                 "test_definitions_with_histories": len({m["test_id"] for m in manifests}),
@@ -136,7 +145,7 @@ def main():
             report.write_text(json.dumps(notes, indent=2) + "\n")
 
     build = dest / "internal/cmd/build"
-    phase("producing-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {})
+    phase("producing-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {}, dest)
     command = ["go", "run", ".", "integration-test"]
     if args.dev_server:
         command.append("-dev-server")
@@ -146,7 +155,7 @@ def main():
                   "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": args.release})
     # Reuse every original source file. Change only the module implementation being tested.
     subprocess.run(["go", "mod", "edit", f"-replace=go.temporal.io/sdk={ROOT}"], cwd=dest / "test", check=True)
-    phase("current-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {"GOFLAGS": "-mod=mod"})
+    phase("current-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {"GOFLAGS": "-mod=mod"}, ROOT)
     # The historical builder itself continues to use its original SDK; its test subprocess
     # respects the test module's replacement. Modern Go requires dependency reconciliation.
     current_version = re.search(r'SDKVersion = "([^"]+)"', (ROOT / "internal/version.go").read_text()).group(1)

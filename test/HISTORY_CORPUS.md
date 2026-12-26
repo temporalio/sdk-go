@@ -31,7 +31,7 @@ attributes, signals, updates, start delay, and cron/continue-as-new successors.
 
 Successful start, signal-with-start, update-with-start and reset RPC responses
 supply concrete run IDs. The suite fetches full paginated histories before the client closes and
-follows recorded children and continue-as-new, retry and cron successors.
+follows recorded same-namespace children and continue-as-new, retry and cron successors.
 Other clients created directly by tests, server-side schedules and broader suite
 setup are not observed. These are
 coverage exclusions, not inferred starts.
@@ -83,8 +83,11 @@ backports only client capture/teardown hooks and the compatible factory, and run
 the canonical build tool from that release. The archive contains the release's
 actual SDK implementation and original test/workflow sources. It captures and
 replays on that SDK, then replaces only the SDK module in the original test module
-to replay with the current SDK. SDK module identity, command logs, archive checksum
-and phase outcomes are staged alongside the cases. It never copies current
+to replay with the current SDK. Both loaded SDK module directories are checked
+against their intended sources, with ambient Go workspaces disabled. SDK module
+identity, command logs, archive checksum and phase outcomes are staged alongside
+the cases. Canonical JSON/plain test logs are copied separately after each phase,
+so candidate replay cannot overwrite producing receipts. It never copies current
 workflow implementations into old releases.
 The default selection comes from the committed Go opt-in map; `--run` can narrow
 the experiment. Each distinct factory revision gets its own source archive,
@@ -93,6 +96,17 @@ Only after both replay phases pass are cases copied into
 `.build/history-corpus/validated/<factory-revision>/<release>`. The `cases` tree
 contains fresh experimental recordings, including failures, and is not an import
 or publication source.
+
+Producing replay failures always fail automated sampling, including fresh-history
+CI; there is no automatic expected-failure policy or partial-green result. For
+an explicitly reviewed historical experiment, a separate selection may include
+only cases with individual producing-pass receipts. Each still needs a current
+SDK pass before publication. Preserve excluded histories and exact errors, and
+leave the original producing run's nonzero outcome visible.
+
+A version string alone is not source identity. Development snapshots can share a
+released `SDKVersion`; distinguish them using the full producing source revision,
+factory revision, checked module directory and SDK-under-test revision.
 
 If compilation requires rewriting/slicing original workflows or substantial
 harness changes, stop and obtain a decision rather than interpreting those
