@@ -58,7 +58,15 @@ Successful start, signal-with-start, update-with-start and reset RPC responses
 supply concrete run IDs. Starts retain the actual nested `ts.Run` test identity;
 children and successor runs inherit it. The suite fetches full paginated histories before the client closes and
 follows recorded same-namespace children and continue-as-new, retry and cron successors.
-Other clients created directly by tests, server-side schedules and broader suite
+Opted-in schedules require a successful creation and deletion, server creation
+timestamp, creation request ID and an observed action count. Collection fully
+paginates visibility inside that invocation fence, reconciles the complete count
+and current RecentActions IDs, and fails on unknown, stale, extra or incomplete
+attribution. The bounded RecentActions window is never treated as a complete
+backfill listing. Per-case manifests include the schedule reconciliation receipt.
+Metadata-only schedule creation is not opted in.
+
+Other clients created directly by tests and broader suite
 setup are not observed. These are
 coverage exclusions, not inferred starts.
 

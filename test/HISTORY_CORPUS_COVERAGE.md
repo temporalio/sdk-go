@@ -18,11 +18,11 @@ do not count as cross-validated cases.
 ## Configured integration coverage
 
 The current checkout has 309 `IntegrationTestSuite` methods across its test
-files. The 100 explicit opt-ins comprise:
+files. The 103 explicit opt-ins comprise:
 
 | Source | Original definitions | Opted in | Scenario families |
 |---|---:|---:|---|
-| `integration_test.go` | 266 | 84 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates and update-with-start |
+| `integration_test.go` | 266 | 87 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
 | `event_groups_test.go` | 20 | 16 | Commands, local activity backoff/cancel, child/external operations, scope/nesting/re-entry/concurrency, aggregation, implicit update groups, labels and continue-as-new |
 | Other files extending `IntegrationTestSuite` | 23 | 0 | Separate fixture/configuration audit still needed |
 
@@ -56,3 +56,11 @@ An automated producing replay failure remains a failure even when a different
 case from the same test method passes. Historical per-case exclusions require
 explicit review, retain raw evidence, and never become a test-wide fresh-history
 whitelist.
+
+## Independent repository discovery
+
+The suite summary above is not a repository-wide exclusion inventory. Run
+`go run ./internal/cmd/history-inventory` as documented in
+`internal/cmd/history-inventory/README.md` for per-declaration source references,
+helper and action evidence across all current modules. Its unresolved rows are
+review work, not exclusions justified by this category table.

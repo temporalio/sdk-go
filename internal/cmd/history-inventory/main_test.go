@@ -1,0 +1,79 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func TestDiscoverySeparatesScheduleActionsFromSharedBootstrap(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"go.mod": "module example.test/inventory\n\ngo 1.26.0\n",
+		"example_test.go": `package example
+type Base struct{}
+type MySuite struct{ Base }
+func TestSuite(t *T) { suite.Run(t, new(MySuite)) }
+func (s *Base) SetupSuite() { c.ExecuteWorkflow(ctx, opts, Bootstrap) }
+func (s *MySuite) helper() { c.ExecuteWorkflow(ctx, opts, OriginalWorkflow) }
+func (s *MySuite) TestHelper() { s.helper() }
+func (s *MySuite) TestTrigger() { handle.Trigger(ctx, opts) }
+func (s *MySuite) TestBackfill() { handle.Backfill(ctx, opts) }
+func (s *MySuite) TestBackfillCreate() { c.Create(ctx, Options{ScheduleBackfill: []Backfill{{}}}) }
+func (s *MySuite) TestMetadataOnly() { c.Create(ctx, Options{Spec: Spec{}}) }
+func (s *MySuite) TestVariants() {
+ for _, tc := range []struct{name string; value int}{{"first", 1}, {name: "second", value: 2}} {
+  s.Run(tc.name, func() { s.helper() })
+ }
+}
+`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "."}, {"-c", "user.name=Inventory Test", "-c", "user.email=inventory@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+	}
+	output := filepath.Join(root, "inventory.json")
+	if err := run(root, output); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inventory inventory
+	if err := json.Unmarshal(data, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]test{}
+	for _, row := range inventory.Tests {
+		tests[row.Symbol] = row
+	}
+	for _, name := range []string{"TestHelper", "TestTrigger", "TestBackfill", "TestBackfillCreate"} {
+		if len(tests[name].StartEvidence) == 0 {
+			t.Errorf("%s: missing action/helper start evidence", name)
+		}
+	}
+	metadata := tests["TestMetadataOnly"]
+	if len(metadata.StartEvidence) != 0 || len(metadata.SharedFixtureStarts) != 1 {
+		t.Errorf("metadata-only test was conflated with bootstrap: %+v", metadata)
+	}
+	var names []string
+	for _, v := range tests["TestVariants"].Variants {
+		if v.Kind == "literal-table-name" {
+			names = append(names, v.Name)
+		}
+	}
+	if len(names) != 2 || names[0] != "first" || names[1] != "second" {
+		t.Fatalf("named table variants missing: %v", names)
+	}
+}

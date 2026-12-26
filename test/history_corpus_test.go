@@ -16,6 +16,7 @@ import (
 
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
 	ilog "go.temporal.io/sdk/internal/log"
@@ -130,6 +131,9 @@ var historyCorpusTests = map[string]bool{
 	"TestEventGroups_ScopeConcurrent":                        true,
 	"TestEventGroups_Aggregation":                            true,
 	"TestEventGroups_LabelIDs":                               true,
+	"TestScheduleTrigger":                                    true,
+	"TestScheduleBackfillCreate":                             true,
+	"TestScheduleBackfill":                                   true,
 }
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
@@ -174,6 +178,7 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 		w.UpdateSetHandlerOnly, w.UpdateRejectedWithOtherGoRoutine, w.WorkflowWithRejectableUpdate,
 		w.WorkflowWithUpdate, w.UpdateSettingHandlerInGoroutine, w.UpdateSettingHandlerInHandler,
 		w.UpdateEntityWorkflow,
+		w.SimplestWorkflow,
 		eventGroupsCommandsWorkflow, eventGroupsLocalActivityBackoffWorkflow, eventGroupsLocalActivityCancelWorkflow,
 		eventGroupsCancelWorkflow, eventGroupsChildWorkflow, eventGroupChild, eventGroupSleepChild,
 		eventGroupsExternalWorkflow, eventGroupsScopeWorkflow, eventGroupsUpdateWorkflow, eventGroupsCANWorkflow,
@@ -214,19 +219,20 @@ func (out *historyCorpusAliasOutbound) ExecuteLocalActivity(ctx workflow.Context
 }
 
 type historyCorpusManifest struct {
-	SchemaVersion         int    `json:"schema_version"`
-	SDKVersion            string `json:"sdk_version"`
-	SourceRevision        string `json:"source_revision"`
-	ReplayFactoryRevision string `json:"replay_factory_revision"`
-	TestID                string `json:"test_id"`
-	ReplayFactory         string `json:"replay_factory"`
-	Environment           string `json:"workflow_environment"`
-	Namespace             string `json:"namespace"`
-	WorkflowType          string `json:"workflow_type"`
-	WorkflowID            string `json:"workflow_id"`
-	RunID                 string `json:"run_id"`
-	Closed                bool   `json:"closed"`
-	HistorySHA256         string `json:"history_sha256"`
+	SchemaVersion         int                           `json:"schema_version"`
+	SDKVersion            string                        `json:"sdk_version"`
+	SourceRevision        string                        `json:"source_revision"`
+	ReplayFactoryRevision string                        `json:"replay_factory_revision"`
+	TestID                string                        `json:"test_id"`
+	ReplayFactory         string                        `json:"replay_factory"`
+	Environment           string                        `json:"workflow_environment"`
+	Namespace             string                        `json:"namespace"`
+	WorkflowType          string                        `json:"workflow_type"`
+	WorkflowID            string                        `json:"workflow_id"`
+	RunID                 string                        `json:"run_id"`
+	Closed                bool                          `json:"closed"`
+	HistorySHA256         string                        `json:"history_sha256"`
+	Schedule              *historyCorpusScheduleReceipt `json:"schedule,omitempty"`
 }
 
 type historyCorpusExecution struct {
@@ -281,9 +287,11 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 	}
 	var mu sync.Mutex
 	var starts []historyCorpusExecution
+	schedules := map[string]*historyCorpusSchedule{}
 	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions,
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 			testID := ts.T().Name()
+			requested := time.Now()
 			err := invoke(ctx, method, req, reply, cc, opts...)
 			if err == nil {
 				executions := historyCorpusStarts(req, reply)
@@ -292,6 +300,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 					execution.TestID = testID
 					starts = append(starts, execution)
 				}
+				historyCorpusObserveSchedule(schedules, req, reply, testID, requested)
 				mu.Unlock()
 			}
 			return err
@@ -320,6 +329,29 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 		seen := map[historyCorpusExecution]bool{}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		mu.Lock()
+		var scheduleCopies []historyCorpusSchedule
+		for _, record := range schedules {
+			copy := *record
+			copy.Recent = append([]historyCorpusExecution(nil), record.Recent...)
+			scheduleCopies = append(scheduleCopies, copy)
+		}
+		mu.Unlock()
+		scheduleReceipts := map[historyCorpusExecution]*historyCorpusScheduleReceipt{}
+		for _, record := range scheduleCopies {
+			executions, receipt, err := historyCorpusScheduleExecutions(ctx, record, func(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+				return ts.client.WorkflowService().ListWorkflowExecutions(ctx, request)
+			})
+			if err != nil {
+				t.Errorf("capture schedule for %s: %v", record.TestID, err)
+				return
+			}
+			t.Logf("history corpus schedule %s: reconciled %d actions across %d pages (RecentActions %d)", record.ID, receipt.VisibilityCount, receipt.Pages, receipt.RecentCount)
+			for _, execution := range executions {
+				pending = append(pending, execution)
+				scheduleReceipts[execution] = &receipt
+			}
+		}
 		for len(pending) != 0 {
 			e := pending[0]
 			pending = pending[1:]
@@ -355,6 +387,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 				Environment: "local", Namespace: e.Namespace, WorkflowID: e.WorkflowID, RunID: e.RunID,
 				Closed: closed, WorkflowType: h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName(),
 				HistorySHA256: hex.EncodeToString(sum[:]),
+				Schedule:      scheduleReceipts[e],
 			}
 			staged = append(staged, historyCorpusCase{m, data})
 		}

@@ -57,6 +57,9 @@ def prepare(revision, factory):
     # Capture plumbing only; workflow/test bodies remain the producing release's originals.
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
+    schedule_path = "test/history_corpus_schedule_test.go"
+    if git("ls-tree", "--name-only", factory, "--", schedule_path):
+        (dest / schedule_path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{schedule_path}"]))
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
     if "ts.configureHistoryCorpus(options)" not in text:
