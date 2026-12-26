@@ -32,7 +32,31 @@ suite-client owner and separate default-converter factory. Its body registers
 `workflowWithBlockingActivity`/`blockingActivity`; it changes poller/caching and
 heartbeat settings, not workflow conversion or interceptors. The Nexus service
 registered for worker-heartbeat metrics does not supply this workflow's commands.
-Other heartbeat methods are not implicitly covered by that fixture review.
+Four further methods have individually reviewed entries using the same default
+conversion and named-workflow factory: `TestWorkerHeartbeatWithActivityInFlight`
+(`workflowWithBlockingActivity`), `TestWorkerHeartbeatMultipleWorkers`
+(`simpleWorkflow`, both goroutines joined by `WaitGroup` before return),
+`TestWorkerHeartbeatFailureMetrics` (`workflowWithFailingActivity`, activity-only
+call counter), and `TestWorkerHeartbeatWorkflowTaskProcessed` (`simpleWorkflow`,
+three awaited runs). Opt-in status still does not establish runtime success.
+
+### Remaining heartbeat-method accounting
+
+All entries refer to original methods in `worker_heartbeat_test.go`.
+
+| Original method | Concrete source behavior and disposition |
+|---|---|
+| `TestWorkerHeartbeatDeploymentVersion` | Registers `simpleWorkflow` and starts a versioned worker, but only queries worker metadata; no workflow start |
+| `TestWorkerHeartbeatDisabled` | Separate disabled-heartbeat client/worker and `ListWorkers` assertions; no workflow start |
+| `TestWorkerPollCompleteOnShutdown` | Separate RPC-observing client and poll/shutdown assertions; no workflow start |
+| `TestStandaloneActivityCancelDeliveredWithoutActivityHeartbeat` | `newWorkerCommandClient` and standalone `ExecuteActivity`/cancel/describe; no workflow execution to export |
+| `TestWorkerHeartbeatStickyCacheMiss` | Local `cacheMissWorkflow` captures local `cacheMissActivity`; original literal cannot be imported by the named-function factory. Requires a separately reviewed original-literal reconstruction approach, not a rewritten workflow |
+| `TestWorkerHeartbeatResourceBasedTuner` | Local `tunerWorkflow` registered as `"tunerWorkflow"`; needs original-literal reconstruction, not an inferred named substitute |
+| `TestWorkerHeartbeatSysInfoProviderWithoutResourceTuner` | Local `sysInfoWorkflow` registered as `"sysInfoWorkflow"`; same specific original-literal boundary |
+| `TestWorkerHeartbeatWorkflowTaskFailureMetrics` | Original `failingWorkflow` reads `failingWorkflowShouldFail`, which the test changes during execution; no static global-state replay assumption is approved |
+| `TestWorkerHeartbeatPlugins` | Original `simpleWorkflow` is named, but `pluginClient` is separate and configured with client/worker plugins; needs its own client ownership hook and plugin-option review |
+| `TestActivityCancelDeliveredWithoutHeartbeat` | Original `workerCommandCancelActivityWorkflow` uses the separate `newWorkerCommandClient` capability-gated client; needs explicit hook/lifecycle ownership there |
+| `TestWorkerHeartbeatStorageDrivers` | Named `simpleWorkflow` uses `storageClient` with three in-memory external-storage drivers and round-robin selection; needs payload-reference audit/restoration and a separate client hook, not a blanket claim that every small payload is external |
 
 ### Individually reviewed default-fixture additions
 

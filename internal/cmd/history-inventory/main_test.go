@@ -12,6 +12,18 @@ func TestDiscoverySeparatesScheduleActionsFromSharedBootstrap(t *testing.T) {
 	root := t.TempDir()
 	files := map[string]string{
 		"go.mod": "module example.test/inventory\n\ngo 1.26.0\n",
+		"test/history_corpus_registry_test.go": `package example
+const exampleFactory = "example.test/inventory/test:originalFactory"
+var historyCorpusSuiteTests = map[string]string{
+ "TestScopedRunner/TestOwned": exampleFactory,
+}
+`,
+		"test/scoped_test.go": `package example
+type ScopedSuite struct{}
+func TestScopedRunner(t *T) { suite.Run(t, new(ScopedSuite)) }
+func (s *ScopedSuite) TestOwned() { c.ExecuteWorkflow(ctx, opts, OriginalWorkflow) }
+func (s *ScopedSuite) TestUnowned() { c.ExecuteWorkflow(ctx, opts, OtherWorkflow) }
+`,
 		"example_test.go": `package example
 type Base struct{}
 type MySuite struct{ Base }
@@ -31,6 +43,9 @@ func (s *MySuite) TestVariants() {
 `,
 	}
 	for name, content := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +77,13 @@ func (s *MySuite) TestVariants() {
 		if len(tests[name].StartEvidence) == 0 {
 			t.Errorf("%s: missing action/helper start evidence", name)
 		}
+	}
+	owned := tests["TestOwned"]
+	if owned.Disposition != "export-opt-in" || owned.Factory != "example.test/inventory/test:originalFactory" || owned.Runner != "TestScopedRunner" {
+		t.Errorf("explicit suite factory/ownership path not resolved: %+v", owned)
+	}
+	if tests["TestUnowned"].Disposition != "history-start-review-required" {
+		t.Errorf("unregistered suite method was implicitly opted in: %+v", tests["TestUnowned"])
 	}
 	metadata := tests["TestMetadataOnly"]
 	if len(metadata.StartEvidence) != 0 || len(metadata.SharedFixtureStarts) != 1 {

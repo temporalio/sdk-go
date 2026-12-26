@@ -62,7 +62,11 @@ const historyCorpusIntegrationFactory = "go.temporal.io/sdk/test:newHistoryCorpu
 const historyCorpusHeartbeatFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatHistoryReplayer"
 
 var historyCorpusSuiteTests = map[string]string{
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic": historyCorpusHeartbeatFactory,
+	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic":                 historyCorpusHeartbeatFactory,
+	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatWithActivityInFlight":  historyCorpusHeartbeatFactory,
+	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatMultipleWorkers":       historyCorpusHeartbeatFactory,
+	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatFailureMetrics":        historyCorpusHeartbeatFactory,
+	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatWorkflowTaskProcessed": historyCorpusHeartbeatFactory,
 }
 
 func historyCorpusFactoryForTest(testID string) (string, bool) {
@@ -90,6 +94,8 @@ func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {
 func newWorkerHeartbeatHistoryReplayer() worker.WorkflowReplayer {
 	r := worker.NewWorkflowReplayer()
 	r.RegisterWorkflow(workflowWithBlockingActivity)
+	r.RegisterWorkflow(simpleWorkflow)
+	r.RegisterWorkflow(workflowWithFailingActivity)
 	return r
 }
 
@@ -116,6 +122,8 @@ type historyCorpusSuiteObserver struct {
 	owner       *testing.T
 }
 
+// Registration requires serial test scopes and all producing goroutines joined
+// by their owner. testify's current T cannot identify detached/parallel producers.
 func newHistoryCorpusSuiteObserver(options *client.Options, currentTest func() *testing.T, getClient func() client.Client) *historyCorpusSuiteObserver {
 	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
 		return nil
