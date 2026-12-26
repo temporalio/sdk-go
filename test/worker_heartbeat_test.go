@@ -959,6 +959,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatSysInfoProviderWithoutRes
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
+	ts.exportHistory(historyCorpusHeartbeatPluginsFactory)
 	ctx := context.Background()
 
 	clientPlugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
@@ -984,6 +985,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "PluginTest"
 		options.Plugins = []client.Plugin{clientPlugin}
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	defer pluginClient.Close()
@@ -1126,6 +1128,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
+	ts.exportHistory(historyCorpusWorkerCommandFactory)
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
 	c := ts.newWorkerCommandClient(ctx)
@@ -1226,6 +1229,7 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
 				return invoker(ctx, method, req, reply, cc, opts...)
 			}),
 		}
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)

@@ -25,7 +25,7 @@ func declareHistoryCorpus(t *testing.T, defaultRecipe string, recipes ...string)
 	if len(recipes) == 1 {
 		recipe = recipes[0]
 	}
-	if recipe != historyCorpusIntegrationFactory && recipe != historyCorpusHeartbeatFactory {
+	if _, known := historyCorpusFactories[recipe]; !known {
 		t.Fatalf("exportHistory: unknown replay recipe %q", recipe)
 	}
 	declaration := historyCorpusDeclaration{t, recipe}

@@ -65,6 +65,25 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
             TOOLS["declaration_selection"]([])
 
+    def test_alternate_client_backport_preserves_original_options(self):
+        original = '''func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
+    // original plugin options
+\t\toptions.Plugins = []client.Plugin{clientPlugin}
+}
+func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) client.Client {
+\t\toptions.ConnectionOptions.DialOptions = []grpc.DialOption{
+\t\t\tgrpc.WithUnaryInterceptor(originalObserver),
+\t\t}
+\t})
+}
+'''
+        patched = TOOLS["backport_heartbeat_alternate_clients"](original)
+        self.assertEqual(2, patched.count("ts.observeHistoryClient(options)"))
+        self.assertEqual(original, patched.replace("\t\tts.observeHistoryClient(options)\n", ""))
+        self.assertEqual(patched, TOOLS["backport_heartbeat_alternate_clients"](patched))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            TOOLS["backport_heartbeat_alternate_clients"]("package test_test")
+
     def test_empty_selection_fails_instead_of_matching_every_test(self):
         with self.assertRaisesRegex(ValueError, "no explicit test opt-ins"):
             TOOLS["parse_history_definitions"](

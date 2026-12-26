@@ -19,11 +19,11 @@ do not count as cross-validated cases.
 ## Configured integration coverage
 
 The current checkout has 309 `IntegrationTestSuite` methods across its test
-files. The 109 explicit integration opt-ins comprise:
+files. The 114 explicit integration opt-ins comprise:
 
 | Source | Original definitions | Opted in | Scenario families |
 |---|---:|---:|---|
-| `integration_test.go` | 266 | 93 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
+| `integration_test.go` | 266 | 98 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
 | `event_groups_test.go` | 20 | 16 | Commands, local activity backoff/cancel, child/external operations, scope/nesting/re-entry/concurrency, aggregation, implicit update groups, labels and continue-as-new |
 | Other files extending `IntegrationTestSuite` | 23 | 0 | Separate fixture/configuration audit still needed |
 
@@ -54,8 +54,8 @@ All entries refer to original methods in `worker_heartbeat_test.go`.
 | `TestWorkerHeartbeatResourceBasedTuner` | Local `tunerWorkflow` registered as `"tunerWorkflow"`; needs original-literal reconstruction, not an inferred named substitute |
 | `TestWorkerHeartbeatSysInfoProviderWithoutResourceTuner` | Local `sysInfoWorkflow` registered as `"sysInfoWorkflow"`; same specific original-literal boundary |
 | `TestWorkerHeartbeatWorkflowTaskFailureMetrics` | Original `failingWorkflow` reads `failingWorkflowShouldFail`, which the test changes during execution; no static global-state replay assumption is approved |
-| `TestWorkerHeartbeatPlugins` | Original `simpleWorkflow` is named; the three `SimplePlugin` objects specify only Name/Version. `internal/plugin.go` leaves conversion/interceptors untouched when the corresponding options/callbacks are absent. Eligible for explicit alternate-client capture after adding a `pluginClient` ownership hook; no generic plugin inference |
-| `TestActivityCancelDeliveredWithoutHeartbeat` | Original `workerCommandCancelActivityWorkflow` uses the separate `newWorkerCommandClient` capability-gated client. Its custom gRPC interceptor observes command polling, not workflow commands/conversion. Eligible for a dedicated hook preserving that interceptor and client cleanup; not yet exported |
+| `TestWorkerHeartbeatPlugins` | Declares the explicit plugin recipe. Its alternate-client callback appends the existing owner's observer; the recipe retains all three original Name/Version-only plugins and named `simpleWorkflow`. No converter/interceptor inference |
+| `TestActivityCancelDeliveredWithoutHeartbeat` | Declares the explicit worker-command recipe for original `workerCommandCancelActivityWorkflow`. The separate capability-gated client appends observation after its original command-polling gRPC interceptor; cleanup and command bootstrap are unchanged |
 | `TestWorkerHeartbeatStorageDrivers` | Named `simpleWorkflow` has no arguments and returns `"hello"`; the original storage client leaves the threshold at its 256 KiB default (`internal/extstore/extstore.go`). A bounded alternate-client capture can be eligible only with an explicit no-external-reference audit of every payload; do not infer a blanket storage exclusion or bypass the configured drivers. Any reference requires original payload retention/restoration before replay |
 
 ### Individually reviewed default-fixture additions
@@ -83,7 +83,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 114 test-local declarations are the sole maintained selection source.
+The 121 test-local declarations are the sole maintained selection source.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

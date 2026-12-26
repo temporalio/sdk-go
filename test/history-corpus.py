@@ -109,6 +109,27 @@ def backport_heartbeat_capture(text):
     return text
 
 
+def backport_heartbeat_alternate_clients(text):
+    for method in ["TestWorkerHeartbeatPlugins", "newWorkerCommandClient"]:
+        opening = re.search(r"^func \(ts \*WorkerHeartbeatTestSuite\) " + method + r"\(", text, re.M)
+        if opening is None:
+            raise ValueError(f"Original {method} unavailable; alternate-client capture requires review")
+        following = re.search(r"^func ", text[opening.end():], re.M)
+        end = opening.end() + following.start() if following else len(text)
+        body = text[opening.start():end]
+        if "ts.observeHistoryClient(options)" in body:
+            continue
+        marker = ("\t\toptions.Plugins = []client.Plugin{clientPlugin}\n"
+                  if method == "TestWorkerHeartbeatPlugins" else "\t\t}\n\t})")
+        if body.count(marker) != 1:
+            raise ValueError(f"Unknown original {method} client options; alternate-client capture requires review")
+        replacement = (marker + "\t\tts.observeHistoryClient(options)\n"
+                       if method == "TestWorkerHeartbeatPlugins" else "\t\t}\n\t\tts.observeHistoryClient(options)\n\t})")
+        body = body.replace(marker, replacement, 1)
+        text = text[:opening.start()] + body + text[end:]
+    return text
+
+
 def run(args, cwd, env, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
@@ -138,6 +159,8 @@ def prepare(revision, factory):
     heartbeat = dest / "test/worker_heartbeat_test.go"
     if (dest / "test/history_corpus_registry_test.go").exists():
         heartbeat.write_text(backport_heartbeat_capture(heartbeat.read_text()))
+        if "func (ts *WorkerHeartbeatTestSuite) observeHistoryClient" in (dest / "test/history_corpus_registry_test.go").read_text():
+            heartbeat.write_text(backport_heartbeat_alternate_clients(heartbeat.read_text()))
     declarations = committed_declarations(factory)
     if declarations is not None:
         migrated, missing = [], []

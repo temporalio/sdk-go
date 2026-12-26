@@ -11,6 +11,7 @@ import (
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
@@ -60,15 +61,73 @@ func (r *historyCorpusRegistrationAdapter) RegisterActivityWithOptions(f interfa
 
 const historyCorpusIntegrationFactory = "go.temporal.io/sdk/test:newHistoryCorpusReplayer"
 const historyCorpusHeartbeatFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatHistoryReplayer"
+const historyCorpusHeartbeatPluginsFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatPluginsHistoryReplayer"
+const historyCorpusWorkerCommandFactory = "go.temporal.io/sdk/test:newWorkerCommandHistoryReplayer"
+
+var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
+	historyCorpusIntegrationFactory:      newHistoryCorpusReplayer,
+	historyCorpusHeartbeatFactory:        newWorkerHeartbeatHistoryReplayer,
+	historyCorpusHeartbeatPluginsFactory: newWorkerHeartbeatPluginsHistoryReplayer,
+	historyCorpusWorkerCommandFactory:    newWorkerCommandHistoryReplayer,
+}
 
 func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {
-	switch name {
-	case historyCorpusIntegrationFactory:
-		return newHistoryCorpusReplayer(), true
-	case historyCorpusHeartbeatFactory:
-		return newWorkerHeartbeatHistoryReplayer(), true
+	if factory, ok := historyCorpusFactories[name]; ok {
+		return factory(), true
 	}
 	return nil, false
+}
+
+func newWorkerHeartbeatPluginsHistoryReplayer() worker.WorkflowReplayer {
+	var plugins []worker.Plugin
+	for _, options := range []temporal.SimplePluginOptions{
+		{Name: "test-client-plugin", Version: "1.0.0"},
+		{Name: "test-worker-plugin", Version: "2.0.0"},
+		{Name: "test-client-plugin"},
+	} {
+		plugin, err := temporal.NewSimplePlugin(options)
+		if err != nil {
+			panic(err)
+		}
+		plugins = append(plugins, plugin)
+	}
+	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{Plugins: plugins})
+	if err != nil {
+		panic(err)
+	}
+	r.RegisterWorkflow(simpleWorkflow)
+	return r
+}
+
+func newWorkerCommandHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflow(workerCommandCancelActivityWorkflow)
+	return r
+}
+
+func (ts *WorkerHeartbeatTestSuite) observeHistoryClient(options *client.Options) {
+	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
+		return
+	}
+	if _, declared := historyCorpusDeclarationFor(ts.T()); !declared {
+		return
+	}
+	if ts.historyCorpus == nil {
+		ts.T().Fatal("declare history export on the owning heartbeat fixture before constructing an alternate client")
+	}
+	ts.historyCorpus.attach(ts.T(), options)
+}
+
+func (o *historyCorpusSuiteObserver) attach(t *testing.T, options *client.Options) {
+	if options.Namespace != o.options.Namespace || options.HostPort != o.options.HostPort {
+		t.Fatal("history capture cannot attribute an alternate client across namespaces or server addresses")
+	}
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.owner != t || o.active == nil {
+		t.Fatal("alternate history client requires an active declared test owner")
+	}
+	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(o.intercept))
 }
 
 func newWorkerHeartbeatHistoryReplayer() worker.WorkflowReplayer {

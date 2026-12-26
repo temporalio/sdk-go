@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
@@ -29,6 +30,8 @@ func (r *historyCorpusWorkflowOptionsRecorder) RegisterWorkflowWithOptions(f int
 
 func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newHistoryCorpusReplayer() })
+	require.NotPanics(t, func() { newWorkerHeartbeatPluginsHistoryReplayer() })
+	require.NotPanics(t, func() { newWorkerCommandHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}
@@ -121,6 +124,29 @@ func TestHistoryCorpusUndeclaredFixtureHasNoActiveCapture(t *testing.T) {
 	require.NotEmpty(t, options.ConnectionOptions.DialOptions, "fixture must install the dormant observer before a late declaration")
 	require.Nil(t, fixture.historyCorpus.active, "undeclared test must not capture starts")
 	fixture.stageHistoryCorpus()
+}
+
+func TestHistoryCorpusAlternateClientKeepsOriginalConfiguration(t *testing.T) {
+	dataConverter := converter.GetDefaultDataConverter()
+	options := client.Options{Namespace: "same-ns", HostPort: "localhost:7233", DataConverter: dataConverter}
+	options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithAuthority("original-authority")}
+	observer := &historyCorpusSuiteObserver{
+		options: options, owner: t,
+		active: func(context.Context, string, interface{}, interface{}, *grpc.ClientConn, grpc.UnaryInvoker, ...grpc.CallOption) error {
+			return nil
+		},
+	}
+	observer.attach(t, &options)
+	require.Len(t, options.ConnectionOptions.DialOptions, 2, "append, never replace the original RPC observation options")
+	require.Same(t, dataConverter, options.DataConverter)
+	require.Equal(t, "same-ns", options.Namespace)
+	require.Equal(t, "localhost:7233", options.HostPort)
+
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", "")
+	fixture := &WorkerHeartbeatTestSuite{}
+	fixture.SetT(t)
+	fixture.observeHistoryClient(&options)
+	require.Len(t, options.ConnectionOptions.DialOptions, 2, "disabled capture must not install an alternate-client observer")
 }
 
 func TestHistoryCorpusSuiteObserverDrainsBeforeStaging(t *testing.T) {

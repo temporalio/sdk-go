@@ -1261,6 +1261,7 @@ func (ts *IntegrationTestSuite) TestCancellationWithOptions() {
 }
 
 func (ts *IntegrationTestSuite) TestTerminationWithOptions() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -2929,6 +2930,7 @@ func (ts *IntegrationTestSuite) TestFailurePropagation() {
 }
 
 func (ts *IntegrationTestSuite) TestTimerCancellationConcurrentWithOtherCommandDoesNotCausePanic() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const wfID = "test-timer-cancel-concurrent-with-other-cmd"
@@ -4603,6 +4605,7 @@ func (ts *IntegrationTestSuite) TestOpenTracingNoopTracer() {
 }
 
 func (ts *IntegrationTestSuite) TestAdvancedPostCancellation() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -4652,6 +4655,7 @@ func (ts *IntegrationTestSuite) TestAdvancedPostCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestAdvancedPostCancellationChildWithDone() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -8642,6 +8646,7 @@ func (ts *IntegrationTestSuite) TestRequestFailureMetric() {
 }
 
 func (ts *IntegrationTestSuite) TestUserMetadata() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

@@ -464,7 +464,8 @@ func TestHistoryCorpusReplay(t *testing.T) {
 			if factory == "" {
 				factory = source
 			}
-			if m.SchemaVersion != 1 || m.Environment != "local" || (m.ReplayFactory != historyCorpusIntegrationFactory && m.ReplayFactory != historyCorpusHeartbeatFactory) || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
+			_, knownRecipe := historyCorpusFactories[m.ReplayFactory]
+			if m.SchemaVersion != 1 || m.Environment != "local" || !knownRecipe || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
 				t.Fatalf("unsupported case or wrong committed sources: %+v; compiled source revision %s", m, source)
 			}
 			data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "history.json"))
