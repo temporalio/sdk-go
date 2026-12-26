@@ -29,119 +29,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-// Explicit opt-ins avoid tests which swap implementations or require live fixture state.
-var historyCorpusTests = map[string]bool{
-	"TestBasic":                                              true,
-	"TestActivityRetryOnError":                               true,
-	"TestContinueAsNew":                                      true,
-	"TestCancellation":                                       true,
-	"TestSignalWorkflow":                                     true,
-	"TestChildWFWithMemoAndSearchAttributes":                 true,
-	"TestCancelTimer":                                        true,
-	"TestCancelTimerAfterActivity":                           true,
-	"TestWorkflowWithParallelLocalActivities":                true,
-	"TestWorkflowWithLocalActivityRetries":                   true,
-	"TestWorkflowWithParallelSideEffects":                    true,
-	"TestWorkflowWithParallelMutableSideEffects":             true,
-	"TestVersionLoopWorkflow":                                true,
-	"TestActivityNotRegisteredRetry":                         true,
-	"TestActivityRetryOnTimeoutStableError":                  true,
-	"TestActivityRetryOptionsChange":                         true,
-	"TestActivityRetryOnHBTimeout":                           true,
-	"TestLongRunningActivityWithHB":                          true,
-	"TestChildWFWithRetryPolicy_ShortLived":                  true,
-	"TestChildWFRetryOnError":                                true,
-	"TestChildWFRetryOnTimeout":                              true,
-	"TestCancelActivity":                                     true,
-	"TestCancelChildWorkflow":                                true,
-	"TestCancelActivityImmediately":                          true,
-	"TestCancelMultipleCommandsOverMultipleTasks":            true,
-	"TestWorkflowWithLocalActivityCtxPropagation":            true,
-	"TestContextPropagator":                                  true,
-	"TestWorkflowTypedSearchAttributes":                      true,
-	"TestSignalWithStartWorkflowTypedSearchAttributes":       true,
-	"TestChildWorkflowTypedSearchAttributes":                 true,
-	"TestUpdateInfo":                                         true,
-	"TestUpdateValidatorRejected":                            true,
-	"TestUpdateValidatorRejectedFirstWFT":                    true,
-	"TestUpdateWorkflowCancelled":                            true,
-	"TestWorkflowWithLocalActivityRetriesDefaultRetryPolicy": true,
-	"TestWorkflowWithLocalActivityRetriesPartialPolicy":      true,
-	"TestMutableSideEffects":                                 true,
-	"TestStartDelay":                                         true,
-	"TestStartDelaySignalWithStart":                          true,
-	"TestFailurePropagation":                                 true,
-	"TestPanicActivityWorkflow":                              true,
-	"TestHeartbeatOnActivityFailure":                         true,
-	"TestSDKNameAndVersionWritten":                           true,
-	"TestContinueAsNewCarryOver":                             true,
-	"TestContinueAsNewWithRetryPolicy":                       true,
-	"TestContinueAsNewWithWithChildWF":                       true,
-	"TestCascadingCancellation":                              true,
-	"TestStackTraceQuery":                                    true,
-	"TestConsistentQuery":                                    true,
-	"TestWorkflowIDReuseRejectDuplicateNoChildWorkflow":      true,
-	"TestWorkflowIDReuseRejectDuplicate":                     true,
-	"TestWorkflowIDReuseAllowDuplicateFailedOnly1":           true,
-	"TestWorkflowIDReuseAllowDuplicateFailedOnly2":           true,
-	"TestWorkflowIDReuseAllowDuplicate":                      true,
-	"TestWorkflowIDReuseIgnoreDuplicateWhileRunning":         true,
-	"TestWorkflowIDConflictPolicy":                           true,
-	"TestChildWFWithRetryPolicy_LongRunning":                 true,
-	"TestChildWFWithRetryPolicy_LongRunningWithCustomRetry":  true,
-	"TestChildWFWithParentClosePolicyTerminate":              true,
-	"TestChildWFWithParentClosePolicyAbandon":                true,
-	"TestWaitForCancelWithDisconnectedContext":               true,
-	"TestBasicSession":                                       true,
-	"TestAsyncActivityCompletion":                            true,
-	"TestTooFewParams":                                       true,
-	"TestActivityOnlyWorker":                                 true,
-	"TestReturnCancelError":                                  true,
-	"TestUpdateBasic":                                        true,
-	"TestLongUpdateWaitOnCompleted":                          true,
-	"TestUpdateWithNoHandlerRejected":                        true,
-	"TestUpdateWithWrongHandleRejected":                      true,
-	"TestWaitOnUpdate":                                       true,
-	"TestUpdateHandlerRegisteredLate":                        true,
-	"TestUpdateSDKFlag":                                      true,
-	"TestUpdateOrdering":                                     true,
-	"TestMultipleUpdateOrderingCancel":                       true,
-	"TestMultipleUpdateOrdering":                             true,
-	"TestUpdateAlwaysHandled":                                true,
-	"TestUpdateRejected":                                     true,
-	"TestUpdateRejectedDuplicated":                           true,
-	"TestSpeculativeUpdate":                                  true,
-	"TestUpdateSettingHandlerInGoroutine":                    true,
-	"TestUpdateSettingHandlerInHandler":                      true,
-	"TestUpdateWithStartWorkflow":                            true,
-	"TestResetWorkflowExecution":                             true,
-	"TestEventGroups_Commands":                               true,
-	"TestEventGroups_LocalActivityBackoff":                   true,
-	"TestEventGroups_LocalActivityCancel":                    true,
-	"TestEventGroups_CancelInherits":                         true,
-	"TestEventGroups_Child":                                  true,
-	"TestEventGroups_External":                               true,
-	"TestEventGroups_ScopeAndAggregation":                    true,
-	"TestEventGroups_UpdateImplicit":                         true,
-	"TestEventGroups_ContinueAsNew":                          true,
-	"TestEventGroups_LabelPayload":                           true,
-	"TestEventGroups_ScopeBaseline":                          true,
-	"TestEventGroups_ScopeNesting":                           true,
-	"TestEventGroups_ScopeReenter":                           true,
-	"TestEventGroups_ScopeConcurrent":                        true,
-	"TestEventGroups_Aggregation":                            true,
-	"TestEventGroups_LabelIDs":                               true,
-	"TestScheduleTrigger":                                    true,
-	"TestScheduleBackfillCreate":                             true,
-	"TestScheduleBackfill":                                   true,
-	"TestCancellationWithOptions":                            true,
-	"TestAwaitWithTimeoutConditionAlreadyTrue":               true,
-	"TestAwaitWithTimeoutTimerNotCancelledByDefault":         true,
-	"TestAwaitWithOptionsTimeout":                            true,
-	"TestSelectorNoBlock":                                    true,
-	"TestWorkflowLocalVar":                                   true,
-}
-
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
 	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
@@ -242,12 +129,20 @@ func historyCorpusGit(t *testing.T, args ...string) string {
 }
 
 func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) {
-	dir := os.Getenv("TEMPORAL_TEST_HISTORY_DIR")
-	if dir == "" || !historyCorpusTests[strings.TrimPrefix(ts.T().Name(), "TestIntegrationSuite/")] {
+	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
 		return
 	}
-	capture := newHistoryCorpusBatch(ts.T(), ts.T, func() client.Client { return ts.client }, options, historyCorpusIntegrationFactory)
-	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(capture))
+	if ts.historyCorpus != nil {
+		if options.Namespace != ts.historyCorpus.options.Namespace || options.HostPort != ts.historyCorpus.options.HostPort {
+			ts.T().Fatal("history capture cannot transfer client ownership across namespaces or server addresses")
+		}
+		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(ts.historyCorpus.intercept))
+		ts.historyCorpus.activate(ts.T())
+		return
+	}
+	ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })
+	ts.historyCorpus.begin(ts.T())
+	ts.historyCorpus.activate(ts.T())
 }
 
 func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClient func() client.Client, options *client.Options, replayFactory string) grpc.UnaryClientInterceptor {
@@ -395,6 +290,11 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 var historyCorpusStages sync.Map
 
 func (ts *IntegrationTestSuite) stageHistoryCorpus() {
+	if ts.historyCorpus != nil {
+		ts.historyCorpus.finish(ts.T())
+		ts.historyCorpus = nil
+		return
+	}
 	stageHistoryCorpus(ts.T())
 }
 

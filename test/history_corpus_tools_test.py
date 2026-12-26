@@ -41,6 +41,30 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "workflow unavailable"):
             TOOLS["backport_heartbeat_capture"]("package test_test")
 
+    def test_declaration_selector_and_capture_only_backport(self):
+        declaration = {
+            "id": "TestOriginalSuite/TestOriginal", "receiver": "OriginalSuite",
+            "runner": "TestOriginalSuite", "method": "TestOriginal",
+            "recipe": "example:original-recipe",
+        }
+        original = "func (s *OriginalSuite) TestOriginal() {\n\toriginalBehavior()\n}\n"
+        patched, found = TOOLS["backport_declaration"](original, declaration)
+        self.assertTrue(found)
+        self.assertEqual(
+            original.replace("{\n", '{\n\ts.exportHistory("example:original-recipe")\n', 1),
+            patched,
+        )
+        self.assertEqual((patched, True), TOOLS["backport_declaration"](patched, declaration))
+        self.assertEqual((original, False), TOOLS["backport_declaration"](
+            original, dict(declaration, method="TestAbsent")
+        ))
+        self.assertEqual(
+            "^(TestOriginalSuite)$/^(TestOriginal)$",
+            TOOLS["declaration_selection"]([declaration]),
+        )
+        with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
+            TOOLS["declaration_selection"]([])
+
     def test_empty_selection_fails_instead_of_matching_every_test(self):
         with self.assertRaisesRegex(ValueError, "no explicit test opt-ins"):
             TOOLS["parse_history_definitions"](

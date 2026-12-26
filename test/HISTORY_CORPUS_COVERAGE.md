@@ -3,9 +3,9 @@
 An opt-in is a configuration declaration, not evidence of a recording or replay
 pass. Count these separately:
 
-- **Opted in:** an original test method is in `historyCorpusTests` or the
-  suite-scoped `historyCorpusSuiteTests` registry and the named factory registers
-  its original workflows.
+- **Opted in:** an original test method declares `ts.exportHistory()` as its
+  first statement (with an explicit recipe when needed), and the recipe
+  registers its original workflows.
 - **Current validated:** a history recorded from committed current sources
   passed replay on the current SDK.
 - **Release validated:** a history recorded using a released SDK and its original
@@ -83,7 +83,9 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The maps are the source of truth for selection. Factories register named original
+The 114 test-local declarations are the sole maintained selection source.
+`history-inventory -declarations` parses their actual suite runners, method names,
+and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never
 rewrites a test body or reconstructs a missing workflow.
 

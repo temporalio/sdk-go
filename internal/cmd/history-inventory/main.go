@@ -91,8 +91,22 @@ var startNames = map[string]bool{
 func main() {
 	rootFlag := flag.String("root", ".", "SDK repository root")
 	output := flag.String("output", "", "JSON output path; stdout when empty")
+	declarations := flag.Bool("declarations", false, "List first-statement exportHistory declarations only")
+	revision := flag.String("revision", "", "Committed source revision for -declarations; working tree when empty")
 	flag.Parse()
 	root, err := filepath.Abs(*rootFlag)
+	if err == nil && *declarations {
+		var result []exportDeclaration
+		result, err = discoverDeclarations(root, *revision)
+		if err == nil {
+			err = json.NewEncoder(os.Stdout).Encode(result)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err == nil {
 		err = run(root, *output)
 	}
@@ -267,6 +281,14 @@ func run(root, output string) error {
 	opted := map[string]bool{}
 	suiteOpted := map[string]string{}
 	constants := map[string]string{}
+	declarationsByID := map[string]exportDeclaration{}
+	declarations, declarationErr := discoverDeclarations(root, "")
+	if declarationErr != nil {
+		result.ParseErrors = append(result.ParseErrors, declarationErr.Error())
+	}
+	for _, declaration := range declarations {
+		declarationsByID[declaration.ID] = declaration
+	}
 	imports := map[string]map[string]string{}
 	importPackages := map[string]string{}
 	for _, path := range paths {
@@ -579,6 +601,11 @@ func run(root, output string) error {
 				t.Disposition = "unresolved-factory-registration"
 				t.Reason += "; factory constant could not be resolved"
 			}
+		}
+		if declaration, ok := declarationsByID[t.Runner+"/"+f.name]; ok && dir == "test" {
+			t.Disposition = "export-opt-in"
+			t.Factory = declaration.Recipe
+			t.Reason = fmt.Sprintf("%s:%d declares exportHistory as its first statement; fixture owns runtime attribution; replay receipts remain separate evidence", declaration.File, declaration.Line)
 		}
 		if strings.Contains("/"+f.File, "/testdata/") || strings.Contains("/"+f.File, "/vendor/") {
 			t.Disposition = "non-runnable-fixture"

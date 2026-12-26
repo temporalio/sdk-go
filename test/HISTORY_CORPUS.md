@@ -20,7 +20,7 @@ TEMPORAL_REPLAY_HISTORY_DIR="$ROOT/.build/history-corpus/cases/current-full" \
   go run . integration-test -run '^TestHistoryCorpusReplay$'
 ```
 
-`selection` and released sampling use the same committed opt-in maps. This command
+`selection` and released sampling derive the same committed test-local declarations. This command
 does not silently narrow to a smoke set or run all unopted suite methods. Both
 capture and replay must be checked: a successful normal capture does not imply a
 successful producing replay. Keep any replay command's nonzero result and exact
@@ -35,9 +35,23 @@ TEMPORAL_TEST_HISTORY_DIR="$PWD/../../../.build/history-corpus/cases/current" \
   -run 'TestIntegrationSuite/^(TestBasic|TestContinueAsNew|TestSignalWorkflow)$'
 ```
 
-`history_corpus_test.go` contains the explicit test opt-ins and the named
-zero-argument `newHistoryCorpusReplayer` factory. Add only tests whose workflows
-can all replay with that configuration, including child and successor runs.
+Declare export as the first statement of the original test:
+
+```go
+func (ts *IntegrationTestSuite) TestExample() {
+    ts.exportHistory()
+    ts.startWorker()
+    // Original test behavior.
+}
+```
+
+There is no maintained method-name selection list. The helper uses the current
+`testing.T` identity, is a no-op without `TEMPORAL_TEST_HISTORY_DIR`, and selects
+the standard fixture's named `newHistoryCorpusReplayer` recipe. A nonstandard
+fixture declares an explicit named recipe, for example
+`ts.exportHistory(historyCorpusHeartbeatFactory)`. The recipe identifier is
+stored unchanged in each manifest. Add only tests whose workflows can all replay
+with that recipe, including child and successor runs.
 Configure converters, workflow aliases, interceptors and context propagators in
 the factory when the workflow requires them. Tests changing implementations or
 depending on mutable process globals need a separate reproducible factory before
@@ -69,14 +83,18 @@ attribution. The bounded RecentActions window is never treated as a complete
 backfill listing. Per-case manifests include the schedule reconciliation receipt.
 Metadata-only schedule creation is not opted in.
 
-`history_corpus_registry_test.go` separately opts in
-`TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic`, using its original named
-workflow and default conversion without the integration suite's propagators.
+The declared heartbeat tests use their original named workflows and default
+conversion without the integration suite's propagators.
 Its suite-scoped client observer exists only during capture. Explicit per-test
-begin/finish hooks bind ownership, retain nested test identities, and drain
+begin/finish hooks bind ownership; the test-local declaration activates capture.
+They retain nested test identities and drain
 observed start RPCs before staging. Overlapping or changed ownership fails
 capture instead of transferring executions to another test. Heartbeat timing,
-worker identity, poller limits and the original test/workflow bodies are unchanged.
+worker identity and poller limits are unchanged; test bodies only gain the
+declaration, and workflow bodies are unchanged.
+For fixtures that create clients in setup, the capture-mode observer is installed
+dormant before the first test statement and is activated only by the declaration.
+Undeclared tests can run normally but contribute no exported executions.
 
 Other clients created directly by tests and unregistered suite setup remain
 unaccounted for until their fixture ownership and replay configuration are
@@ -136,7 +154,14 @@ identity, command logs, archive checksum and phase outcomes are staged alongside
 the cases. Canonical JSON/plain test logs are copied separately after each phase,
 so candidate replay cannot overwrite producing receipts. It never copies current
 workflow implementations into old releases.
-The default selection comes from the committed Go opt-in map; `--run` can narrow
+For declaration-based factories it adds capture-only first statements to the
+original methods in the workspace archive and records both found and missing
+original methods in `declaration-backport.json`. Released tags and existing
+recordings are never edited. Older factory revisions with central maps remain
+readable by the historical tooling; those maps are not maintained for current
+suite export.
+The default selection comes from first-statement `exportHistory` calls parsed
+from committed Go test syntax, not a duplicate list; `--run` can narrow
 the experiment. Each distinct factory revision gets its own source archive,
 recordings, logs and report.
 Only after both replay phases pass are cases copied into

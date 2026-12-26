@@ -50,6 +50,43 @@ def selection_regex(definitions, suite_definitions=()):
     return "^(" + "|".join(sorted(suites)) + ")$/^(" + "|".join(sorted(methods)) + ")$"
 
 
+def committed_declarations(factory):
+    if not git("ls-tree", "--name-only", factory, "--", "test/history_corpus_declarations_test.go"):
+        return None
+    return json.loads(subprocess.check_output(
+        ["go", "run", "./internal/cmd/history-inventory", "-root", str(ROOT),
+         "-declarations", "-revision", factory], cwd=ROOT, text=True
+    ))
+
+
+def declaration_selection(declarations):
+    if not declarations:
+        raise ValueError("Committed sources have no explicit exportHistory declarations")
+    suites = sorted({d["runner"] for d in declarations})
+    methods = sorted({d["method"] for d in declarations})
+    return "^(" + "|".join(suites) + ")$/^(" + "|".join(methods) + ")$"
+
+
+def backport_declaration(text, declaration):
+    opening = re.compile(
+        r"(^func \(\w+ \*" + re.escape(declaration["receiver"]) + r"\) "
+        + re.escape(declaration["method"]) + r"\([^\n]*\) \{\n)", re.M
+    )
+    matches = list(opening.finditer(text))
+    if not matches:
+        return text, False
+    if len(matches) != 1:
+        raise ValueError(f"Ambiguous original declaration: {declaration['id']}")
+    match = matches[0]
+    receiver = re.search(r"\((\w+) \*", match.group(1)).group(1)
+    following = text[match.end():]
+    if re.match(r"\s*" + receiver + r"\.exportHistory\(", following):
+        return text, True
+    # Explicit recipes avoid depending on a newer fixture's implicit defaults.
+    statement = "\t" + receiver + ".exportHistory(" + json.dumps(declaration["recipe"]) + ")\n"
+    return text[:match.end()] + statement + following, True
+
+
 def backport_heartbeat_capture(text):
     if "newHistoryCorpusSuiteObserver" in text:
         return text
@@ -94,14 +131,37 @@ def prepare(revision, factory):
     # Capture plumbing only; workflow/test bodies remain the producing release's originals.
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
-    for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go"]:
+    for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go",
+                 "test/history_corpus_declarations_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
     heartbeat = dest / "test/worker_heartbeat_test.go"
     if (dest / "test/history_corpus_registry_test.go").exists():
         heartbeat.write_text(backport_heartbeat_capture(heartbeat.read_text()))
+    declarations = committed_declarations(factory)
+    if declarations is not None:
+        migrated, missing = [], []
+        for declaration in declarations:
+            path = dest / declaration["file"]
+            if not path.exists():
+                missing.append(declaration["id"])
+                continue
+            updated, found = backport_declaration(path.read_text(), declaration)
+            if found:
+                path.write_text(updated)
+                migrated.append(declaration["id"])
+            else:
+                missing.append(declaration["id"])
+        (dest / "declaration-backport.json").write_text(json.dumps(
+            {"declared_original_methods": migrated, "missing_original_methods": missing}, indent=2
+        ) + "\n")
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
+    if declarations is not None and not re.search(r"\bhistoryCorpus\s+\*historyCorpusSuiteObserver", text):
+        opening = "type IntegrationTestSuite struct {\n"
+        if text.count(opening) != 1:
+            raise SystemExit("Unknown integration fixture; declaration observer backport needs review")
+        text = text.replace(opening, opening + "\thistoryCorpus *historyCorpusSuiteObserver\n", 1)
     if "ts.configureHistoryCorpus(options)" not in text:
         opening = "\tts.client, err = client.Dial(client.Options{"
         callback = "\t\toptions.Interceptors = clientInterceptors\n\t})"
@@ -119,7 +179,7 @@ def prepare(revision, factory):
         if text.count(teardown) != 1:
             raise SystemExit("Unknown teardown; capture backport needs review")
         text = text.replace(teardown, teardown + "\tts.stageHistoryCorpus()\n", 1)
-        integration.write_text(text)
+    integration.write_text(text)
     subprocess.run(["gofmt", "-w", str(integration), str(dest / "test/history_corpus_test.go")], check=True)
     return source, dest, hashlib.sha256(archive.read_bytes()).hexdigest()
 
@@ -147,22 +207,29 @@ def main():
         return
     factory = git("rev-parse", "HEAD")
     try:
-        definitions = parse_history_definitions(git("show", f"{factory}:test/history_corpus_test.go"))
-        suite_definitions = []
-        registry_path = "test/history_corpus_registry_test.go"
-        if git("ls-tree", "--name-only", factory, "--", registry_path):
-            suite_definitions = parse_suite_definitions(git("show", f"{factory}:{registry_path}"))
+        declarations = committed_declarations(factory)
+        if declarations is None:
+            definitions = parse_history_definitions(git("show", f"{factory}:test/history_corpus_test.go"))
+            suite_definitions = []
+            registry_path = "test/history_corpus_registry_test.go"
+            if git("ls-tree", "--name-only", factory, "--", registry_path):
+                suite_definitions = parse_suite_definitions(git("show", f"{factory}:{registry_path}"))
+            selection = selection_regex(definitions, suite_definitions)
+        else:
+            definitions = [d["id"] for d in declarations]
+            suite_definitions = []
+            selection = declaration_selection(declarations)
     except ValueError as error:
         parser.error(str(error))
     if args.command == "selection":
-        print(selection_regex(definitions, suite_definitions))
+        print(selection)
         return
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.release):
         raise SystemExit("sample requires an exact released vMAJOR.MINOR.PATCH tag")
     if git("status", "--porcelain", "--untracked-files=normal", "--", "test"):
         raise SystemExit("Commit tests and corpus tooling before sampling")
     if args.run is None:
-        args.run = selection_regex(definitions, suite_definitions)
+        args.run = selection
     source, dest, archive_sum = prepare(args.release, factory)
     cases = STAGE / "cases" / factory / args.release
     logs = STAGE / "logs" / factory / args.release

@@ -81,6 +81,7 @@ type IntegrationTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
+	historyCorpus             *historyCorpusSuiteObserver
 	activities                *Activities
 	workflows                 *Workflows
 	worker                    worker.Worker
@@ -246,6 +247,7 @@ func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
 }
 
 func (ts *IntegrationTestSuite) TestBasic() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -643,6 +645,7 @@ func (ts *IntegrationTestSuite) TestPanicFailWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestPanicActivityWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var res []string
@@ -657,6 +660,7 @@ func (ts *IntegrationTestSuite) TestPanicActivityWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSDKNameAndVersionWritten() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const wfID = "test-sdk-name-and-version"
@@ -739,6 +743,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityNextRetryDelay() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -759,6 +764,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnError() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityNotRegisteredRetry() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected string
@@ -772,6 +778,7 @@ func (ts *IntegrationTestSuite) TestActivityNotRegisteredRetry() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnTimeoutStableError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -780,6 +787,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnTimeoutStableError() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOptionsChange() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -805,6 +813,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnStartToCloseTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnHBTimeout() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -814,6 +823,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnHBTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHB() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -931,6 +941,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndPersistentRpcDea
 }
 
 func (ts *IntegrationTestSuite) TestHeartbeatOnActivityFailure() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var heartbeatCounts int
@@ -1009,6 +1020,7 @@ func (ts *IntegrationTestSuite) TestActivityReset() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNew() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result int
@@ -1018,6 +1030,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNew() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowLocalVar() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1086,6 +1099,7 @@ func (ts *IntegrationTestSuite) TestWorkflowLocalVar() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewCarryOver() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -1130,6 +1144,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewOmitsUnsetSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewWithRetryPolicy() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const (
@@ -1163,6 +1178,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewWithRetryPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewWithWithChildWF() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const (
@@ -1185,6 +1201,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewWithWithChildWF() {
 }
 
 func (ts *IntegrationTestSuite) TestCancellation() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1201,6 +1218,7 @@ func (ts *IntegrationTestSuite) TestCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestCancellationWithOptions() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1271,6 +1289,7 @@ func (ts *IntegrationTestSuite) TestTerminationWithOptions() {
 }
 
 func (ts *IntegrationTestSuite) TestCascadingCancellation() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	workflowID := "test-cascading-cancellation-" + uuid.NewString()
@@ -1313,6 +1332,7 @@ func (ts *IntegrationTestSuite) TestCascadingCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestStackTraceQuery() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1329,6 +1349,7 @@ func (ts *IntegrationTestSuite) TestStackTraceQuery() {
 }
 
 func (ts *IntegrationTestSuite) TestConsistentQuery() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1365,6 +1386,7 @@ func (ts *IntegrationTestSuite) TestConsistentQuery() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1433,6 +1455,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflowWithStubbornGrpcError() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicateNoChildWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	specialstr := uuid.NewString()
@@ -1462,6 +1485,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicateNoChildWorkflo
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result string
@@ -1483,6 +1507,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly1() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result string
@@ -1504,6 +1529,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly1() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly2() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result string
@@ -1521,6 +1547,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly2() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result string
@@ -1538,6 +1565,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseIgnoreDuplicateWhileRunning() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1579,6 +1607,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseIgnoreDuplicateWhileRunning()
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDConflictPolicy() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1618,18 +1647,21 @@ func (ts *IntegrationTestSuite) TestWorkflowIDConflictPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_ShortLived() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithRetryPolicy, 0)
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_LongRunning() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithRetryPolicy, 4)
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_LongRunningWithCustomRetry() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithCustomRetryPolicy, 6)
@@ -1664,6 +1696,7 @@ func (ts *IntegrationTestSuite) testChildWFWithRetryPolicy(wfFunc any, iteration
 }
 
 func (ts *IntegrationTestSuite) TestChildWFRetryOnError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("test-childwf-retry-on-error", ts.workflows.ChildWorkflowRetryOnError, nil)
@@ -1672,6 +1705,7 @@ func (ts *IntegrationTestSuite) TestChildWFRetryOnError() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFRetryOnTimeout() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("test-childwf-retry-on-timeout", ts.workflows.ChildWorkflowRetryOnTimeout, nil)
@@ -1680,6 +1714,7 @@ func (ts *IntegrationTestSuite) TestChildWFRetryOnTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithMemoAndSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -1693,6 +1728,7 @@ func (ts *IntegrationTestSuite) TestChildWFWithMemoAndSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyTerminate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var childWorkflowID string
@@ -1710,6 +1746,7 @@ func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyTerminate() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyAbandon() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var childWorkflowID string
@@ -1744,6 +1781,7 @@ func (ts *IntegrationTestSuite) TestActivityCancelRepro() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelActivity() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -1753,6 +1791,7 @@ func (ts *IntegrationTestSuite) TestCancelActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimer() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -1762,6 +1801,7 @@ func (ts *IntegrationTestSuite) TestCancelTimer() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var wfResult string
@@ -1841,6 +1881,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithTimeoutCancelTimerOnCondition() {
 // before the timeout expires. This is the current default behavior.
 // TODO: Remove this test when SDKFlagCancelAwaitTimerOnCondition is enabled by default.
 func (ts *IntegrationTestSuite) TestAwaitWithTimeoutTimerNotCancelledByDefault() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1895,6 +1936,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithTimeoutTimerNotCancelledByDefault()
 }
 
 func (ts *IntegrationTestSuite) TestAwaitWithTimeoutConditionAlreadyTrue() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var result bool
@@ -1911,6 +1953,7 @@ func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity_Replay() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -2050,6 +2093,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowDuplicateGetExecutionStuck_Regr
 }
 
 func (ts *IntegrationTestSuite) TestCancelActivityImmediately() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -2059,6 +2103,7 @@ func (ts *IntegrationTestSuite) TestCancelActivityImmediately() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelMultipleCommandsOverMultipleTasks() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -2077,6 +2122,7 @@ func (ts *IntegrationTestSuite) TestCancelMultipleCommandsOverMultipleTasks() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityCtxPropagation() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected string
@@ -2086,6 +2132,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityCtxPropagation() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivities() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-local-activities", ts.workflows.WorkflowWithParallelLocalActivities, nil))
@@ -2129,18 +2176,21 @@ func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel_Repla
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetries() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries", ts.workflows.WorkflowWithLocalActivityRetries, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesDefaultRetryPolicy() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries-default-policy", ts.workflows.WorkflowWithLocalActivityRetriesAndDefaultRetryPolicy, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesPartialPolicy() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries-partial-policy", ts.workflows.WorkflowWithLocalActivityRetriesAndPartialRetryPolicy, nil))
@@ -2154,6 +2204,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelLongLocalActivityAndHear
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffects() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-side-effects", ts.workflows.WorkflowWithParallelSideEffects, nil))
@@ -2190,12 +2241,14 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffectsUsingReplay()
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelMutableSideEffects() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-mutable-side-effects", ts.workflows.WorkflowWithParallelMutableSideEffects, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -2211,6 +2264,7 @@ func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -2234,6 +2288,7 @@ func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowTypedSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -2308,6 +2363,7 @@ func (ts *IntegrationTestSuite) TestMutatingUpdateValidator() {
 }
 
 func (ts *IntegrationTestSuite) TestWaitForCancelWithDisconnectedContext() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2370,6 +2426,7 @@ func (ts *IntegrationTestSuite) TestInspectLocalActivityInfoLocalActivityWorkerO
 }
 
 func (ts *IntegrationTestSuite) TestUpdateInfo() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2406,6 +2463,7 @@ func (ts *IntegrationTestSuite) TestUpdateInfo() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateValidatorRejectedFirstWFT() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2431,6 +2489,7 @@ func (ts *IntegrationTestSuite) TestUpdateValidatorRejectedFirstWFT() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateValidatorRejected() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2456,6 +2515,7 @@ func (ts *IntegrationTestSuite) TestUpdateValidatorRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWorkflowCancelled() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2607,6 +2667,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithSemaphore() {
 }
 
 func (ts *IntegrationTestSuite) TestBasicSession() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 	})
@@ -2757,6 +2818,7 @@ func (ts *IntegrationTestSuite) TestSessionStateFailedWorkerFailed() {
 }
 
 func (ts *IntegrationTestSuite) TestAsyncActivityCompletion() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	workflowID := "test-async-activity-completion"
@@ -2812,6 +2874,7 @@ func (ts *IntegrationTestSuite) TestAsyncActivityCompletion() {
 }
 
 func (ts *IntegrationTestSuite) TestVersionLoopWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -2830,6 +2893,7 @@ func (ts *IntegrationTestSuite) TestVersionLoopWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestContextPropagator() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var propagatedValues []string
@@ -2850,6 +2914,7 @@ func (ts *IntegrationTestSuite) TestContextPropagator() {
 const CronWorkflowID = "test-cron"
 
 func (ts *IntegrationTestSuite) TestFailurePropagation() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected int
@@ -2884,6 +2949,7 @@ func (ts *IntegrationTestSuite) TestTimerCancellationConcurrentWithOtherCommandD
 }
 
 func (ts *IntegrationTestSuite) TestStartDelay() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const wfID = "test-start-delay"
@@ -2907,6 +2973,7 @@ func (ts *IntegrationTestSuite) TestStartDelay() {
 }
 
 func (ts *IntegrationTestSuite) TestStartDelaySignalWithStart() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const wfID = "test-start-delay-signal-with-start"
@@ -2967,6 +3034,7 @@ func (ts *IntegrationTestSuite) TestSignalWithStartIdConflictPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestResetWorkflowExecution() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var originalResult []string
@@ -5094,6 +5162,7 @@ func (ts *IntegrationTestSuite) TestSlotSuppliersWithSessionAndOneConcurrentMax(
 }
 
 func (ts *IntegrationTestSuite) TestTooFewParams() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var res ParamsValue
@@ -5104,6 +5173,7 @@ func (ts *IntegrationTestSuite) TestTooFewParams() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityOnlyWorker() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	// Start worker
@@ -5124,6 +5194,7 @@ func (ts *IntegrationTestSuite) TestActivityOnlyWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestReturnCancelError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5297,6 +5368,7 @@ func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeWithRecreat
 }
 
 func (ts *IntegrationTestSuite) TestUpdateBasic() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -5349,6 +5421,7 @@ func (ts *IntegrationTestSuite) TestUpdateBasic() {
 }
 
 func (ts *IntegrationTestSuite) TestLongUpdateWaitOnCompleted() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -5397,6 +5470,7 @@ func (ts *IntegrationTestSuite) TestUpdateAdmittedNoWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithNoHandlerRejected() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5422,6 +5496,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithNoHandlerRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithWrongHandleRejected() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5448,6 +5523,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithWrongHandleRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestWaitOnUpdate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5474,6 +5550,7 @@ func (ts *IntegrationTestSuite) TestWaitOnUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateHandlerRegisteredLate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5514,6 +5591,7 @@ func (ts *IntegrationTestSuite) TestUpdateHandlerRegisteredLate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSDKFlag() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5561,6 +5639,7 @@ func (ts *IntegrationTestSuite) TestUpdateSDKFlag() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateOrdering() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5596,10 +5675,12 @@ func (ts *IntegrationTestSuite) TestUpdateOrdering() {
 }
 
 func (ts *IntegrationTestSuite) TestMultipleUpdateOrderingCancel() {
+	ts.exportHistory()
 	ts.testUpdateOrderingCancel(true)
 }
 
 func (ts *IntegrationTestSuite) TestMultipleUpdateOrdering() {
+	ts.exportHistory()
 	ts.testUpdateOrderingCancel(false)
 }
 
@@ -5652,6 +5733,7 @@ func (ts *IntegrationTestSuite) testUpdateOrderingCancel(cancelWf bool) {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateAlwaysHandled() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5674,6 +5756,7 @@ func (ts *IntegrationTestSuite) TestUpdateAlwaysHandled() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateRejected() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5695,6 +5778,7 @@ func (ts *IntegrationTestSuite) TestUpdateRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateRejectedDuplicated() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5726,6 +5810,7 @@ func (ts *IntegrationTestSuite) TestUpdateRejectedDuplicated() {
 }
 
 func (ts *IntegrationTestSuite) TestSpeculativeUpdate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5783,6 +5868,7 @@ func (ts *IntegrationTestSuite) TestSpeculativeUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInGoroutine() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5804,6 +5890,7 @@ func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInGoroutine() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInHandler() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -5843,6 +5930,7 @@ func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInHandler() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithStartWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -6842,6 +6930,7 @@ func (ts *IntegrationTestSuite) TestClientGetNotFollowingRuns() {
 }
 
 func (ts *IntegrationTestSuite) TestMutableSideEffects() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -7786,6 +7875,7 @@ func (ts *IntegrationTestSuite) TestSchedulePause() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleTrigger() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
@@ -7835,6 +7925,7 @@ func (ts *IntegrationTestSuite) TestScheduleTrigger() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleBackfillCreate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -7879,6 +7970,7 @@ func (ts *IntegrationTestSuite) TestScheduleBackfillCreate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleBackfill() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -8688,6 +8780,7 @@ func (ts *IntegrationTestSuite) TestTaskQueuePriority() {
 }
 
 func (ts *IntegrationTestSuite) TestAwaitWithOptionsTimeout() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -9138,6 +9231,7 @@ func (ts *IntegrationTestSuite) getReportedOperationCount(metricName string, ope
 }
 
 func (ts *IntegrationTestSuite) TestSelectorNoBlock() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

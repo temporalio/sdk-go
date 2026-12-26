@@ -2,6 +2,8 @@ package test_test
 
 import (
 	"context"
+	"encoding/json"
+	"os/exec"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -52,15 +54,20 @@ func TestHistoryCorpusSuiteObserverDisabled(t *testing.T) {
 }
 
 func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
+	root := historyCorpusGit(t, "rev-parse", "--show-toplevel")
+	command := exec.Command("go", "run", "./internal/cmd/history-inventory", "-declarations")
+	command.Dir = root
+	output, err := command.Output()
+	require.NoError(t, err)
+	var declarations []struct{ ID string }
+	require.NoError(t, json.Unmarshal(output, &declarations))
+	require.NotEmpty(t, declarations)
 	methods := map[string]bool{}
-	for name, selected := range historyCorpusTests {
-		if selected {
-			methods[name] = true
-		}
-	}
-	for path := range historyCorpusSuiteTests {
-		parts := strings.Split(path, "/")
+	selectedIDs := map[string]bool{}
+	for _, declaration := range declarations {
+		parts := strings.Split(declaration.ID, "/")
 		methods[parts[1]] = true
+		selectedIDs[declaration.ID] = true
 	}
 	for runner, fixture := range map[string]interface{}{
 		"TestIntegrationSuite":     &IntegrationTestSuite{},
@@ -70,11 +77,50 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		for i := 0; i < typ.NumMethod(); i++ {
 			name := typ.Method(i).Name
 			if methods[name] {
-				_, selected := historyCorpusFactoryForTest(runner + "/" + name)
-				require.True(t, selected, "combined -run expression would also execute unselected %s/%s", runner, name)
+				require.True(t, selectedIDs[runner+"/"+name], "combined -run expression would also execute unselected %s/%s", runner, name)
 			}
 		}
 	}
+}
+
+func TestHistoryCorpusLocalDeclarationDisabled(t *testing.T) {
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", "")
+	fixture := &IntegrationTestSuite{}
+	fixture.SetT(t)
+	fixture.exportHistory(historyCorpusHeartbeatFactory)
+	_, declared := historyCorpusDeclarationFor(t)
+	require.False(t, declared)
+	options := client.Options{}
+	fixture.configureHistoryCorpus(&options)
+	require.Empty(t, options.ConnectionOptions.DialOptions)
+}
+
+func TestHistoryCorpusLocalDeclarationIdentityAndRecipe(t *testing.T) {
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", t.TempDir())
+	fixture := &IntegrationTestSuite{}
+	fixture.SetT(t)
+	fixture.exportHistory(historyCorpusHeartbeatFactory)
+	declaration, declared := historyCorpusDeclarationFor(t)
+	require.True(t, declared)
+	require.Same(t, t, declaration.owner)
+	require.Equal(t, historyCorpusHeartbeatFactory, declaration.recipe)
+	t.Run("nested-instance", func(child *testing.T) {
+		inherited, ok := historyCorpusDeclarationFor(child)
+		require.True(child, ok)
+		require.Same(child, t, inherited.owner)
+		require.Equal(child, historyCorpusHeartbeatFactory, inherited.recipe)
+	})
+}
+
+func TestHistoryCorpusUndeclaredFixtureHasNoActiveCapture(t *testing.T) {
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", t.TempDir())
+	fixture := &IntegrationTestSuite{}
+	fixture.SetT(t)
+	options := client.Options{}
+	fixture.configureHistoryCorpus(&options)
+	require.NotEmpty(t, options.ConnectionOptions.DialOptions, "fixture must install the dormant observer before a late declaration")
+	require.Nil(t, fixture.historyCorpus.active, "undeclared test must not capture starts")
+	fixture.stageHistoryCorpus()
 }
 
 func TestHistoryCorpusSuiteObserverDrainsBeforeStaging(t *testing.T) {

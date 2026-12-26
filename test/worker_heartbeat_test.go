@@ -90,6 +90,7 @@ func (ts *WorkerHeartbeatTestSuite) assertRecentTimestamp(timestamp *timestamppb
 // TestWorkerHeartbeat verifies that worker heartbeats are sent to the server
 // and can be queried via ListWorkers and DescribeWorker APIs
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatBasic() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	workerStartTime := time.Now()
 
 	worker.SetStickyWorkflowCacheSize(5)
@@ -521,6 +522,7 @@ func failingWorkflow(ctx workflow.Context) (string, error) {
 // TestWorkerHeartbeatWithActivityInFlight verifies that activity slots are tracked
 // correctly when activities are in flight
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWithActivityInFlight() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	blockingActivityStarted = make(chan struct{}, 10)
@@ -652,6 +654,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStickyCacheMiss() {
 // TestWorkerHeartbeatMultipleWorkers verifies that multiple workers can heartbeat
 // simultaneously and be tracked separately
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatMultipleWorkers() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	taskQueue1 := ts.taskQueueName + "-worker1"
@@ -709,6 +712,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatMultipleWorkers() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatFailureMetrics() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	// Reset call counter
@@ -796,6 +800,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskFailureMetric
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskProcessed() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	ts.worker = worker.New(ts.client, ts.taskQueueName, worker.Options{})

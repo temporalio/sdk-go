@@ -156,12 +156,3 @@ func TestHistoryCorpusWritePreservesPayloads(t *testing.T) {
 	var manifest historyCorpusManifest
 	require.NoError(t, json.Unmarshal(b, &manifest))
 }
-
-func TestHistoryCorpusOptInsHaveOriginalTestMethods(t *testing.T) {
-	suiteType := reflect.TypeOf(&IntegrationTestSuite{})
-	for name := range historyCorpusTests {
-		_, ok := suiteType.MethodByName(name)
-		require.True(t, ok, "history opt-in %s must name an existing original test method", name)
-	}
-	require.NotPanics(t, func() { newHistoryCorpusReplayer() })
-}

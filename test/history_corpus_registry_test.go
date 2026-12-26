@@ -61,26 +61,6 @@ func (r *historyCorpusRegistrationAdapter) RegisterActivityWithOptions(f interfa
 const historyCorpusIntegrationFactory = "go.temporal.io/sdk/test:newHistoryCorpusReplayer"
 const historyCorpusHeartbeatFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatHistoryReplayer"
 
-var historyCorpusSuiteTests = map[string]string{
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic":                 historyCorpusHeartbeatFactory,
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatWithActivityInFlight":  historyCorpusHeartbeatFactory,
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatMultipleWorkers":       historyCorpusHeartbeatFactory,
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatFailureMetrics":        historyCorpusHeartbeatFactory,
-	"TestWorkerHeartbeatSuite/TestWorkerHeartbeatWorkflowTaskProcessed": historyCorpusHeartbeatFactory,
-}
-
-func historyCorpusFactoryForTest(testID string) (string, bool) {
-	parts := strings.Split(testID, "/")
-	if len(parts) < 2 {
-		return "", false
-	}
-	if parts[0] == "TestIntegrationSuite" && historyCorpusTests[parts[1]] {
-		return historyCorpusIntegrationFactory, true
-	}
-	factory, ok := historyCorpusSuiteTests[strings.Join(parts[:2], "/")]
-	return factory, ok
-}
-
 func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {
 	switch name {
 	case historyCorpusIntegrationFactory:
@@ -143,8 +123,20 @@ func (o *historyCorpusSuiteObserver) begin(t *testing.T) {
 		t.Fatal("history observer still owns a previous test; overlapping suite execution is unsupported")
 	}
 	o.owner = t
-	if factory, ok := historyCorpusFactoryForTest(t.Name()); ok {
-		o.active = newHistoryCorpusBatch(t, o.currentTest, o.getClient, &o.options, factory)
+}
+
+func (o *historyCorpusSuiteObserver) activate(t *testing.T) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	declaration, ok := historyCorpusDeclarationFor(t)
+	if !ok {
+		return
+	}
+	if o.owner != declaration.owner {
+		t.Fatal("exportHistory must declare the owning suite test before starting workflows")
+	}
+	if o.active == nil {
+		o.active = newHistoryCorpusBatch(o.owner, o.currentTest, o.getClient, &o.options, declaration.recipe)
 	}
 }
 

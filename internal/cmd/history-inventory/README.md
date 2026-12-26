@@ -7,6 +7,18 @@ go run ./internal/cmd/history-inventory \
   -output .build/history-corpus/inventory/discovery.json
 ```
 
+For the exact maintained export selection, without running tests:
+
+```sh
+go run ./internal/cmd/history-inventory -declarations -revision HEAD
+```
+
+This parses first-statement `exportHistory` calls, their actual suite runners and
+default/explicit recipe constants. Omit `-revision` to inspect working edits.
+Late declarations and unresolved recipes/runners fail closed. The Python
+selection/sampling driver uses this committed-source output; no current central
+method-name list is maintained.
+
 The command independently enumerates tracked and nonignored Go sources in every
 `go.mod` boundary. It records each test declaration, its discoverable suite
 runner, source references, named `Run` scopes and literal table names, local and
