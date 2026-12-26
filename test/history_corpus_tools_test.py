@@ -27,6 +27,20 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "literal map"):
             TOOLS["parse_history_definitions"]("package test_test")
 
+    def test_shared_suite_selection(self):
+        definitions = TOOLS["parse_suite_definitions"](
+            'var historyCorpusSuiteTests = map[string]string{\n'
+            '"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic": historyCorpusHeartbeatFactory,\n}'
+        )
+        self.assertEqual(
+            "^(TestIntegrationSuite|TestWorkerHeartbeatSuite)$/^(TestBasic|TestWorkerHeartbeatBasic)$",
+            TOOLS["selection_regex"](["TestBasic"], definitions),
+        )
+
+    def test_unknown_shared_lifecycle_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "workflow unavailable"):
+            TOOLS["backport_heartbeat_capture"]("package test_test")
+
     def test_empty_selection_fails_instead_of_matching_every_test(self):
         with self.assertRaisesRegex(ValueError, "no explicit test opt-ins"):
             TOOLS["parse_history_definitions"](

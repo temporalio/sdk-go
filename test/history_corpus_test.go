@@ -137,8 +137,9 @@ var historyCorpusTests = map[string]bool{
 }
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
+	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
 	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
-		Interceptors: []interceptor.WorkerInterceptor{&historyCorpusActivityAliases{}},
+		Interceptors: []interceptor.WorkerInterceptor{aliases},
 		ContextPropagators: []workflow.ContextPropagator{
 			NewKeysPropagator([]string{testContextKey1}),
 			NewKeysPropagator([]string{testContextKey2}),
@@ -148,37 +149,10 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 		panic(err)
 	}
 	w := &Workflows{}
+	registrations := &historyCorpusRegistrationAdapter{Replayer: r, Aliases: aliases.Aliases}
+	w.register(registrations)
+	newActivities().register(registrations)
 	for _, f := range []interface{}{
-		w.Basic, w.ActivityRetryOnError, w.ContinueAsNew, w.SignalWorkflow,
-		w.ChildWorkflowSuccess, w.childForMemoAndSearchAttr,
-		w.CancelTimer, w.CancelTimerAfterActivity,
-		w.WorkflowWithParallelLocalActivities, w.WorkflowWithLocalActivityRetries,
-		w.WorkflowWithParallelSideEffects, w.WorkflowWithParallelMutableSideEffects,
-		w.VersionLoopWorkflow,
-		w.CallUnregisteredActivityRetry, w.RetryTimeoutStableErrorWorkflow,
-		w.ActivityRetryOptionsChange, w.ActivityRetryOnHBTimeout, w.LongRunningActivityWithHB,
-		w.ChildWorkflowWithRetryPolicy, w.childWithRetryPolicy, w.ChildWorkflowRetryOnError,
-		w.ChildWorkflowRetryOnTimeout, w.child, w.sleep,
-		w.CancelActivity, w.CancelChildWorkflow, w.CancelActivityImmediately,
-		w.CancelMultipleCommandsOverMultipleTasks, w.WorkflowWithLocalActivityCtxPropagation,
-		w.ContextPropagator, w.UpsertTypedSearchAttributesWorkflow,
-		w.ChildWorkflowSuccessWithTypedSearchAttributes, w.GetTypedSearchAttributes,
-		w.UpdateInfoWorkflow, w.UpdateWithValidatorWorkflow, w.UpdateCancelableWorkflow,
-		w.WorkflowWithLocalActivityRetriesAndDefaultRetryPolicy,
-		w.WorkflowWithLocalActivityRetriesAndPartialRetryPolicy,
-		w.MutableSideEffect, w.WaitSignalReturnParam, w.CronWorkflow,
-		w.PanickedActivity, w.ActivityHeartbeatWithRetry,
-		w.ContinueAsNewWithOptions, w.ContinueAsNewWithRetryPolicy, w.ContinueAsNewWithChildWF,
-		w.CascadingCancellation, w.timer, w.ConsistentQueryWorkflow, w.IDReusePolicy, w.IDConflictPolicy,
-		w.ChildWorkflowWithCustomRetryPolicy, w.childWithCustomRetryPolicy,
-		w.ChildWorkflowSuccessWithParentClosePolicyTerminate, w.ChildWorkflowSuccessWithParentClosePolicyAbandon,
-		w.WaitForCancelWithDisconnectedContextWorkflow, w.BasicSession, w.ActivityCompletionUsingID,
-		w.TooFewParams, w.ExecuteRemoteActivityToUpper, w.ReturnCancelError,
-		w.UpdateBasicWorkflow, w.WaitOnUpdate, w.UpdateHandlerRegisteredLate, w.UpdateOrdering,
-		w.UpdateSetHandlerOnly, w.UpdateRejectedWithOtherGoRoutine, w.WorkflowWithRejectableUpdate,
-		w.WorkflowWithUpdate, w.UpdateSettingHandlerInGoroutine, w.UpdateSettingHandlerInHandler,
-		w.UpdateEntityWorkflow,
-		w.SimplestWorkflow,
 		eventGroupsCommandsWorkflow, eventGroupsLocalActivityBackoffWorkflow, eventGroupsLocalActivityCancelWorkflow,
 		eventGroupsCancelWorkflow, eventGroupsChildWorkflow, eventGroupChild, eventGroupSleepChild,
 		eventGroupsExternalWorkflow, eventGroupsScopeWorkflow, eventGroupsUpdateWorkflow, eventGroupsCANWorkflow,
@@ -191,29 +165,34 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 	return r
 }
 
-type historyCorpusActivityAliases struct{ interceptor.InterceptorBase }
+type historyCorpusActivityAliases struct {
+	interceptor.InterceptorBase
+	Aliases map[string]string
+}
 
-func (*historyCorpusActivityAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
-	return &historyCorpusAliasInbound{interceptor.WorkflowInboundInterceptorBase{Next: next}}
+func (a *historyCorpusActivityAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
+	return &historyCorpusAliasInbound{WorkflowInboundInterceptorBase: interceptor.WorkflowInboundInterceptorBase{Next: next}, Aliases: a.Aliases}
 }
 
 type historyCorpusAliasInbound struct {
 	interceptor.WorkflowInboundInterceptorBase
+	Aliases map[string]string
 }
 
 func (in *historyCorpusAliasInbound) Init(next interceptor.WorkflowOutboundInterceptor) error {
-	return in.Next.Init(&historyCorpusAliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next: next}})
+	return in.Next.Init(&historyCorpusAliasOutbound{WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: next}, Aliases: in.Aliases})
 }
 
 type historyCorpusAliasOutbound struct {
 	interceptor.WorkflowOutboundInterceptorBase
+	Aliases map[string]string
 }
 
 func (out *historyCorpusAliasOutbound) ExecuteLocalActivity(ctx workflow.Context, activityType string, args ...interface{}) workflow.Future {
 	// WorkflowReplayer cannot register activity aliases like Activities.register does.
 	// Restore the same name resolution without executing or changing the activity/workflow.
-	if activityType == "failNTimes" {
-		activityType = "FailNTimes"
+	if alias, ok := out.Aliases[activityType]; ok {
+		activityType = alias
 	}
 	return out.Next.ExecuteLocalActivity(ctx, activityType, args...)
 }
@@ -261,7 +240,12 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 	if dir == "" || !historyCorpusTests[strings.TrimPrefix(ts.T().Name(), "TestIntegrationSuite/")] {
 		return
 	}
-	t := ts.T()
+	capture := newHistoryCorpusBatch(ts.T(), ts.T, func() client.Client { return ts.client }, options, historyCorpusIntegrationFactory)
+	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(capture))
+}
+
+func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClient func() client.Client, options *client.Options, replayFactory string) grpc.UnaryClientInterceptor {
+	dir := os.Getenv("TEMPORAL_TEST_HISTORY_DIR")
 	var source, factoryRevision, version string
 	// Archive sampling has no Git checkout. Its driver supplies verified provenance.
 	if value := os.Getenv("TEMPORAL_HISTORY_SOURCE_REVISION"); value != "" {
@@ -288,23 +272,30 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 	var mu sync.Mutex
 	var starts []historyCorpusExecution
 	schedules := map[string]*historyCorpusSchedule{}
-	options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions,
-		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			testID := ts.T().Name()
-			requested := time.Now()
-			err := invoke(ctx, method, req, reply, cc, opts...)
-			if err == nil {
-				executions := historyCorpusStarts(req, reply)
-				mu.Lock()
-				for _, execution := range executions {
-					execution.TestID = testID
-					starts = append(starts, execution)
-				}
-				historyCorpusObserveSchedule(schedules, req, reply, testID, requested)
-				mu.Unlock()
+	capture := func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if !historyCorpusObservedRequest(req) {
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		actual := currentTest()
+		if actual == nil || (actual.Name() != t.Name() && !strings.HasPrefix(actual.Name(), t.Name()+"/")) {
+			t.Errorf("history capture ownership uncertain for %s: current test is outside owning scope", t.Name())
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		testID := actual.Name()
+		requested := time.Now()
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			executions := historyCorpusStarts(req, reply)
+			mu.Lock()
+			for _, execution := range executions {
+				execution.TestID = testID
+				starts = append(starts, execution)
 			}
-			return err
-		}))
+			historyCorpusObserveSchedule(schedules, req, reply, testID, requested)
+			mu.Unlock()
+		}
+		return err
+	}
 
 	var staged []historyCorpusCase
 	// Registered before client cleanups so failures there suppress publication too.
@@ -340,7 +331,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 		scheduleReceipts := map[historyCorpusExecution]*historyCorpusScheduleReceipt{}
 		for _, record := range scheduleCopies {
 			executions, receipt, err := historyCorpusScheduleExecutions(ctx, record, func(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
-				return ts.client.WorkflowService().ListWorkflowExecutions(ctx, request)
+				return getClient().WorkflowService().ListWorkflowExecutions(ctx, request)
 			})
 			if err != nil {
 				t.Errorf("capture schedule for %s: %v", record.TestID, err)
@@ -360,7 +351,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 			}
 			seen[e] = true
 			h := &historypb.History{}
-			iter := ts.client.GetWorkflowHistory(ctx, e.WorkflowID, e.RunID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			iter := getClient().GetWorkflowHistory(ctx, e.WorkflowID, e.RunID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			for iter.HasNext() {
 				event, err := iter.Next()
 				if err != nil {
@@ -383,7 +374,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 			sum := sha256.Sum256(data)
 			m := historyCorpusManifest{
 				SchemaVersion: 1, SDKVersion: version, SourceRevision: source, ReplayFactoryRevision: factoryRevision,
-				TestID: e.TestID, ReplayFactory: "go.temporal.io/sdk/test:newHistoryCorpusReplayer",
+				TestID: e.TestID, ReplayFactory: replayFactory,
 				Environment: "local", Namespace: e.Namespace, WorkflowID: e.WorkflowID, RunID: e.RunID,
 				Closed: closed, WorkflowType: h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName(),
 				HistorySHA256: hex.EncodeToString(sum[:]),
@@ -392,12 +383,17 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 			staged = append(staged, historyCorpusCase{m, data})
 		}
 	})
+	return capture
 }
 
 var historyCorpusStages sync.Map
 
 func (ts *IntegrationTestSuite) stageHistoryCorpus() {
-	if stage, ok := historyCorpusStages.LoadAndDelete(ts.T()); ok {
+	stageHistoryCorpus(ts.T())
+}
+
+func stageHistoryCorpus(t *testing.T) {
+	if stage, ok := historyCorpusStages.LoadAndDelete(t); ok {
 		stage.(func())()
 	}
 }
@@ -562,7 +558,7 @@ func TestHistoryCorpusReplay(t *testing.T) {
 			if factory == "" {
 				factory = source
 			}
-			if m.SchemaVersion != 1 || m.Environment != "local" || m.ReplayFactory != "go.temporal.io/sdk/test:newHistoryCorpusReplayer" || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
+			if m.SchemaVersion != 1 || m.Environment != "local" || (m.ReplayFactory != historyCorpusIntegrationFactory && m.ReplayFactory != historyCorpusHeartbeatFactory) || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
 				t.Fatalf("unsupported case or wrong committed sources: %+v; compiled source revision %s", m, source)
 			}
 			data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "history.json"))
@@ -581,7 +577,11 @@ func TestHistoryCorpusReplay(t *testing.T) {
 			if !completed {
 				t.Skip("no completed workflow task")
 			}
-			if err := newHistoryCorpusReplayer().ReplayWorkflowHistoryWithOptions(ilog.NewDefaultLogger(), h, worker.ReplayWorkflowHistoryOptions{
+			replayer, ok := historyCorpusFactory(m.ReplayFactory)
+			if !ok {
+				t.Fatalf("unknown replay factory %q", m.ReplayFactory)
+			}
+			if err := replayer.ReplayWorkflowHistoryWithOptions(ilog.NewDefaultLogger(), h, worker.ReplayWorkflowHistoryOptions{
 				OriginalExecution: workflow.Execution{ID: m.WorkflowID, RunID: m.RunID},
 			}); err != nil {
 				t.Fatalf("%s %s/%s: %v", m.TestID, m.WorkflowID, m.RunID, err)

@@ -58,7 +58,9 @@ func TestHistoryCorpusActivityAliasMatchesWorkerRegistration(t *testing.T) {
 	require.Equal(t, "FailNTimes", registeredName)
 
 	next := &historyCorpusCommandRecorder{}
-	out := &historyCorpusAliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next: next}}
+	adapter := &historyCorpusRegistrationAdapter{Aliases: map[string]string{}}
+	a.register(adapter)
+	out := &historyCorpusAliasOutbound{WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: next}, Aliases: adapter.Aliases}
 	input := &struct{ Value int }{42}
 	out.ExecuteLocalActivity(nil, "failNTimes", input, 2)
 	require.Equal(t, registeredName, next.activityType)

@@ -31,8 +31,45 @@ def parse_history_definitions(source):
     return definitions
 
 
-def selection_regex(definitions):
-    return "TestIntegrationSuite/^(" + "|".join(definitions) + ")$"
+def parse_suite_definitions(source):
+    opt_ins = re.search(r"var historyCorpusSuiteTests = map\[string\]string\{(.*?)\n\}", source, re.S)
+    if opt_ins is None:
+        raise ValueError("Committed registry has no historyCorpusSuiteTests literal map")
+    return sorted(set(re.findall(r'"(Test\w+/Test\w+)":', opt_ins.group(1))))
+
+
+def selection_regex(definitions, suite_definitions=()):
+    if not suite_definitions:
+        return "TestIntegrationSuite/^(" + "|".join(definitions) + ")$"
+    suites = {"TestIntegrationSuite"}
+    methods = set(definitions)
+    for definition in suite_definitions:
+        suite, method = definition.split("/")
+        suites.add(suite)
+        methods.add(method)
+    return "^(" + "|".join(sorted(suites)) + ")$/^(" + "|".join(sorted(methods)) + ")$"
+
+
+def backport_heartbeat_capture(text):
+    if "newHistoryCorpusSuiteObserver" in text:
+        return text
+    edits = [
+        ("\tConfigAndClientSuiteBase\n", "\tConfigAndClientSuiteBase\n\thistoryCorpus *historyCorpusSuiteObserver\n"),
+        ('\t\toptions.Identity = "WorkerHeartbeatTest"\n',
+         '\t\toptions.Identity = "WorkerHeartbeatTest"\n'
+         '\t\tts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })\n'),
+        ('\tts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()\n',
+         '\tts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()\n\tts.historyCorpus.begin(ts.T())\n'),
+        ("func (ts *WorkerHeartbeatTestSuite) TearDownTest() {\n",
+         "func (ts *WorkerHeartbeatTestSuite) TearDownTest() {\n\tdefer ts.historyCorpus.finish(ts.T())\n"),
+    ]
+    if "func workflowWithBlockingActivity(" not in text:
+        raise ValueError("Original WorkerHeartbeat workflow unavailable; historical factory requires review")
+    for before, after in edits:
+        if text.count(before) != 1:
+            raise ValueError(f"Unknown WorkerHeartbeat lifecycle; capture backport requires review: {before!r}")
+        text = text.replace(before, after, 1)
+    return text
 
 
 def run(args, cwd, env, log):
@@ -57,9 +94,12 @@ def prepare(revision, factory):
     # Capture plumbing only; workflow/test bodies remain the producing release's originals.
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
-    schedule_path = "test/history_corpus_schedule_test.go"
-    if git("ls-tree", "--name-only", factory, "--", schedule_path):
-        (dest / schedule_path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{schedule_path}"]))
+    for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go"]:
+        if git("ls-tree", "--name-only", factory, "--", path):
+            (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
+    heartbeat = dest / "test/worker_heartbeat_test.go"
+    if (dest / "test/history_corpus_registry_test.go").exists():
+        heartbeat.write_text(backport_heartbeat_capture(heartbeat.read_text()))
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
     if "ts.configureHistoryCorpus(options)" not in text:
@@ -108,17 +148,21 @@ def main():
     factory = git("rev-parse", "HEAD")
     try:
         definitions = parse_history_definitions(git("show", f"{factory}:test/history_corpus_test.go"))
+        suite_definitions = []
+        registry_path = "test/history_corpus_registry_test.go"
+        if git("ls-tree", "--name-only", factory, "--", registry_path):
+            suite_definitions = parse_suite_definitions(git("show", f"{factory}:{registry_path}"))
     except ValueError as error:
         parser.error(str(error))
     if args.command == "selection":
-        print(selection_regex(definitions))
+        print(selection_regex(definitions, suite_definitions))
         return
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.release):
         raise SystemExit("sample requires an exact released vMAJOR.MINOR.PATCH tag")
     if git("status", "--porcelain", "--untracked-files=normal", "--", "test"):
         raise SystemExit("Commit tests and corpus tooling before sampling")
     if args.run is None:
-        args.run = selection_regex(definitions)
+        args.run = selection_regex(definitions, suite_definitions)
     source, dest, archive_sum = prepare(args.release, factory)
     cases = STAGE / "cases" / factory / args.release
     logs = STAGE / "logs" / factory / args.release
@@ -132,7 +176,8 @@ def main():
              "sdk_under_test_revision": git("rev-parse", "HEAD"),
              "sdk_under_test_status": git("status", "--porcelain", "--untracked-files=normal"),
              "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
-             "run": args.run, "opted_in_definitions": definitions, "phases": {}}
+             "run": args.run, "opted_in_definitions": definitions,
+             "opted_in_suite_definitions": suite_definitions, "phases": {}}
     STAGE.mkdir(parents=True, exist_ok=True)
     report = STAGE / f"{args.release}-{factory}-experiment.json"
 
@@ -156,7 +201,7 @@ def main():
                 shutil.copytree(test_logs, logs / f"{name}-test-logs", dirs_exist_ok=True)
             manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
             notes["coverage"] = {
-                "test_definitions_with_histories": len({m["test_id"].split("/")[1] for m in manifests}),
+                "test_definitions_with_histories": len({"/".join(m["test_id"].split("/")[:2]) for m in manifests}),
                 "test_instances_with_histories": len({m["test_id"] for m in manifests}),
                 "histories": len(manifests),
                 "histories_by_test": dict(sorted(Counter(m["test_id"] for m in manifests).items())),

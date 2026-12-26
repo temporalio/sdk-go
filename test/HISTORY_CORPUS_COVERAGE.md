@@ -3,8 +3,9 @@
 An opt-in is a configuration declaration, not evidence of a recording or replay
 pass. Count these separately:
 
-- **Opted in:** an original test method is in `historyCorpusTests` and the named
-  factory registers its original workflows.
+- **Opted in:** an original test method is in `historyCorpusTests` or the
+  suite-scoped `historyCorpusSuiteTests` registry and the named factory registers
+  its original workflows.
 - **Current validated:** a history recorded from committed current sources
   passed replay on the current SDK.
 - **Release validated:** a history recorded using a released SDK and its original
@@ -26,7 +27,14 @@ files. The 103 explicit opt-ins comprise:
 | `event_groups_test.go` | 20 | 16 | Commands, local activity backoff/cancel, child/external operations, scope/nesting/re-entry/concurrency, aggregation, implicit update groups, labels and continue-as-new |
 | Other files extending `IntegrationTestSuite` | 23 | 0 | Separate fixture/configuration audit still needed |
 
-The map is the source of truth for selection. Factories register named original
+In addition, `WorkerHeartbeatTestSuite.TestWorkerHeartbeatBasic` has an explicit
+suite-client owner and separate default-converter factory. Its body registers
+`workflowWithBlockingActivity`/`blockingActivity`; it changes poller/caching and
+heartbeat settings, not workflow conversion or interceptors. The Nexus service
+registered for worker-heartbeat metrics does not supply this workflow's commands.
+Other heartbeat methods are not implicitly covered by that fixture review.
+
+The maps are the source of truth for selection. Factories register named original
 implementations, including helpers used by children/successors; opting in never
 rewrites a test body or reconstructs a missing workflow.
 

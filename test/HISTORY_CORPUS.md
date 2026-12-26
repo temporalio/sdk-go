@@ -20,7 +20,7 @@ TEMPORAL_REPLAY_HISTORY_DIR="$ROOT/.build/history-corpus/cases/current-full" \
   go run . integration-test -run '^TestHistoryCorpusReplay$'
 ```
 
-`selection` and released sampling use the same committed opt-in map. This command
+`selection` and released sampling use the same committed opt-in maps. This command
 does not silently narrow to a smoke set or run all unopted suite methods. Both
 capture and replay must be checked: a successful normal capture does not imply a
 successful producing replay. Keep any replay command's nonzero result and exact
@@ -42,8 +42,11 @@ Configure converters, workflow aliases, interceptors and context propagators in
 the factory when the workflow requires them. Tests changing implementations or
 depending on mutable process globals need a separate reproducible factory before
 opting in. The current selection uses default payload conversion and no external
-storage. Its replay interceptor restores the original worker's `FailNTimes`
-local-activity alias, since the public replayer cannot register activity aliases.
+storage. The original `Workflows.register` and `Activities.register` routines
+populate a replay registration adapter, preserving workflow registration options
+and deriving local-activity aliases from the original activity registrations.
+Activity implementations/options are retained, but never executed during replay;
+struct prefixes are not mistaken for function aliases.
 The factory preserves the suite's original two context propagators. Explicit
 opt-ins cover activity retries/timeouts, cancellation, child workflows, local
 activities, context propagation, side effects/version markers, typed search
@@ -66,9 +69,19 @@ attribution. The bounded RecentActions window is never treated as a complete
 backfill listing. Per-case manifests include the schedule reconciliation receipt.
 Metadata-only schedule creation is not opted in.
 
-Other clients created directly by tests and broader suite
-setup are not observed. These are
-coverage exclusions, not inferred starts.
+`history_corpus_registry_test.go` separately opts in
+`TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic`, using its original named
+workflow and default conversion without the integration suite's propagators.
+Its suite-scoped client observer exists only during capture. Explicit per-test
+begin/finish hooks bind ownership, retain nested test identities, and drain
+observed start RPCs before staging. Overlapping or changed ownership fails
+capture instead of transferring executions to another test. Heartbeat timing,
+worker identity, poller limits and the original test/workflow bodies are unchanged.
+
+Other clients created directly by tests and unregistered suite setup remain
+unaccounted for until their fixture ownership and replay configuration are
+reviewed. Their absence from capture is not an approved exclusion or proof of
+non-producing behavior.
 
 Executions without a completed workflow task are logged and omitted. Open
 prefixes are retained without waiting for background executions. Only passing,

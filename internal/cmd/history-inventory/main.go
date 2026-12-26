@@ -265,6 +265,8 @@ func run(root, output string) error {
 	embeds := map[string][]string{}
 	runners := map[string]string{}
 	opted := map[string]bool{}
+	suiteOpted := map[string]string{}
+	constants := map[string]string{}
 	imports := map[string]map[string]string{}
 	importPackages := map[string]string{}
 	for _, path := range paths {
@@ -314,15 +316,36 @@ func run(root, output string) error {
 							}
 						}
 					}
-					if value, ok := spec.(*ast.ValueSpec); ok && path == "test/history_corpus_test.go" {
+					if value, ok := spec.(*ast.ValueSpec); ok {
+						if gen.Tok == token.CONST {
+							for i, name := range value.Names {
+								if i < len(value.Values) {
+									if literal, ok := value.Values[i].(*ast.BasicLit); ok && literal.Kind == token.STRING {
+										constants[pkg+":"+name.Name], _ = strconv.Unquote(literal.Value)
+									}
+								}
+							}
+						}
 						for i, name := range value.Names {
-							if name.Name == "historyCorpusTests" && i < len(value.Values) {
+							if path == "test/history_corpus_test.go" && name.Name == "historyCorpusTests" && i < len(value.Values) {
 								if lit, ok := value.Values[i].(*ast.CompositeLit); ok {
 									for _, elt := range lit.Elts {
 										if kv, ok := elt.(*ast.KeyValueExpr); ok && text(fset, kv.Value) == "true" {
 											if key, ok := kv.Key.(*ast.BasicLit); ok {
 												name, _ := strconv.Unquote(key.Value)
 												opted[name] = true
+											}
+										}
+									}
+								}
+							}
+							if path == "test/history_corpus_registry_test.go" && name.Name == "historyCorpusSuiteTests" && i < len(value.Values) {
+								if lit, ok := value.Values[i].(*ast.CompositeLit); ok {
+									for _, elt := range lit.Elts {
+										if kv, ok := elt.(*ast.KeyValueExpr); ok {
+											if key, ok := kv.Key.(*ast.BasicLit); ok {
+												path, _ := strconv.Unquote(key.Value)
+												suiteOpted[path] = pkg + ":" + text(fset, kv.Value)
 											}
 										}
 									}
@@ -547,6 +570,15 @@ func run(root, output string) error {
 			t.Disposition = "export-opt-in"
 			t.Factory = "go.temporal.io/sdk/test:newHistoryCorpusReplayer"
 			t.Reason = fmt.Sprintf("%s:%d %s is explicitly selected by the committed Go factory map; runtime evidence must be joined by source revision/test ID", f.File, f.Line, f.name)
+		}
+		if factory, ok := suiteOpted[t.Runner+"/"+f.name]; ok && dir == "test" {
+			t.Disposition = "export-opt-in"
+			t.Factory = constants[factory]
+			t.Reason = fmt.Sprintf("%s:%d %s has an explicit suite observer/factory registry entry; capture and replay receipts remain separate evidence", f.File, f.Line, f.name)
+			if t.Factory == "" {
+				t.Disposition = "unresolved-factory-registration"
+				t.Reason += "; factory constant could not be resolved"
+			}
 		}
 		if strings.Contains("/"+f.File, "/testdata/") || strings.Contains("/"+f.File, "/vendor/") {
 			t.Disposition = "non-runnable-fixture"

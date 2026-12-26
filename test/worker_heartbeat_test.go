@@ -34,7 +34,8 @@ type WorkerHeartbeatTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	worker worker.Worker
+	worker        worker.Worker
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestWorkerHeartbeatSuite(t *testing.T) {
@@ -51,6 +52,7 @@ func (ts *WorkerHeartbeatTestSuite) SetupSuite() {
 		options.ConnectionOptions.GetSystemInfoTimeout = ctxTimeout
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "WorkerHeartbeatTest"
+		ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })
 	})
 	ts.NoError(err)
 }
@@ -66,6 +68,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownSuite() {
 func (ts *WorkerHeartbeatTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
 }
 
 func (ts *WorkerHeartbeatTestSuite) TearDownTest() {
@@ -74,6 +77,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownTest() {
 		ts.worker = nil
 	}
 	worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)
+	ts.historyCorpus.finish(ts.T())
 }
 
 // assertRecentTimestamp asserts the timestamp is within maxAge of now
