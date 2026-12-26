@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -12,9 +13,65 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/interceptor"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
+
+type historyCorpusAliasRegistrations struct {
+	worker.Worker
+	aliases map[uintptr]string
+}
+
+func (*historyCorpusAliasRegistrations) RegisterActivity(interface{}) {}
+
+func (r *historyCorpusAliasRegistrations) RegisterActivityWithOptions(f interface{}, options activity.RegisterOptions) {
+	if reflect.TypeOf(f).Kind() == reflect.Func {
+		r.aliases[reflect.ValueOf(f).Pointer()] = options.Name
+	}
+}
+
+type historyCorpusCommandRecorder struct {
+	interceptor.WorkflowOutboundInterceptorBase
+	activityType string
+	args         []interface{}
+}
+
+func (r *historyCorpusCommandRecorder) ExecuteLocalActivity(_ workflow.Context, activityType string, args ...interface{}) workflow.Future {
+	r.activityType, r.args = activityType, args
+	return nil
+}
+
+func (r *historyCorpusCommandRecorder) ExecuteActivity(_ workflow.Context, activityType string, args ...interface{}) workflow.Future {
+	r.activityType, r.args = activityType, args
+	return nil
+}
+
+func TestHistoryCorpusActivityAliasMatchesWorkerRegistration(t *testing.T) {
+	registrations := &historyCorpusAliasRegistrations{aliases: map[uintptr]string{}}
+	a := newActivities()
+	a.register(registrations)
+	registeredName := registrations.aliases[reflect.ValueOf(a.failNTimes).Pointer()]
+	require.Equal(t, "FailNTimes", registeredName)
+
+	next := &historyCorpusCommandRecorder{}
+	out := &historyCorpusAliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next: next}}
+	input := &struct{ Value int }{42}
+	out.ExecuteLocalActivity(nil, "failNTimes", input, 2)
+	require.Equal(t, registeredName, next.activityType)
+	require.Same(t, input, next.args[0])
+	require.Equal(t, 2, next.args[1])
+
+	out.ExecuteLocalActivity(nil, "otherLocalActivity", input)
+	require.Equal(t, "otherLocalActivity", next.activityType)
+	require.Same(t, input, next.args[0])
+	out.ExecuteActivity(nil, "failNTimes", input)
+	require.Equal(t, "failNTimes", next.activityType, "normal activities are not changed")
+	require.Same(t, input, next.args[0])
+}
 
 func TestHistoryCorpusStarts(t *testing.T) {
 	start := &workflowservice.StartWorkflowExecutionRequest{Namespace: "ns", WorkflowId: "wf"}

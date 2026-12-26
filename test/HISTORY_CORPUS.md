@@ -10,7 +10,7 @@ payload stores, and secrets are not supported.
 Commit the test sources and factory first. From `internal/cmd/build`:
 
 ```sh
-TEMPORAL_TEST_HISTORY_DIR="$PWD/../../../build/history-corpus/cases/current" \
+TEMPORAL_TEST_HISTORY_DIR="$PWD/../../../.build/history-corpus/cases/current" \
   go run . integration-test -dev-server \
   -run 'TestIntegrationSuite/^(TestBasic|TestContinueAsNew|TestSignalWorkflow)$'
 ```
@@ -51,7 +51,7 @@ current equivalents. For cases produced from the current committed sources:
 
 ```sh
 cd internal/cmd/build
-TEMPORAL_REPLAY_HISTORY_DIR="$PWD/../../../build/history-corpus/cases/current" \
+TEMPORAL_REPLAY_HISTORY_DIR="$PWD/../../../.build/history-corpus/cases/current" \
   go run . integration-test -run '^TestHistoryCorpusReplay$'
 ```
 
@@ -73,7 +73,7 @@ python3 test/history-corpus.py sample v1.39.0 --dev-server
 ```
 
 The driver extracts plain source archives under ignored
-`build/history-corpus/internal/sources` (the `internal` subtree also excludes
+`.build/history-corpus/internal/sources` (the `internal` subtree also excludes
 archived public packages from the repository's documentation-link scanner),
 backports only client capture/teardown hooks and the compatible factory, and runs
 the canonical build tool from that release. The archive contains the release's
@@ -82,6 +82,10 @@ replays on that SDK, then replaces only the SDK module in the original test modu
 to replay with the current SDK. SDK module identity, command logs, archive checksum
 and phase outcomes are staged alongside the cases. It never copies current
 workflow implementations into old releases.
+Only after both replay phases pass are cases copied into
+`.build/history-corpus/validated/<factory-revision>/<release>`. The `cases` tree
+contains fresh experimental recordings, including failures, and is not an import
+or publication source.
 
 If compilation requires rewriting/slicing original workflows or substantial
 harness changes, stop and obtain a decision rather than interpreting those
@@ -94,8 +98,8 @@ Validate fresh variants on producing and current SDKs before central import.
 The driver can emit a conservative publication plan:
 
 ```sh
-python3 test/history-corpus.py publication-plan build/history-corpus/cases \
-  --output build/history-corpus/publication-plan.json
+python3 test/history-corpus.py publication-plan .build/history-corpus/validated \
+  --output .build/history-corpus/publication-plan.json
 ```
 
 This is a separate, non-mutating post-validation step. All cases are currently

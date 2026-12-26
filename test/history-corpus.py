@@ -8,12 +8,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STAGE = ROOT / "build/history-corpus"
+STAGE = ROOT / ".build/history-corpus"
 
 
 def git(*args):
@@ -96,6 +97,8 @@ def main():
     env.pop("TEMPORAL_REPLAY_HISTORY_DIR", None)
     notes = {"release": args.release, "source_revision": source, "factory_revision": factory,
              "archive_sha256": archive_sum, "sdk_under_test": str(ROOT),
+             "sdk_under_test_revision": git("rev-parse", "HEAD"),
+             "sdk_under_test_status": git("status", "--porcelain", "--untracked-files=normal"),
              "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
              "run": args.run, "phases": {}}
     STAGE.mkdir(parents=True, exist_ok=True)
@@ -138,7 +141,11 @@ def main():
     current_version = re.search(r'SDKVersion = "([^"]+)"', (ROOT / "internal/version.go").read_text()).group(1)
     phase("current-replay", ["go", "run", ".", "integration-test", "-run", "^TestHistoryCorpusReplay$"],
           build, {"TEMPORAL_REPLAY_HISTORY_DIR": str(cases), "GOFLAGS": "-mod=mod",
-                  "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": current_version})
+                  "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": current_version,
+                  "GOTOOLCHAIN": "go" + notes["go_version"].split()[2].removeprefix("go")})
+    validated = STAGE / "validated" / factory / args.release
+    shutil.copytree(cases, validated)
+    notes["validated_cases"] = str(validated)
     report.write_text(json.dumps(notes, indent=2) + "\n")
     print(json.dumps(notes, indent=2))
 
