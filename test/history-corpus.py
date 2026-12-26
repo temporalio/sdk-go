@@ -21,6 +21,20 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
 
 
+def parse_history_definitions(source):
+    opt_ins = re.search(r"var historyCorpusTests = map\[string\]bool\{(.*?)\n\}", source, re.S)
+    if opt_ins is None:
+        raise ValueError("Committed factory has no historyCorpusTests literal map")
+    definitions = sorted(set(re.findall(r'"(Test\w+)":\s*true', opt_ins.group(1))))
+    if not definitions:
+        raise ValueError("Committed factory has no explicit test opt-ins")
+    return definitions
+
+
+def selection_regex(definitions):
+    return "TestIntegrationSuite/^(" + "|".join(definitions) + ")$"
+
+
 def run(args, cwd, env, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
@@ -70,6 +84,7 @@ def prepare(revision, factory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("selection", help="Print the Go -run expression for every committed explicit opt-in")
     sample = sub.add_parser("sample", help="Capture and replay one original release on its SDK, then on this SDK")
     sample.add_argument("release")
     sample.add_argument("--run", help="Override the default selection of every explicit test opt-in")
@@ -87,18 +102,20 @@ def main():
                       for p in cases],
         }, indent=2) + "\n")
         return
+    factory = git("rev-parse", "HEAD")
+    try:
+        definitions = parse_history_definitions(git("show", f"{factory}:test/history_corpus_test.go"))
+    except ValueError as error:
+        parser.error(str(error))
+    if args.command == "selection":
+        print(selection_regex(definitions))
+        return
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.release):
         raise SystemExit("sample requires an exact released vMAJOR.MINOR.PATCH tag")
     if git("status", "--porcelain", "--untracked-files=normal", "--", "test"):
         raise SystemExit("Commit tests and corpus tooling before sampling")
-    factory = git("rev-parse", "HEAD")
-    plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"], text=True)
-    opt_ins = re.search(r"var historyCorpusTests = map\[string\]bool\{(.*?)\n\}", plumbing, re.S).group(1)
-    definitions = sorted(re.findall(r'"(Test\w+)":\s*true', opt_ins))
-    if not definitions:
-        raise SystemExit("Committed factory has no explicit test opt-ins")
     if args.run is None:
-        args.run = "TestIntegrationSuite/^(" + "|".join(definitions) + ")$"
+        args.run = selection_regex(definitions)
     source, dest, archive_sum = prepare(args.release, factory)
     cases = STAGE / "cases" / factory / args.release
     logs = STAGE / "logs" / factory / args.release

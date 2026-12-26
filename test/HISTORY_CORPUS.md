@@ -7,7 +7,27 @@ payload stores, and secrets are not supported.
 
 ## Capture
 
-Commit the test sources and factory first. From `internal/cmd/build`:
+Commit the test sources and factory first. To capture the **entire checked-in
+selection**, run from the repository root:
+
+```sh
+ROOT="$(git rev-parse --show-toplevel)"
+RUN="$(python3 "$ROOT/test/history-corpus.py" selection)"
+cd "$ROOT/internal/cmd/build"
+TEMPORAL_TEST_HISTORY_DIR="$ROOT/.build/history-corpus/cases/current-full" \
+  go run . integration-test -dev-server -run "$RUN"
+TEMPORAL_REPLAY_HISTORY_DIR="$ROOT/.build/history-corpus/cases/current-full" \
+  go run . integration-test -run '^TestHistoryCorpusReplay$'
+```
+
+`selection` and released sampling use the same committed opt-in map. This command
+does not silently narrow to a smoke set or run all unopted suite methods. Both
+capture and replay must be checked: a successful normal capture does not imply a
+successful producing replay. Keep any replay command's nonzero result and exact
+per-case failures visible; do not turn a reviewed historical limitation into an
+automatic fresh-history whitelist.
+
+To capture a deliberately focused subset instead, from `internal/cmd/build`:
 
 ```sh
 TEMPORAL_TEST_HISTORY_DIR="$PWD/../../../.build/history-corpus/cases/current" \
