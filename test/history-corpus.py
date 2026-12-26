@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Reconstruct committed Go integration sources for local corpus experiments."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGE = ROOT / "build/history-corpus"
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(ROOT), *args], text=True).strip()
+
+
+def run(args, cwd, env, log):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
+    with log.open("w") as output:
+        result = subprocess.run(args, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise SystemExit(f"Command failed ({result.returncode}); inspect {log}. Do not rewrite original workflows to make compilation pass.")
+
+
+def prepare(revision, factory):
+    source = git("rev-parse", f"{revision}^{{commit}}")
+    dest = STAGE / "sources" / source
+    if dest.exists():
+        raise SystemExit(f"Archive already exists: {dest}; use its recorded commands or choose a fresh staging directory")
+    dest.mkdir(parents=True)
+    archive = dest / "source.tar"
+    subprocess.run(["git", "-C", str(ROOT), "archive", "--format=tar", f"--output={archive}", source], check=True)
+    with tarfile.open(archive) as entries:
+        entries.extractall(dest, filter="data")
+    # Capture plumbing only; workflow/test bodies remain the producing release's originals.
+    plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
+    (dest / "test/history_corpus_test.go").write_bytes(plumbing)
+    integration = dest / "test/integration_test.go"
+    text = integration.read_text()
+    if "ts.configureHistoryCorpus(options)" not in text:
+        opening = "\tts.client, err = client.Dial(client.Options{"
+        if text.count(opening) != 1:
+            raise SystemExit("Unknown client setup; capture backport needs review")
+        start = text.index(opening)
+        end = text.index("\n\t})", start)
+        text = (text[:start] + text[start:end].replace(opening, "\tcorpusOptions := client.Options{", 1)
+                + "\n\t}\n\tts.configureHistoryCorpus(&corpusOptions)\n\tts.client, err = client.Dial(corpusOptions)"
+                + text[end + len("\n\t})"):])
+        teardown = "func (ts *IntegrationTestSuite) TearDownTest() {\n"
+        if text.count(teardown) != 1:
+            raise SystemExit("Unknown teardown; capture backport needs review")
+        text = text.replace(teardown, teardown + "\tts.stageHistoryCorpus()\n", 1)
+        integration.write_text(text)
+    subprocess.run(["gofmt", "-w", str(integration), str(dest / "test/history_corpus_test.go")], check=True)
+    return source, dest, hashlib.sha256(archive.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sample = sub.add_parser("sample", help="Capture and replay one original release on its SDK, then on this SDK")
+    sample.add_argument("release")
+    sample.add_argument("--run", default="TestIntegrationSuite/^(TestBasic|TestActivityRetryOnError|TestContinueAsNew|TestCancellation|TestSignalWorkflow|TestChildWFWithMemoAndSearchAttributes|TestCancelTimer|TestCancelTimerAfterActivity|TestWorkflowWithParallelLocalActivities|TestWorkflowWithLocalActivityRetries|TestWorkflowWithParallelSideEffects|TestWorkflowWithParallelMutableSideEffects|TestVersionLoopWorkflow)$")
+    sample.add_argument("--dev-server", action="store_true", help="Start the canonical real CLI dev server")
+    plan = sub.add_parser("publication-plan", help="Conservative post-validation plan; never modifies cases")
+    plan.add_argument("corpus", type=Path)
+    plan.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.command == "publication-plan":
+        cases = sorted(args.corpus.rglob("manifest.json"))
+        args.output.write_text(json.dumps({
+            "schema_version": 1,
+            "cases": [{"manifest": str(p), "decision": "keep", "unresolved_reason":
+                       "Go workflow/configuration dependency equivalence has not been proven; no structural deduplication applied"}
+                      for p in cases],
+        }, indent=2) + "\n")
+        return
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.release):
+        raise SystemExit("sample requires an exact released vMAJOR.MINOR.PATCH tag")
+    if git("status", "--porcelain", "--untracked-files=normal", "--", "test"):
+        raise SystemExit("Commit tests and corpus tooling before sampling")
+    factory = git("rev-parse", "HEAD")
+    source, dest, archive_sum = prepare(args.release, factory)
+    cases = STAGE / "cases" / args.release
+    logs = STAGE / "logs" / args.release
+    env = dict(os.environ, TEMPORAL_HISTORY_SOURCE_REVISION=source,
+               TEMPORAL_HISTORY_FACTORY_REVISION=factory, TEMPORAL_HISTORY_SDK_VERSION=args.release)
+    env.pop("TEMPORAL_TEST_HISTORY_DIR", None)
+    env.pop("TEMPORAL_REPLAY_HISTORY_DIR", None)
+    notes = {"release": args.release, "source_revision": source, "factory_revision": factory,
+             "archive_sha256": archive_sum, "sdk_under_test": str(ROOT),
+             "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
+             "run": args.run, "phases": {}}
+    STAGE.mkdir(parents=True, exist_ok=True)
+    report = STAGE / f"{args.release}-experiment.json"
+
+    def phase(name, command, cwd, extra):
+        notes["phases"][name] = "started"
+        report.write_text(json.dumps(notes, indent=2) + "\n")
+        run(command, cwd, dict(env, **extra), logs / f"{name}.log")
+        notes["phases"][name] = "passed"
+        report.write_text(json.dumps(notes, indent=2) + "\n")
+
+    build = dest / "internal/cmd/build"
+    phase("producing-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {})
+    command = ["go", "run", ".", "integration-test"]
+    if args.dev_server:
+        command.append("-dev-server")
+    phase("capture", command + ["-run", args.run], build, {"TEMPORAL_TEST_HISTORY_DIR": str(cases)})
+    phase("producing-replay", ["go", "run", ".", "integration-test", "-run", "^TestHistoryCorpusReplay$"],
+          build, {"TEMPORAL_REPLAY_HISTORY_DIR": str(cases),
+                  "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": args.release})
+    # Reuse every original source file. Change only the module implementation being tested.
+    subprocess.run(["go", "mod", "edit", f"-replace=go.temporal.io/sdk={ROOT}"], cwd=dest / "test", check=True)
+    phase("current-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {"GOFLAGS": "-mod=mod"})
+    # The historical builder itself continues to use its original SDK; its test subprocess
+    # respects the test module's replacement. Modern Go requires dependency reconciliation.
+    current_version = re.search(r'SDKVersion = "([^"]+)"', (ROOT / "internal/version.go").read_text()).group(1)
+    phase("current-replay", ["go", "run", ".", "integration-test", "-run", "^TestHistoryCorpusReplay$"],
+          build, {"TEMPORAL_REPLAY_HISTORY_DIR": str(cases), "GOFLAGS": "-mod=mod",
+                  "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": current_version})
+    manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
+    notes["coverage"] = {
+        "test_definitions": len({m["test_id"] for m in manifests}),
+        "test_instances": len({m["test_id"] for m in manifests}),
+        "histories": len(manifests),
+        "workflow_types": sorted({m["workflow_type"] for m in manifests}),
+    }
+    report.write_text(json.dumps(notes, indent=2) + "\n")
+    print(json.dumps(notes, indent=2))
+
+
+if __name__ == "__main__":
+    main()

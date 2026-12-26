@@ -16,6 +16,7 @@ bins
 test.log
 /dummy
 .build
+/build/history-corpus/
 .bins
 .DS_Store
 .gobincache

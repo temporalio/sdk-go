@@ -1,0 +1,102 @@
+# Local replay corpus
+
+The integration suite can opt in to capturing histories from a **real local
+Temporal server**. Normal tests neither fetch histories nor validate factories.
+Time-skipping suites, remote servers, in-memory test environments, external
+payload stores, and secrets are not supported.
+
+## Capture
+
+Commit the test sources and factory first. From `internal/cmd/build`:
+
+```sh
+TEMPORAL_TEST_HISTORY_DIR="$PWD/../../../build/history-corpus/cases/current" \
+  go run . integration-test -dev-server \
+  -run 'TestIntegrationSuite/^(TestBasic|TestContinueAsNew|TestSignalWorkflow)$'
+```
+
+`history_corpus_test.go` contains the explicit test opt-ins and the named
+zero-argument `newHistoryCorpusReplayer` factory. Add only tests whose workflows
+can all replay with that configuration, including child and successor runs.
+Configure converters, workflow aliases, interceptors and context propagators in
+the factory when the workflow requires them. Tests changing implementations or
+depending on mutable process globals need a separate reproducible factory before
+opting in. The current selection uses default payload conversion and no external
+storage.
+
+Successful start, signal-with-start and reset RPC responses supply concrete run
+IDs. The suite fetches full paginated histories before the client closes and
+follows recorded children and continue-as-new, retry and cron successors.
+Multi-operation/update-with-start, other clients created directly by tests,
+server-side schedules and broader suite setup are not observed. These are
+coverage exclusions, not inferred starts.
+
+Executions without a completed workflow task are logged and omitted. Open
+prefixes are retained without waiting for background executions. Only passing,
+non-skipped tests publish; teardown and client cleanup failures suppress their
+staged histories. Capture errors fail tests. Capture does not terminate workflows.
+
+Each immutable case contains `manifest.json` and `history.json`, serialized from
+the original fetched history without normalization or payload rewriting. Payload
+bytes remain their original base64 values. Manifests record producing version,
+test and factory identity, original source revision, committed factory revision,
+namespace, workflow/run IDs, closure status and history SHA-256. Different
+recordings remain fresh variants. No structural deduplication happens at capture.
+
+## Replay
+
+Compile the factory and workflows from the recorded source revision, not their
+current equivalents. For cases produced from the current committed sources:
+
+```sh
+cd internal/cmd/build
+TEMPORAL_REPLAY_HISTORY_DIR="$PWD/../../../build/history-corpus/cases/current" \
+  go run . integration-test -run '^TestHistoryCorpusReplay$'
+```
+
+Replay needs no running server. The runner validates source identity, schema,
+factory and checksums; each case fails independently. No failures are whitelisted.
+The `TEMPORAL_HISTORY_SOURCE_REVISION`, `TEMPORAL_HISTORY_FACTORY_REVISION` and
+`TEMPORAL_HISTORY_SDK_VERSION` variables are reserved for the archive driver, which
+resolves committed Git objects and copies the committed factory.
+
+## Released SDK sampling
+
+From the repository root, with Go satisfying the current `go.mod`, Python 3.12+
+and Temporal CLI available:
+
+```sh
+python3 test/history-corpus.py sample v1.26.1 --dev-server
+python3 test/history-corpus.py sample v1.32.1 --dev-server
+python3 test/history-corpus.py sample v1.39.0 --dev-server
+```
+
+The driver extracts plain source archives under ignored `build/history-corpus`,
+backports only client capture/teardown hooks and the compatible factory, and runs
+the canonical build tool from that release. The archive contains the release's
+actual SDK implementation and original test/workflow sources. It captures and
+replays on that SDK, then replaces only the SDK module in the original test module
+to replay with the current SDK. SDK module identity, command logs, archive checksum
+and phase outcomes are staged alongside the cases. It never copies current
+workflow implementations into old releases.
+
+If compilation requires rewriting/slicing original workflows or substantial
+harness changes, stop and obtain a decision rather than interpreting those
+sources or substituting newer workflows. A failed phase remains `started` in the
+experiment report and its exact error remains in its log.
+
+## Publication
+
+Validate fresh variants on producing and current SDKs before central import.
+The driver can emit a conservative publication plan:
+
+```sh
+python3 test/history-corpus.py publication-plan build/history-corpus/cases \
+  --output build/history-corpus/publication-plan.json
+```
+
+This is a separate, non-mutating post-validation step. All cases are currently
+kept with an explicit unresolved dependency-equivalence reason: Go structural
+deduplication is not implemented. A whole-source or version match is not evidence
+of workflow/configuration equivalence. Neither this tool nor tests modify the
+central corpus repository.

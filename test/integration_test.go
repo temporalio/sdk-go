@@ -172,6 +172,7 @@ func (ts *IntegrationTestSuite) startClient(configure ...ConfigureClientOptions)
 		for _, opt := range configure {
 			opt(options)
 		}
+		ts.configureHistoryCorpus(options)
 	})
 	ts.NoError(err)
 	// Later cleanups can use the client before it closes.
@@ -212,6 +213,7 @@ func (ts *IntegrationTestSuite) TearDownTest() {
 		ts.worker.Stop()
 		ts.workerStopped = true
 	}
+	ts.stageHistoryCorpus()
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {

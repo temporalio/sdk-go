@@ -1,0 +1,89 @@
+package test_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestHistoryCorpusStarts(t *testing.T) {
+	start := &workflowservice.StartWorkflowExecutionRequest{Namespace: "ns", WorkflowId: "wf"}
+	response := &workflowservice.StartWorkflowExecutionResponse{RunId: "concrete"}
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "concrete"}}, historyCorpusStarts(start, response))
+	require.Empty(t, historyCorpusStarts(start, &workflowservice.StartWorkflowExecutionResponse{}))
+	require.Empty(t, historyCorpusStarts("not proto", response))
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "signal-run"}}, historyCorpusStarts(
+		&workflowservice.SignalWithStartWorkflowExecutionRequest{Namespace: "ns", WorkflowId: "wf"},
+		&workflowservice.SignalWithStartWorkflowExecutionResponse{RunId: "signal-run"}))
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "reset-run"}}, historyCorpusStarts(
+		&workflowservice.ResetWorkflowExecutionRequest{Namespace: "ns", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "old"}},
+		&workflowservice.ResetWorkflowExecutionResponse{RunId: "reset-run"}))
+}
+
+func TestHistoryCorpusLinks(t *testing.T) {
+	e := historyCorpusExecution{"ns", "parent", "first"}
+	h := &historypb.History{Events: []*historypb.HistoryEvent{
+		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED},
+		{EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED, Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionStartedEventAttributes{
+			ChildWorkflowExecutionStartedEventAttributes: &historypb.ChildWorkflowExecutionStartedEventAttributes{
+				WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "child", RunId: "child-run"},
+			},
+		}},
+		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW, Attributes: &historypb.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{
+			WorkflowExecutionContinuedAsNewEventAttributes: &historypb.WorkflowExecutionContinuedAsNewEventAttributes{NewExecutionRunId: "next"},
+		}},
+	}}
+	refs, completed, closed := historyCorpusLinks(e, h)
+	require.Equal(t, []historyCorpusExecution{{"ns", "child", "child-run"}, {"ns", "parent", "next"}}, refs)
+	require.False(t, completed)
+	require.True(t, closed)
+	h.Events = append(h.Events, &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED})
+	_, completed, _ = historyCorpusLinks(e, h)
+	require.True(t, completed)
+}
+
+func TestHistoryCorpusWritePreservesPayloads(t *testing.T) {
+	payload := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("binary/plain")}, Data: []byte{0, 255, 1, 128}}
+	h := &historypb.History{Events: []*historypb.HistoryEvent{{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+			WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{payload}},
+			},
+		},
+	}}}
+	data, err := protojson.Marshal(h)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	c := historyCorpusCase{manifest: historyCorpusManifest{SDKVersion: "test", RunID: "one"}, history: data}
+	require.NoError(t, historyCorpusWrite(dir, c))
+	require.NoError(t, historyCorpusWrite(dir, c))
+	paths, err := filepath.Glob(filepath.Join(dir, "test", "*", "history.json"))
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	got, err := os.ReadFile(paths[0])
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(data, got))
+	var decoded historypb.History
+	require.NoError(t, protojson.Unmarshal(got, &decoded))
+	require.True(t, proto.Equal(payload, decoded.Events[0].GetWorkflowExecutionStartedEventAttributes().Input.Payloads[0]))
+	c.manifest.RunID = "two"
+	require.NoError(t, historyCorpusWrite(dir, c))
+	paths, err = filepath.Glob(filepath.Join(dir, "test", "*", "manifest.json"))
+	require.NoError(t, err)
+	require.Len(t, paths, 2, "fresh executions must not collapse before replay validation")
+	b, err := os.ReadFile(paths[0])
+	require.NoError(t, err)
+	var manifest historyCorpusManifest
+	require.NoError(t, json.Unmarshal(b, &manifest))
+}
