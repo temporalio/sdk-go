@@ -17,9 +17,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -44,7 +46,12 @@ var historyCorpusTests = map[string]bool{
 }
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
-	r := worker.NewWorkflowReplayer()
+	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		Interceptors: []interceptor.WorkerInterceptor{&historyCorpusActivityAliases{}},
+	})
+	if err != nil {
+		panic(err)
+	}
 	w := &Workflows{}
 	for _, f := range []interface{}{
 		w.Basic, w.ActivityRetryOnError, w.ContinueAsNew, w.SignalWorkflow,
@@ -57,6 +64,33 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 		r.RegisterWorkflow(f)
 	}
 	return r
+}
+
+type historyCorpusActivityAliases struct{ interceptor.InterceptorBase }
+
+func (*historyCorpusActivityAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
+	return &historyCorpusAliasInbound{interceptor.WorkflowInboundInterceptorBase{Next: next}}
+}
+
+type historyCorpusAliasInbound struct {
+	interceptor.WorkflowInboundInterceptorBase
+}
+
+func (in *historyCorpusAliasInbound) Init(next interceptor.WorkflowOutboundInterceptor) error {
+	return in.Next.Init(&historyCorpusAliasOutbound{interceptor.WorkflowOutboundInterceptorBase{Next: next}})
+}
+
+type historyCorpusAliasOutbound struct {
+	interceptor.WorkflowOutboundInterceptorBase
+}
+
+func (out *historyCorpusAliasOutbound) ExecuteLocalActivity(ctx workflow.Context, activityType string, args ...interface{}) workflow.Future {
+	// WorkflowReplayer cannot register activity aliases like Activities.register does.
+	// Restore the same name resolution without executing or changing the activity/workflow.
+	if activityType == "failNTimes" {
+		activityType = "FailNTimes"
+	}
+	return out.Next.ExecuteLocalActivity(ctx, activityType, args...)
 }
 
 type historyCorpusManifest struct {
@@ -229,6 +263,27 @@ func historyCorpusStarts(req, reply interface{}) []historyCorpusExecution {
 	}
 	name := string(request.ProtoReflect().Descriptor().Name())
 	switch name {
+	case "ExecuteMultiOperationRequest":
+		m, r := request.ProtoReflect(), response.ProtoReflect()
+		operations := m.Descriptor().Fields().ByName("operations")
+		responses := r.Descriptor().Fields().ByName("responses")
+		if operations == nil || responses == nil {
+			return nil
+		}
+		var starts []historyCorpusExecution
+		for i := 0; i < m.Get(operations).List().Len() && i < r.Get(responses).List().Len(); i++ {
+			op, result := m.Get(operations).List().Get(i).Message(), r.Get(responses).List().Get(i).Message()
+			start, reply := op.Descriptor().Fields().ByName("start_workflow"), result.Descriptor().Fields().ByName("start_workflow")
+			if start != nil && reply != nil && op.Has(start) && result.Has(reply) {
+				for _, execution := range historyCorpusStarts(op.Get(start).Message().Interface(), result.Get(reply).Message().Interface()) {
+					if execution.Namespace == "" {
+						execution.Namespace = historyCorpusString(m, "namespace")
+					}
+					starts = append(starts, execution)
+				}
+			}
+		}
+		return starts
 	case "StartWorkflowExecutionRequest", "SignalWithStartWorkflowExecutionRequest", "ResetWorkflowExecutionRequest":
 		m := request.ProtoReflect()
 		id := historyCorpusString(m, "workflow_id")
@@ -345,7 +400,11 @@ func TestHistoryCorpusReplay(t *testing.T) {
 			if source == "" {
 				source = historyCorpusGit(t, "rev-parse", "HEAD")
 			}
-			if m.SchemaVersion != 1 || m.Environment != "local" || m.ReplayFactory != "go.temporal.io/sdk/test:newHistoryCorpusReplayer" || m.SourceRevision != source {
+			factory := os.Getenv("TEMPORAL_HISTORY_FACTORY_REVISION")
+			if factory == "" {
+				factory = source
+			}
+			if m.SchemaVersion != 1 || m.Environment != "local" || m.ReplayFactory != "go.temporal.io/sdk/test:newHistoryCorpusReplayer" || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
 				t.Fatalf("unsupported case or wrong committed sources: %+v; compiled source revision %s", m, source)
 			}
 			data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "history.json"))
@@ -364,7 +423,9 @@ func TestHistoryCorpusReplay(t *testing.T) {
 			if !completed {
 				t.Skip("no completed workflow task")
 			}
-			if err := newHistoryCorpusReplayer().ReplayWorkflowHistory(ilog.NewDefaultLogger(), h); err != nil {
+			if err := newHistoryCorpusReplayer().ReplayWorkflowHistoryWithOptions(ilog.NewDefaultLogger(), h, worker.ReplayWorkflowHistoryOptions{
+				OriginalExecution: workflow.Execution{ID: m.WorkflowID, RunID: m.RunID},
+			}); err != nil {
 				t.Fatalf("%s %s/%s: %v", m.TestID, m.WorkflowID, m.RunID, err)
 			}
 		})

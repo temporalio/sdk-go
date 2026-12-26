@@ -28,6 +28,13 @@ func TestHistoryCorpusStarts(t *testing.T) {
 	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "reset-run"}}, historyCorpusStarts(
 		&workflowservice.ResetWorkflowExecutionRequest{Namespace: "ns", WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "old"}},
 		&workflowservice.ResetWorkflowExecutionResponse{RunId: "reset-run"}))
+	require.Equal(t, []historyCorpusExecution{{"ns", "wf", "multi-run"}}, historyCorpusStarts(
+		&workflowservice.ExecuteMultiOperationRequest{Namespace: "ns", Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{{
+			Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: &workflowservice.StartWorkflowExecutionRequest{WorkflowId: "wf"}},
+		}}},
+		&workflowservice.ExecuteMultiOperationResponse{Responses: []*workflowservice.ExecuteMultiOperationResponse_Response{{
+			Response: &workflowservice.ExecuteMultiOperationResponse_Response_StartWorkflow{StartWorkflow: &workflowservice.StartWorkflowExecutionResponse{RunId: "multi-run"}},
+		}}}))
 }
 
 func TestHistoryCorpusLinks(t *testing.T) {

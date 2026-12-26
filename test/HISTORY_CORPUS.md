@@ -22,13 +22,14 @@ Configure converters, workflow aliases, interceptors and context propagators in
 the factory when the workflow requires them. Tests changing implementations or
 depending on mutable process globals need a separate reproducible factory before
 opting in. The current selection uses default payload conversion and no external
-storage.
+storage. Its replay interceptor restores the original worker's `FailNTimes`
+local-activity alias, since the public replayer cannot register activity aliases.
 
-Successful start, signal-with-start and reset RPC responses supply concrete run
-IDs. The suite fetches full paginated histories before the client closes and
+Successful start, signal-with-start, update-with-start and reset RPC responses
+supply concrete run IDs. The suite fetches full paginated histories before the client closes and
 follows recorded children and continue-as-new, retry and cron successors.
-Multi-operation/update-with-start, other clients created directly by tests,
-server-side schedules and broader suite setup are not observed. These are
+Other clients created directly by tests, server-side schedules and broader suite
+setup are not observed. These are
 coverage exclusions, not inferred starts.
 
 Executions without a completed workflow task are logged and omitted. Open
@@ -71,7 +72,9 @@ python3 test/history-corpus.py sample v1.32.1 --dev-server
 python3 test/history-corpus.py sample v1.39.0 --dev-server
 ```
 
-The driver extracts plain source archives under ignored `build/history-corpus`,
+The driver extracts plain source archives under ignored
+`build/history-corpus/internal/sources` (the `internal` subtree also excludes
+archived public packages from the repository's documentation-link scanner),
 backports only client capture/teardown hooks and the compatible factory, and runs
 the canonical build tool from that release. The archive contains the release's
 actual SDK implementation and original test/workflow sources. It captures and
@@ -82,7 +85,7 @@ workflow implementations into old releases.
 
 If compilation requires rewriting/slicing original workflows or substantial
 harness changes, stop and obtain a decision rather than interpreting those
-sources or substituting newer workflows. A failed phase remains `started` in the
+sources or substituting newer workflows. A failed phase remains `failed` in the
 experiment report and its exact error remains in its log.
 
 ## Publication

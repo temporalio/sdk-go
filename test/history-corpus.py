@@ -2,6 +2,7 @@
 """Reconstruct committed Go integration sources for local corpus experiments."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -30,7 +31,7 @@ def run(args, cwd, env, log):
 
 def prepare(revision, factory):
     source = git("rev-parse", f"{revision}^{{commit}}")
-    dest = STAGE / "sources" / source
+    dest = STAGE / "internal/sources" / source / factory
     if dest.exists():
         raise SystemExit(f"Archive already exists: {dest}; use its recorded commands or choose a fresh staging directory")
     dest.mkdir(parents=True)
@@ -87,8 +88,8 @@ def main():
         raise SystemExit("Commit tests and corpus tooling before sampling")
     factory = git("rev-parse", "HEAD")
     source, dest, archive_sum = prepare(args.release, factory)
-    cases = STAGE / "cases" / args.release
-    logs = STAGE / "logs" / args.release
+    cases = STAGE / "cases" / factory / args.release
+    logs = STAGE / "logs" / factory / args.release
     env = dict(os.environ, TEMPORAL_HISTORY_SOURCE_REVISION=source,
                TEMPORAL_HISTORY_FACTORY_REVISION=factory, TEMPORAL_HISTORY_SDK_VERSION=args.release)
     env.pop("TEMPORAL_TEST_HISTORY_DIR", None)
@@ -98,14 +99,27 @@ def main():
              "go_version": subprocess.check_output(["go", "version"], text=True).strip(),
              "run": args.run, "phases": {}}
     STAGE.mkdir(parents=True, exist_ok=True)
-    report = STAGE / f"{args.release}-experiment.json"
+    report = STAGE / f"{args.release}-{factory}-experiment.json"
 
     def phase(name, command, cwd, extra):
         notes["phases"][name] = "started"
         report.write_text(json.dumps(notes, indent=2) + "\n")
-        run(command, cwd, dict(env, **extra), logs / f"{name}.log")
-        notes["phases"][name] = "passed"
-        report.write_text(json.dumps(notes, indent=2) + "\n")
+        try:
+            run(command, cwd, dict(env, **extra), logs / f"{name}.log")
+            notes["phases"][name] = "passed"
+        except SystemExit:
+            notes["phases"][name] = "failed"
+            raise
+        finally:
+            manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
+            notes["coverage"] = {
+                "test_definitions_with_histories": len({m["test_id"] for m in manifests}),
+                "test_instances_with_histories": len({m["test_id"] for m in manifests}),
+                "histories": len(manifests),
+                "histories_by_test": dict(sorted(Counter(m["test_id"] for m in manifests).items())),
+                "workflow_types": sorted({m["workflow_type"] for m in manifests}),
+            }
+            report.write_text(json.dumps(notes, indent=2) + "\n")
 
     build = dest / "internal/cmd/build"
     phase("producing-sdk-identity", ["go", "list", "-m", "-json", "go.temporal.io/sdk"], dest / "test", {})
@@ -125,13 +139,6 @@ def main():
     phase("current-replay", ["go", "run", ".", "integration-test", "-run", "^TestHistoryCorpusReplay$"],
           build, {"TEMPORAL_REPLAY_HISTORY_DIR": str(cases), "GOFLAGS": "-mod=mod",
                   "TEMPORAL_HISTORY_REPLAY_SDK_VERSION": current_version})
-    manifests = [json.loads(p.read_text()) for p in cases.rglob("manifest.json")]
-    notes["coverage"] = {
-        "test_definitions": len({m["test_id"] for m in manifests}),
-        "test_instances": len({m["test_id"] for m in manifests}),
-        "histories": len(manifests),
-        "workflow_types": sorted({m["workflow_type"] for m in manifests}),
-    }
     report.write_text(json.dumps(notes, indent=2) + "\n")
     print(json.dumps(notes, indent=2))
 
