@@ -41,6 +41,42 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "workflow unavailable"):
             TOOLS["backport_heartbeat_capture"]("package test_test")
 
+    def test_shared_client_capture_preserves_original_bootstrap_and_worker_lifecycle(self):
+        base = '''type ConfigAndClientSuiteBase struct {
+\t\ttaskQueueName string
+}
+func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions(opts ...ConfigureClientOptions) client.Options {
+\tfor _, opt := range opts { opt(&options) }
+\treturn options
+}
+'''
+        patched = TOOLS["backport_shared_client_options"](base)
+        self.assertLess(patched.index("opt(&options)"), patched.index("historyCorpusClientOptions(&options)"))
+        self.assertEqual(patched, TOOLS["backport_shared_client_options"](patched))
+        for receiver, teardown in [("DynamicWorkflowTestSuite", ""), ("AsyncBindingsTestSuite", "originalWorkerStop()")]:
+            original = f'''type {receiver} struct {{
+\tConfigAndClientSuiteBase
+}}
+func (ts *{receiver}) SetupSuite() {{
+\tts.InitConfigAndNamespace()
+\tts.InitClient()
+}}
+func (ts *{receiver}) SetupTest() {{
+\tts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+\toriginalWorkerSetup()
+}}
+'''
+            if teardown:
+                original += f"func (ts *{receiver}) TearDownTest() {{\n\t{teardown}\n}}\n"
+            result = TOOLS["backport_shared_suite_capture"](original, receiver)
+            self.assertLess(result.index("configureHistoryCorpusSuite"), result.index("InitConfigAndNamespace"))
+            self.assertIn("originalWorkerSetup()", result)
+            if teardown:
+                self.assertIn("defer ts.historyCorpus.finish(ts.T())\n\toriginalWorkerStop()", result)
+            self.assertEqual(result, TOOLS["backport_shared_suite_capture"](result, receiver))
+        with self.assertRaisesRegex(ValueError, "Unreviewed shared"):
+            TOOLS["backport_shared_suite_capture"]("unknown", "UnreviewedSuite")
+
     def test_declaration_selector_and_capture_only_backport(self):
         declaration = {
             "id": "TestOriginalSuite/TestOriginal", "receiver": "OriginalSuite",

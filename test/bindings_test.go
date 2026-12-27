@@ -17,6 +17,7 @@ type AsyncBindingsTestSuite struct {
 	ConfigAndClientSuiteBase
 	worker        worker.Worker
 	taskQueueName string
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestAsyncBindingsTestSuite(t *testing.T) {
@@ -25,6 +26,7 @@ func TestAsyncBindingsTestSuite(t *testing.T) {
 
 func (ts *AsyncBindingsTestSuite) SetupSuite() {
 	ts.Assertions = require.New(ts.T())
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.NoError(ts.InitConfigAndNamespace())
 	ts.NoError(ts.InitClient())
 }
@@ -37,15 +39,18 @@ func (ts *AsyncBindingsTestSuite) TearDownSuite() {
 func (ts *AsyncBindingsTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
 	ts.worker = worker.New(ts.client, ts.taskQueueName, worker.Options{})
 	ts.worker.RegisterWorkflow(SimplestWorkflow)
 }
 
 func (ts *AsyncBindingsTestSuite) TearDownTest() {
+	defer ts.historyCorpus.finish(ts.T())
 	ts.worker.Stop()
 }
 
 func (ts *AsyncBindingsTestSuite) TestEmptyWorkflowDefinition() {
+	ts.exportHistory(historyCorpusBindingsFactory)
 	name := "empty"
 	ts.worker.RegisterWorkflowWithOptions(
 		&EmptyWorkflowDefinitionFactory{},
@@ -60,6 +65,7 @@ func (ts *AsyncBindingsTestSuite) TestEmptyWorkflowDefinition() {
 }
 
 func (ts *AsyncBindingsTestSuite) TestSingleActivityWorkflowDefinition() {
+	ts.exportHistory(historyCorpusBindingsFactory)
 	name := "singleActivity"
 	ts.worker.RegisterWorkflowWithOptions(
 		&SingleActivityWorkflowDefinitionFactory{},

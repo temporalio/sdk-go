@@ -172,6 +172,55 @@ def backport_transfer_client_capture(text):
     return text.replace("\tdefer c.Close()\n", "\tdefer c.Close()\n\tdefer ts.stageHistoryCorpus()\n")
 
 
+def backport_shared_client_options(text):
+    if "historyCorpusClientOptions" in text:
+        return text
+    fields = list(re.finditer(r"^\t\ttaskQueueName\s+string\n", text, re.M))
+    if len(fields) != 1:
+        raise ValueError("Unknown original base suite fields; shared-client capture requires review")
+    match = fields[0]
+    text = text[:match.end()] + "\t\thistoryCorpusClientOptions ConfigureClientOptions\n" + text[match.end():]
+    opening = "func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions("
+    start = text.index(opening)
+    following = re.search(r"^func ", text[start + len(opening):], re.M)
+    end = start + len(opening) + following.start() if following else len(text)
+    body = text[start:end]
+    marker = "\treturn options\n"
+    if body.count(marker) != 1:
+        raise ValueError("Unknown original client-options constructor; shared-client capture requires review")
+    body = body.replace(marker, "\tif ts.historyCorpusClientOptions != nil {\n"
+                        "\t\tts.historyCorpusClientOptions(&options)\n\t}\n" + marker, 1)
+    return text[:start] + body + text[end:]
+
+
+def backport_shared_suite_capture(text, receiver):
+    if receiver not in ("DynamicWorkflowTestSuite", "AsyncBindingsTestSuite"):
+        raise ValueError(f"Unreviewed shared history fixture: {receiver}")
+    if "ts.configureHistoryCorpusSuite(" in text:
+        return text
+    marker = "\tConfigAndClientSuiteBase\n"
+    if text.count(marker) != 1:
+        raise ValueError(f"Unknown original {receiver} base; capture requires review")
+    text = text.replace(marker, marker + "\thistoryCorpus *historyCorpusSuiteObserver\n", 1)
+    marker = f"func (ts *{receiver}) SetupSuite() {{\n"
+    if text.count(marker) != 1:
+        raise ValueError(f"Unknown original {receiver} setup; capture requires review")
+    # Namespace initialization may construct the original suite client itself.
+    text = text.replace(marker, marker + "\tts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)\n", 1)
+    marker = '\tts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()\n'
+    if text.count(marker) != 1:
+        raise ValueError(f"Unknown original {receiver} per-test lifecycle; capture requires review")
+    text = text.replace(marker, marker + "\tts.historyCorpus.begin(ts.T())\n", 1)
+    marker = f"func (ts *{receiver}) TearDownTest() {{\n"
+    if text.count(marker) == 1:
+        text = text.replace(marker, marker + "\tdefer ts.historyCorpus.finish(ts.T())\n", 1)
+    elif marker not in text:
+        text += "\n" + marker + "\tts.historyCorpus.finish(ts.T())\n}\n"
+    else:
+        raise ValueError(f"Ambiguous original {receiver} teardown; capture requires review")
+    return text
+
+
 def run(args, cwd, env, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
@@ -195,7 +244,7 @@ def prepare(revision, factory):
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
     for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go",
-                 "test/history_corpus_declarations_test.go"]:
+                 "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
     heartbeat = dest / "test/worker_heartbeat_test.go"
@@ -220,6 +269,17 @@ def prepare(revision, factory):
         (dest / "declaration-backport.json").write_text(json.dumps(
             {"declared_original_methods": migrated, "missing_original_methods": missing}, indent=2
         ) + "\n")
+        shared = {
+            "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
+            "AsyncBindingsTestSuite": "test/bindings_test.go",
+        }
+        active = {d["receiver"] for d in declarations} & shared.keys()
+        if active:
+            base = dest / "test/test_utils_test.go"
+            base.write_text(backport_shared_client_options(base.read_text()))
+            for receiver in sorted(active):
+                path = dest / shared[receiver]
+                path.write_text(backport_shared_suite_capture(path.read_text(), receiver))
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
     registry = dest / "test/history_corpus_registry_test.go"

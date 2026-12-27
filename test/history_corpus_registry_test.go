@@ -65,6 +65,8 @@ const historyCorpusHeartbeatPluginsFactory = "go.temporal.io/sdk/test:newWorkerH
 const historyCorpusWorkerCommandFactory = "go.temporal.io/sdk/test:newWorkerCommandHistoryReplayer"
 const historyCorpusCancellationCauseFactory = "go.temporal.io/sdk/test:newCancellationCauseHistoryReplayer"
 const historyCorpusTransferTypesFactory = "go.temporal.io/sdk/test:newTransferTypesHistoryReplayer"
+const historyCorpusDynamicFactory = "go.temporal.io/sdk/test:newDynamicHistoryReplayer"
+const historyCorpusBindingsFactory = "go.temporal.io/sdk/test:newBindingsHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusIntegrationFactory:       newHistoryCorpusReplayer,
@@ -73,6 +75,8 @@ var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusWorkerCommandFactory:     newWorkerCommandHistoryReplayer,
 	historyCorpusCancellationCauseFactory: newCancellationCauseHistoryReplayer,
 	historyCorpusTransferTypesFactory:     newTransferTypesHistoryReplayer,
+	historyCorpusDynamicFactory:           newDynamicHistoryReplayer,
+	historyCorpusBindingsFactory:          newBindingsHistoryReplayer,
 }
 
 func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {
@@ -122,6 +126,20 @@ func newTransferTypesHistoryReplayer() worker.WorkflowReplayer {
 	r := worker.NewWorkflowReplayer()
 	r.RegisterWorkflow(intTestTransferWorkflow)
 	r.RegisterWorkflow(intTestTransferActivityWorkflow)
+	return r
+}
+
+func newDynamicHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterDynamicWorkflow(DynamicWorkflow, workflow.DynamicRegisterOptions{})
+	return r
+}
+
+func newBindingsHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflowWithOptions(&EmptyWorkflowDefinitionFactory{}, workflow.RegisterOptions{Name: "empty"})
+	r.RegisterWorkflowWithOptions(&SingleActivityWorkflowDefinitionFactory{}, workflow.RegisterOptions{Name: "singleActivity"})
+	r.RegisterWorkflow(ChildWorkflow)
 	return r
 }
 
