@@ -3177,6 +3177,7 @@ func (ts *IntegrationTestSuite) TestWorkflowExecutionUpdateCancelled() {
 }
 
 func (ts *IntegrationTestSuite) TestEndToEndLatencyMetrics() {
+	ts.exportHistory()
 	fetchMetrics := func() (localMetric, nonLocalMetric *metrics.CapturedTimer) {
 		for _, timer := range ts.metricsHandler.Timers() {
 			if timer.Name == "temporal_activity_succeed_endtoend_latency" {
@@ -3246,6 +3247,7 @@ func (ts *IntegrationTestSuite) TestEndToEndLatencyOnFailureMetrics() {
 }
 
 func (ts *IntegrationTestSuite) TestGracefulActivityCompletion() {
+	ts.exportHistory()
 	// FYI, setup of this test allows the worker to wait to stop for 10 seconds
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8337,6 +8339,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithOptionsTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestClientFromActivity() {
+	ts.exportHistory()
 	err := ts.executeWorkflow("client-from-activity", ts.workflows.WorkflowClientFromActivity, nil)
 	ts.NoError(err)
 }

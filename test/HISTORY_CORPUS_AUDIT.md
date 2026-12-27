@@ -152,3 +152,10 @@ timeout case. Continue-as-new and root/child identity cases preserve original
 concrete execution links, while `HistoryLengths` retains alternating normal and
 local activities and its recorded history-length observations. Declarations
 remain distinct from strict replay validation.
+
+Three more standard-fixture declarations cover `TestClientFromActivity`,
+`TestGracefulActivityCompletion`, and `TestEndToEndLatencyMetrics`. Their original
+registered implementations use ordinary/local activities; activity-client
+visibility calls and metrics assertions remain outside workflow replay.
+Graceful-stop capture preserves the original open prefix after the activity
+completes without restarting the stopped worker to manufacture a closed history.
