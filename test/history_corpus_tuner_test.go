@@ -16,7 +16,9 @@ func (ts *WorkerTunerTestSuite) exportHistory(recipes ...string) {
 }
 
 func newTunerHistoryReplayer() worker.WorkflowReplayer {
-	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
+	activityAliases := map[string]string{}
+	// The original tuner workflow passes function values for both activity kinds.
+	aliases := &historyCorpusActivityAliases{Aliases: activityAliases, RemoteAliases: activityAliases}
 	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
 		Interceptors: []interceptor.WorkerInterceptor{aliases},
 	})

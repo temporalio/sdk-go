@@ -60,25 +60,35 @@ func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 
 type historyCorpusActivityAliases struct {
 	interceptor.InterceptorBase
-	Aliases map[string]string
+	Aliases       map[string]string
+	RemoteAliases map[string]string
 }
 
 func (a *historyCorpusActivityAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
-	return &historyCorpusAliasInbound{WorkflowInboundInterceptorBase: interceptor.WorkflowInboundInterceptorBase{Next: next}, Aliases: a.Aliases}
+	return &historyCorpusAliasInbound{WorkflowInboundInterceptorBase: interceptor.WorkflowInboundInterceptorBase{Next: next}, Aliases: a.Aliases, RemoteAliases: a.RemoteAliases}
 }
 
 type historyCorpusAliasInbound struct {
 	interceptor.WorkflowInboundInterceptorBase
-	Aliases map[string]string
+	Aliases       map[string]string
+	RemoteAliases map[string]string
 }
 
 func (in *historyCorpusAliasInbound) Init(next interceptor.WorkflowOutboundInterceptor) error {
-	return in.Next.Init(&historyCorpusAliasOutbound{WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: next}, Aliases: in.Aliases})
+	return in.Next.Init(&historyCorpusAliasOutbound{WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: next}, Aliases: in.Aliases, RemoteAliases: in.RemoteAliases})
 }
 
 type historyCorpusAliasOutbound struct {
 	interceptor.WorkflowOutboundInterceptorBase
-	Aliases map[string]string
+	Aliases       map[string]string
+	RemoteAliases map[string]string
+}
+
+func (out *historyCorpusAliasOutbound) ExecuteActivity(ctx workflow.Context, activityType string, args ...interface{}) workflow.Future {
+	if alias, ok := out.RemoteAliases[activityType]; ok {
+		activityType = alias
+	}
+	return out.Next.ExecuteActivity(ctx, activityType, args...)
 }
 
 func (out *historyCorpusAliasOutbound) ExecuteLocalActivity(ctx workflow.Context, activityType string, args ...interface{}) workflow.Future {
