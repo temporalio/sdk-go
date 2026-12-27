@@ -91,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 225 test-local declarations are the sole maintained selection source.
+The 240 test-local declarations are the sole maintained selection source.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.
@@ -132,6 +132,10 @@ The remaining three Event Groups methods use their original custom converter,
 zlib codec or worker interceptor in separate recipes, with original owned-client
 cleanup order retained. The dynamic versioning case preserves `EmptyDynamic`
 and the original workflow-type-based runtime-options callback.
+Original session-worker shutdown/failure, child/update reset, sticky-cache,
+resource-slot and metering scenarios remain normal tests with opt-in capture.
+The original initial `shouldEmitCommand=true` setting is reconstructed for its
+determinism diagnostic; no later injected fault state is guessed during replay.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

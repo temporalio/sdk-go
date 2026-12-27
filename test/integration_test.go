@@ -6381,6 +6381,7 @@ func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestDeterminismUpsertSearchAttributesConditional() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -8139,6 +8140,7 @@ func (ts *IntegrationTestSuite) TestNoVersioningBehaviorPanics() {
 }
 
 func (ts *IntegrationTestSuite) TestSendsCorrectMeteringData() {
+	ts.exportHistory()
 	nonfirstLAAttemptCounts := make([]uint32, 0)
 	c, err := ts.newDefaultClient(func(options *client.Options) {
 		options.ConnectionOptions.DialOptions = []grpc.DialOption{
@@ -9491,6 +9493,7 @@ func (ts *IntegrationTestSuite) TestShutdownDuringActiveTimerActivityWorkflows()
 }
 
 func (ts *IntegrationTestSuite) TestStickyCacheSharedWorkerLifecycle() {
+	ts.exportHistory()
 	if os.Getenv("WORKFLOW_CACHE_SIZE") == "0" {
 		ts.T().Skip("sticky cache is disabled")
 	}
