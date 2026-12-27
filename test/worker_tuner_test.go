@@ -17,8 +17,9 @@ type WorkerTunerTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	workflows  *Workflows
-	activities *Activities
+	historyCorpus *historyCorpusSuiteObserver
+	workflows     *Workflows
+	activities    *Activities
 }
 
 func TestWorkerTunerTestSuite(t *testing.T) {
@@ -26,6 +27,7 @@ func TestWorkerTunerTestSuite(t *testing.T) {
 }
 
 func (ts *WorkerTunerTestSuite) SetupSuite() {
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.Assertions = require.New(ts.T())
 	ts.workflows = &Workflows{}
 	ts.activities = &Activities{}
@@ -41,9 +43,15 @@ func (ts *WorkerTunerTestSuite) TearDownSuite() {
 func (ts *WorkerTunerTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
+}
+
+func (ts *WorkerTunerTestSuite) TearDownTest() {
+	ts.historyCorpus.finish(ts.T())
 }
 
 func (ts *WorkerTunerTestSuite) TestFixedSizeWorkerTuner() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -56,6 +64,7 @@ func (ts *WorkerTunerTestSuite) TestFixedSizeWorkerTuner() {
 }
 
 func (ts *WorkerTunerTestSuite) TestCompositeWorkerTuner() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -83,6 +92,7 @@ func (ts *WorkerTunerTestSuite) TestCompositeWorkerTuner() {
 }
 
 func (ts *WorkerTunerTestSuite) TestPollerBehaviorAutoscalingScaler() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -97,6 +107,7 @@ func (ts *WorkerTunerTestSuite) TestPollerBehaviorAutoscalingScaler() {
 }
 
 func (ts *WorkerTunerTestSuite) TestPollerBehaviorSimpleMaximumScaler() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -111,6 +122,7 @@ func (ts *WorkerTunerTestSuite) TestPollerBehaviorSimpleMaximumScaler() {
 }
 
 func (ts *WorkerTunerTestSuite) TestResourceBasedSmallSlots() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
