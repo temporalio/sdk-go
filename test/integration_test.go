@@ -970,6 +970,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndGrpcRetries() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndRpcDeadline() {
+	ts.exportHistory()
 	ts.trafficController.AddError("RecordActivityTaskHeartbeat", status.Error(codes.DeadlineExceeded, "persistence timeout"), 0)
 	var expected []string
 	err := ts.executeWorkflow("test-heartbeat-rpc-deadline", ts.workflows.LongRunningActivityWithHB, &expected)
@@ -980,6 +981,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndRpcDeadline() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndBatchedRpcDeadline() {
+	ts.exportHistory()
 	ts.trafficController.AddError("RecordActivityTaskHeartbeat", status.Error(codes.DeadlineExceeded, "persistence timeout"), 1)
 	var expected []string
 	err := ts.executeWorkflow("test-batched-heartbeat-rpc-deadline", ts.workflows.LongRunningActivityWithHB, &expected)
@@ -989,6 +991,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndBatchedRpcDeadli
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndPersistentRpcDeadline() {
+	ts.exportHistory()
 	ts.trafficController.AddError("RecordActivityTaskHeartbeat", status.Error(codes.DeadlineExceeded, "persistence timeout"), test.FailAllAttempts)
 	const workflowID = "test-persistent-heartbeat-rpc-deadline"
 	var expected []string
@@ -2156,6 +2159,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesPartialPolic
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelLongLocalActivityAndHeartbeat() {
+	ts.exportHistory()
 	if ts.config.maxWorkflowCacheSize > 0 {
 		ts.NoError(ts.executeWorkflow("test-wf-parallel-long-local-activities-and-heartbeat", ts.workflows.WorkflowWithParallelLongLocalActivityAndHeartbeat, nil))
 	}
@@ -2167,10 +2171,12 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffects() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityStartToClose() {
+	ts.exportHistory()
 	ts.NoError(ts.executeWorkflow("test-wf-la-start-to-close", ts.workflows.WorkflowWithLocalActivityStartToCloseTimeout, nil))
 }
 
 func (ts *IntegrationTestSuite) TestActivityTimeoutsWorkflow() {
+	ts.exportHistory()
 	ts.NoError(ts.executeWorkflow("test-activity-timeout-workflow", ts.workflows.ActivityTimeoutsWorkflow, nil, workflow.ActivityOptions{
 		ScheduleToCloseTimeout: 5 * time.Second,
 	}))
@@ -3222,6 +3228,7 @@ func (ts *IntegrationTestSuite) TestEndToEndLatencyMetrics() {
 }
 
 func (ts *IntegrationTestSuite) TestEndToEndLatencyOnFailureMetrics() {
+	ts.exportHistory()
 	fetchMetrics := func() (localMetric, nonLocalMetric *metrics.CapturedTimer) {
 		for _, timer := range ts.metricsHandler.Timers() {
 			if timer.Name == "temporal_activity_succeed_endtoend_latency" {
