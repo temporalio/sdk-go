@@ -14,6 +14,7 @@ import (
 )
 
 func (ts *IntegrationTestSuite) TestQueryClosedWorkflowWithPendingSignal() {
+	ts.exportHistory(historyCorpusQueryBoundaryFactory)
 	ts.startClient()
 	worker.SetStickyWorkflowCacheSize(0)
 	defer worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)
@@ -106,6 +107,7 @@ func queryClosedWorkflowWithPendingSignal(ctx workflow.Context) error {
 }
 
 func (ts *IntegrationTestSuite) TestStaleQueryReplayBoundary() {
+	ts.exportHistory(historyCorpusQueryBoundaryFactory)
 	ts.startClient()
 	worker.SetStickyWorkflowCacheSize(0)
 	defer worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)

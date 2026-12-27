@@ -209,6 +209,26 @@ func (ts *IntegrationTestSuite) TestTwo() {
         self.assertNotIn("newIntegrationTestClient", released_result)
         self.assertEqual(2, released_result.count("defer ts.stageHistoryCorpus()"))
 
+    def test_serialization_client_backport_retains_codec_and_cleanup_order(self):
+        source = '''func (ts *IntegrationTestSuite) newSerCtxClientAndWorker(taskQueue string) {
+\tc, err := ts.newDefaultClient(func(options *client.Options) {
+\t\toptions.DataConverter = codecDC
+\t})
+}
+func (ts *IntegrationTestSuite) TestSerializationContext_EndToEnd() {
+\tdefer c.Close()
+\tdefer w.Stop()
+\toriginalBehavior()
+}
+type intTestNexusInput struct {}
+'''
+        patched = TOOLS["backport_serialization_context_capture"](source)
+        restored = patched.replace("\t\tts.observeHistoryClient(options)\n", "").replace(
+            "\tdefer ts.stageHistoryCorpus()\n", "")
+        self.assertEqual(source, restored)
+        self.assertIn("defer c.Close()\n\tdefer ts.stageHistoryCorpus()\n\tdefer w.Stop()", patched)
+        self.assertEqual(patched, TOOLS["backport_serialization_context_capture"](patched))
+
     def test_integration_codec_client_backport_preserves_converter(self):
         source = '''func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
 \tc, err := ts.newDefaultClient(func(options *client.Options) {

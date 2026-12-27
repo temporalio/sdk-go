@@ -91,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 205 test-local declarations are the sole maintained selection source.
+The 208 test-local declarations are the sole maintained selection source.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.
@@ -118,6 +118,11 @@ scenarios keep the same original named implementations across workers. Their
 plain factories preserve original workflow aliases and versioning behavior.
 This does not select an arbitrary V1/V2 implementation for the remaining
 deployment cases that register different code under one workflow type.
+The two query-boundary tests retain their original named workflows, including
+the original real-server no-command task response. The serialization-context
+end-to-end test uses its original signing codec and stages before its alternate
+client closes; no external storage or endpoint-dependent codec selector is
+substituted.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

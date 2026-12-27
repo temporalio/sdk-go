@@ -150,6 +150,25 @@ def backport_storage_inline_capture(text):
     return text[:start] + body + text[end:]
 
 
+def backport_serialization_context_capture(text):
+    start = text.find("func (ts *IntegrationTestSuite) newSerCtxClientAndWorker(")
+    end = text.find("\ntype intTestNexusInput ", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unreviewed original serialization client fixture")
+    body = text[start:end]
+    if "ts.observeHistoryClient(options)" not in body:
+        before = "\t\toptions.DataConverter = codecDC\n"
+        if body.count(before) != 1:
+            raise ValueError("Original serialization converter binding unavailable")
+        body = body.replace(before, before + "\t\tts.observeHistoryClient(options)\n", 1)
+    if "defer ts.stageHistoryCorpus()" not in body:
+        before = "\tdefer c.Close()\n"
+        if body.count(before) != 1:
+            raise ValueError("Original serialization client cleanup unavailable")
+        body = body.replace(before, before + "\tdefer ts.stageHistoryCorpus()\n", 1)
+    return text[:start] + body + text[end:]
+
+
 def backport_heartbeat_capture(text):
     if "newHistoryCorpusSuiteObserver" in text:
         return text
@@ -318,6 +337,8 @@ def prepare(revision, factory):
         ("test/worker_tuner_test.go", "test/history_corpus_tuner_test.go"),
         (("test/worker_versioning_test.go", "test/worker_deployment_test.go"),
          "test/history_corpus_versioning_test.go"),
+        ("test/query_replay_test.go", "test/history_corpus_query_boundary_test.go"),
+        ("test/serialization_context_test.go", "test/history_corpus_serialization_test.go"),
     ]:
         fixtures = (fixture,) if isinstance(fixture, str) else fixture
         if all((dest / path).exists() for path in fixtures) and git("ls-tree", "--name-only", factory, "--", optional_plumbing):
@@ -352,6 +373,9 @@ def prepare(revision, factory):
         if any(d["receiver"] == "ExternalStorageTestSuite" for d in declarations):
             storage_fixture = dest / "test/external_storage_test.go"
             storage_fixture.write_text(backport_storage_inline_capture(storage_fixture.read_text()))
+        if any(d["method"] == "TestSerializationContext_EndToEnd" for d in declarations):
+            serialization = dest / "test/serialization_context_test.go"
+            serialization.write_text(backport_serialization_context_capture(serialization.read_text()))
         shared = {
             "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
             "AsyncBindingsTestSuite": "test/bindings_test.go",

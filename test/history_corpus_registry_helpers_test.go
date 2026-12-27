@@ -38,6 +38,8 @@ func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newBindingsHistoryReplayer() })
 	require.NotPanics(t, func() { newLegacyVersioningHistoryReplayer() })
 	require.NotPanics(t, func() { newDeploymentBuildIDHistoryReplayer() })
+	require.NotPanics(t, func() { newQueryBoundaryHistoryReplayer() })
+	require.NotPanics(t, func() { newSerializationContextHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}
