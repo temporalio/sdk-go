@@ -22,8 +22,9 @@ type DynamicWorkflowTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	workflows  *Workflows
-	activities *Activities
+	workflows     *Workflows
+	activities    *Activities
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestDynamicWorkflowTestSuite(t *testing.T) {
@@ -32,6 +33,7 @@ func TestDynamicWorkflowTestSuite(t *testing.T) {
 
 func (ts *DynamicWorkflowTestSuite) SetupSuite() {
 	ts.Assertions = require.New(ts.T())
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.workflows = &Workflows{}
 	ts.activities = newActivities()
 	ts.NoError(ts.InitConfigAndNamespace())
@@ -46,6 +48,11 @@ func (ts *DynamicWorkflowTestSuite) TearDownSuite() {
 func (ts *DynamicWorkflowTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
+}
+
+func (ts *DynamicWorkflowTestSuite) TearDownTest() {
+	ts.historyCorpus.finish(ts.T())
 }
 
 func DynamicWorkflow(ctx workflow.Context, args converter.EncodedValues) (string, error) {
@@ -85,6 +92,7 @@ func DynamicActivity(ctx context.Context, args converter.EncodedValues) (string,
 }
 
 func (ts *DynamicWorkflowTestSuite) TestBasicDynamicWorkflowActivity() {
+	ts.exportHistory(historyCorpusDynamicFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 

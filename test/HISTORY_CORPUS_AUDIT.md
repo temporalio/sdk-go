@@ -188,3 +188,25 @@ include lexical owner types/imports as well as constructor/start locations;
 shadowed import aliases and opaque constructors remain unresolved. Combined
 with the earlier reviewed unit cases, these are evidence-backed non-server
 starts, not a file-wide exclusion or a reason to replace the tested environment.
+
+## Named shared-client fixtures
+
+`DynamicWorkflowTestSuite.TestBasicDynamicWorkflowActivity` retains the original
+dynamic handler and default options. The two `AsyncBindingsTestSuite` methods
+retain `EmptyWorkflowDefinitionFactory`, `SingleActivityWorkflowDefinitionFactory`,
+their `"empty"`/`"singleActivity"` registration names and original `ChildWorkflow`.
+Each suite declares capture locally and stages before closing its original
+client. Observation is configured before namespace setup because readiness
+probing may create that same client; bootstrap RPCs do not acquire test ownership.
+
+The dynamic versioning method remains a separate configuration review: it uses
+`EmptyDynamic` with `LoadDynamicRuntimeOptions`, rather than the opted-in basic
+dynamic handler. Do not infer its recipe from the shared suite.
+
+`IntegrationTestSuite.TestHeaderCodec` is a concrete payload-restoration blocker,
+not a blanket codec exclusion. Its original client uses threshold-1 external
+storage and context-signed, compressed headers; its original replayer reuses
+the populated memory driver and context propagator. Export requires retaining
+the original referenced payload bytes and keys and restoring the exact converter,
+driver and propagator. The current trusted-corpus sidecar contract rejects
+external payload restoration. No inline replacement or re-encoding is approved.

@@ -34,6 +34,8 @@ func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newWorkerCommandHistoryReplayer() })
 	require.NotPanics(t, func() { newCancellationCauseHistoryReplayer() })
 	require.NotPanics(t, func() { newTransferTypesHistoryReplayer() })
+	require.NotPanics(t, func() { newDynamicHistoryReplayer() })
+	require.NotPanics(t, func() { newBindingsHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}
@@ -58,6 +60,31 @@ func TestHistoryCorpusSuiteObserverDisabled(t *testing.T) {
 	observer.finish(t)
 }
 
+func TestHistoryCorpusSharedClientOptionsPreserveOriginalConfiguration(t *testing.T) {
+	base := &ConfigAndClientSuiteBase{config: Config{Namespace: "original-namespace", ServiceAddr: "localhost:7233"}}
+	var observer *historyCorpusSuiteObserver
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", "")
+	base.configureHistoryCorpusSuite(func() *testing.T { return t }, &observer)
+	require.Nil(t, base.historyCorpusClientOptions)
+	require.Nil(t, observer)
+
+	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", t.TempDir())
+	base.configureHistoryCorpusSuite(func() *testing.T { return t }, &observer)
+	originalConverter := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), converter.NewZlibCodec(converter.ZlibCodecOptions{}))
+	options := base.newDefaultClientOptions(func(options *client.Options) {
+		options.Identity = "original-client"
+		options.DataConverter = originalConverter
+		options.ConnectionOptions.DialOptions = []grpc.DialOption{grpc.WithUserAgent("original-agent")}
+	})
+	require.NotNil(t, observer)
+	require.Equal(t, "original-namespace", observer.options.Namespace)
+	require.Equal(t, "original-client", observer.options.Identity)
+	require.Same(t, originalConverter, observer.options.DataConverter)
+	require.Same(t, originalConverter, options.DataConverter)
+	require.Len(t, options.ConnectionOptions.DialOptions, 2, "retain original option and append observation")
+	require.Nil(t, observer.owner, "namespace/bootstrap setup must not acquire a test owner")
+}
+
 func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 	root := historyCorpusGit(t, "rev-parse", "--show-toplevel")
 	command := exec.Command("go", "run", "./internal/cmd/history-inventory", "-declarations")
@@ -75,8 +102,10 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		selectedIDs[declaration.ID] = true
 	}
 	for runner, fixture := range map[string]interface{}{
-		"TestIntegrationSuite":     &IntegrationTestSuite{},
-		"TestWorkerHeartbeatSuite": &WorkerHeartbeatTestSuite{},
+		"TestIntegrationSuite":         &IntegrationTestSuite{},
+		"TestWorkerHeartbeatSuite":     &WorkerHeartbeatTestSuite{},
+		"TestDynamicWorkflowTestSuite": &DynamicWorkflowTestSuite{},
+		"TestAsyncBindingsTestSuite":   &AsyncBindingsTestSuite{},
 	} {
 		typ := reflect.TypeOf(fixture)
 		for i := 0; i < typ.NumMethod(); i++ {

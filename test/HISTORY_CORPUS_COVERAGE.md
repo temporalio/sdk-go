@@ -40,6 +40,14 @@ conversion and named-workflow factory: `TestWorkerHeartbeatWithActivityInFlight`
 call counter), and `TestWorkerHeartbeatWorkflowTaskProcessed` (`simpleWorkflow`,
 three awaited runs). Opt-in status still does not establish runtime success.
 
+Two other shared-client fixture roots now have explicit lifecycle owners:
+`DynamicWorkflowTestSuite.TestBasicDynamicWorkflowActivity` registers the
+original `DynamicWorkflow` dynamic handler, and the two `AsyncBindingsTestSuite`
+methods register the original asynchronous definition factories and child.
+Observation is installed before namespace initialization can construct the
+original suite client. Bootstrap starts remain ownerless. The original worker
+setup/stop operations are unchanged, and replay uses separate exact factories.
+
 ### Remaining heartbeat-method accounting
 
 All entries refer to original methods in `worker_heartbeat_test.go`.
@@ -83,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 148 test-local declarations are the sole maintained selection source.
+The 151 test-local declarations are the sole maintained selection source.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never
