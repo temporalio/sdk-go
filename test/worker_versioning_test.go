@@ -24,8 +24,9 @@ type WorkerVersioningTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	workflows  *Workflows
-	activities *Activities
+	historyCorpus *historyCorpusSuiteObserver
+	workflows     *Workflows
+	activities    *Activities
 }
 
 func TestWorkerVersioningTestSuite(t *testing.T) {
@@ -34,6 +35,7 @@ func TestWorkerVersioningTestSuite(t *testing.T) {
 }
 
 func (ts *WorkerVersioningTestSuite) SetupSuite() {
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.Assertions = require.New(ts.T())
 	ts.workflows = &Workflows{}
 	ts.activities = newActivities()
@@ -49,6 +51,11 @@ func (ts *WorkerVersioningTestSuite) TearDownSuite() {
 func (ts *WorkerVersioningTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
+}
+
+func (ts *WorkerVersioningTestSuite) TearDownTest() {
+	ts.historyCorpus.finish(ts.T())
 }
 
 func (ts *WorkerVersioningTestSuite) TestManipulateVersionSets() {
@@ -365,6 +372,7 @@ func (ts *WorkerVersioningTestSuite) TestConflictTokens() {
 }
 
 func (ts *WorkerVersioningTestSuite) TestTwoWorkersGetDifferentTasks() {
+	ts.exportHistory()
 	// TODO: Unskip this test, it is flaky with server 1.25.0-rc.0
 	if os.Getenv("DISABLE_SERVER_1_25_TESTS") != "" {
 		ts.T().SkipNow()
@@ -440,6 +448,7 @@ func (ts *WorkerVersioningTestSuite) TestTwoWorkersGetDifferentTasks() {
 }
 
 func (ts *WorkerVersioningTestSuite) TestTwoWorkersGetDifferentTasksWithRules() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -815,6 +824,7 @@ func (ts *WorkerVersioningTestSuite) TestReachabilityVersionsWithRules() {
 }
 
 func (ts *WorkerVersioningTestSuite) TestTaskQueueStats() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_BACKLOG_STATS_TESTS") != "" {
 		ts.T().SkipNow()
 	}
@@ -926,6 +936,7 @@ func (ts *WorkerVersioningTestSuite) TestTaskQueueStats() {
 }
 
 func (ts *WorkerVersioningTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
+	ts.exportHistory()
 	// TODO: Unskip this test, it is flaky with server 1.25.0-rc.0
 	if os.Getenv("DISABLE_SERVER_1_25_TESTS") != "" {
 		ts.T().SkipNow()
@@ -1013,6 +1024,7 @@ func (ts *WorkerVersioningTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
 }
 
 func (ts *WorkerVersioningTestSuite) TestBuildIDChangesOverWorkflowLifetimeWithRules() {
+	ts.exportHistory()
 	// TODO: Unskip this test, it is flaky with server 1.25.0-rc.0
 	if os.Getenv("DISABLE_SERVER_1_25_TESTS") != "" {
 		ts.T().SkipNow()

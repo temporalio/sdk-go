@@ -34,9 +34,10 @@ type WorkerDeploymentTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	workflows  *Workflows
-	workflows2 *Workflows
-	activities *Activities
+	historyCorpus *historyCorpusSuiteObserver
+	workflows     *Workflows
+	workflows2    *Workflows
+	activities    *Activities
 }
 
 func TestWorkerDeploymentTestSuite(t *testing.T) {
@@ -44,6 +45,7 @@ func TestWorkerDeploymentTestSuite(t *testing.T) {
 }
 
 func (ts *WorkerDeploymentTestSuite) SetupSuite() {
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.Assertions = require.New(ts.T())
 	ts.workflows = &Workflows{}
 	ts.activities = newActivities()
@@ -59,6 +61,11 @@ func (ts *WorkerDeploymentTestSuite) TearDownSuite() {
 func (ts *WorkerDeploymentTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
+}
+
+func (ts *WorkerDeploymentTestSuite) TearDownTest() {
+	ts.historyCorpus.finish(ts.T())
 }
 
 func (ts *WorkerDeploymentTestSuite) waitForWorkerDeployment(ctx context.Context, dHandle client.WorkerDeploymentHandle) {
@@ -273,6 +280,7 @@ func (ts *WorkerDeploymentTestSuite) runWorkflowAndCheckV1(ctx context.Context, 
 }
 
 func (ts *WorkerDeploymentTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_SERVER_1_27_TESTS") != "" {
 		ts.T().Skip("temporal server 1.27+ required")
 	}
@@ -409,6 +417,7 @@ func (ts *WorkerDeploymentTestSuite) TestBuildIDChangesOverWorkflowLifetime() {
 }
 
 func (ts *WorkerDeploymentTestSuite) TestBuildIDWithSession() {
+	ts.exportHistory()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
