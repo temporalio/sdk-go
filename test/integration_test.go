@@ -310,6 +310,7 @@ func (ts *IntegrationTestSuite) TearDownTest() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1474,6 +1475,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflowWithInterceptorError() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflowWithStubbornGrpcError() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1806,6 +1808,7 @@ func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerViaDeferAfterWFTFailure() {
+	ts.exportHistory()
 	// NOTE: Uses test name to adjust worker options to make panic fail WFT
 	err := ts.executeWorkflow("test-cancel-timer-via-defer", ts.workflows.CancelTimerViaDeferAfterWFTFailure, nil)
 	ts.NoError(err)
@@ -6910,6 +6913,7 @@ func (ts *IntegrationTestSuite) TestScheduleCreate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleTypedSearchAttributes() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	scheduleID := "test-schedule-typed-search-attributes"
@@ -6945,6 +6949,7 @@ func (ts *IntegrationTestSuite) TestScheduleTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleWorkflowActionTypedSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -8301,6 +8306,7 @@ func (ts *IntegrationTestSuite) TestUserMetadata() {
 }
 
 func (ts *IntegrationTestSuite) TestTaskQueuePriority() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_PRIORITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
@@ -9416,6 +9422,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityCompleteWithinGracefulShutdown(
 }
 
 func (ts *IntegrationTestSuite) TestShutdownDuringActiveTimerActivityWorkflows() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
