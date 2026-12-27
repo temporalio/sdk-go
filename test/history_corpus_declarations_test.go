@@ -71,3 +71,7 @@ func (ts *WorkerHeartbeatTestSuite) exportHistory(recipes ...string) {
 		ts.historyCorpus.activate(ts.T())
 	}
 }
+
+func exportHistory(t *testing.T, recipe string) {
+	declareHistoryCorpus(t, recipe)
+}

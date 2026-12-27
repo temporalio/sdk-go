@@ -61,12 +61,23 @@ func TestDeclarationDiscoveryUsesActualMethodsAndRecipes(t *testing.T) {
 	if err != nil || committed[1].Method != "TestRenamed" {
 		t.Fatalf("committed discovery read working edits: %+v %v", committed, err)
 	}
+	standaloneSource := declarationFixtureSource +
+		"\nfunc TestStandalone(t *T) { exportHistory(t, customRecipe); runOriginalWorkflow() }\n"
+	standalone, err := discoverDeclarations(declarationFixture(t, standaloneSource), "")
+	if err != nil || len(standalone) != 3 ||
+		standalone[2].ID != "TestStandalone" || standalone[2].Runner != "TestStandalone" ||
+		standalone[2].Receiver != "" || standalone[2].Recipe != "example:custom" {
+		t.Fatalf("original standalone declaration not reconstructed: %+v %v", standalone, err)
+	}
 }
 
 func TestDeclarationDiscoveryRejectsLateOrUnresolvedRecipes(t *testing.T) {
 	for name, source := range map[string]string{
-		"late":           strings.Replace(declarationFixtureSource, "s.exportHistory();", "setup(); s.exportHistory();", 1),
-		"unknown-recipe": strings.Replace(declarationFixtureSource, "s.exportHistory(customRecipe)", "s.exportHistory(missingRecipe)", 1),
+		"late":              strings.Replace(declarationFixtureSource, "s.exportHistory();", "setup(); s.exportHistory();", 1),
+		"unknown-recipe":    strings.Replace(declarationFixtureSource, "s.exportHistory(customRecipe)", "s.exportHistory(missingRecipe)", 1),
+		"standalone-recipe": declarationFixtureSource + "\nfunc TestStandalone(t *T) { exportHistory(t) }\n",
+		"standalone-subtests": declarationFixtureSource +
+			"\nfunc TestStandalone(t *T) { exportHistory(t, customRecipe); t.Run(\"variant\", func(t *T) {}) }\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := discoverDeclarations(declarationFixture(t, source), "")

@@ -67,6 +67,7 @@ const historyCorpusCancellationCauseFactory = "go.temporal.io/sdk/test:newCancel
 const historyCorpusTransferTypesFactory = "go.temporal.io/sdk/test:newTransferTypesHistoryReplayer"
 const historyCorpusDynamicFactory = "go.temporal.io/sdk/test:newDynamicHistoryReplayer"
 const historyCorpusBindingsFactory = "go.temporal.io/sdk/test:newBindingsHistoryReplayer"
+const historyCorpusNexusRunFactory = "go.temporal.io/sdk/test:newNexusRunHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusIntegrationFactory:       newHistoryCorpusReplayer,
@@ -77,6 +78,26 @@ var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusTransferTypesFactory:     newTransferTypesHistoryReplayer,
 	historyCorpusDynamicFactory:           newDynamicHistoryReplayer,
 	historyCorpusBindingsFactory:          newBindingsHistoryReplayer,
+	historyCorpusNexusRunFactory:          newNexusRunHistoryReplayer,
+}
+
+func newNexusRunHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflow(waitForCancelWorkflow)
+	return r
+}
+
+func observeNexusHistoryClient(t *testing.T, options *client.Options, getClient func() client.Client) {
+	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
+		return
+	}
+	if _, declared := historyCorpusDeclarationFor(t); !declared {
+		return
+	}
+	observer := newHistoryCorpusSuiteObserver(options, func() *testing.T { return t }, getClient)
+	observer.begin(t)
+	observer.activate(t)
+	t.Cleanup(func() { observer.finish(t) })
 }
 
 func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {

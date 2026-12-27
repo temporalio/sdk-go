@@ -698,7 +698,11 @@ func runRevision(root, output, sourceRevision string) error {
 				t.Reason += "; factory constant could not be resolved"
 			}
 		}
-		if declaration, ok := declarationsByID[t.Runner+"/"+f.name]; ok && dir == "test" {
+		declarationID := t.Runner + "/" + f.name
+		if f.receiver == "" {
+			declarationID = f.name
+		}
+		if declaration, ok := declarationsByID[declarationID]; ok && dir == "test" {
 			t.Disposition = "export-opt-in"
 			t.Factory = declaration.Recipe
 			t.Reason = fmt.Sprintf("%s:%d declares exportHistory as its first statement; fixture owns runtime attribution; replay receipts remain separate evidence", declaration.File, declaration.Line)

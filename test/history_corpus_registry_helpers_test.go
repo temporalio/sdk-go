@@ -98,7 +98,8 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 	selectedIDs := map[string]bool{}
 	for _, declaration := range declarations {
 		parts := strings.Split(declaration.ID, "/")
-		methods[parts[1]] = true
+		require.True(t, len(parts) == 1 || len(parts) == 2, "unsupported declared test hierarchy: %s", declaration.ID)
+		methods[parts[len(parts)-1]] = true
 		selectedIDs[declaration.ID] = true
 	}
 	for runner, fixture := range map[string]interface{}{

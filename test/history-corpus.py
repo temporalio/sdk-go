@@ -68,9 +68,14 @@ def declaration_selection(declarations):
 
 
 def backport_declaration(text, declaration):
+    standalone = not declaration["receiver"]
+    receiver_pattern = (r"(?P<test>\w+) \*[\w.]+"
+                        if standalone else r"[^\n]*")
+    function_pattern = (r"(^func " if standalone else
+                        r"(^func \(\w+ \*" + re.escape(declaration["receiver"]) + r"\) ")
     opening = re.compile(
-        r"(^func \(\w+ \*" + re.escape(declaration["receiver"]) + r"\) "
-        + re.escape(declaration["method"]) + r"\([^\n]*\) \{\n)", re.M
+        function_pattern + re.escape(declaration["method"]) +
+        r"\(" + receiver_pattern + r"\) \{\n)", re.M
     )
     matches = list(opening.finditer(text))
     if not matches:
@@ -78,13 +83,41 @@ def backport_declaration(text, declaration):
     if len(matches) != 1:
         raise ValueError(f"Ambiguous original declaration: {declaration['id']}")
     match = matches[0]
-    receiver = re.search(r"\((\w+) \*", match.group(1)).group(1)
     following = text[match.end():]
-    if re.match(r"\s*" + receiver + r"\.exportHistory\(", following):
+    receiver = (match.group("test") if standalone else
+                re.search(r"\((\w+) \*", match.group(1)).group(1))
+    call = "exportHistory(" if standalone else receiver + ".exportHistory("
+    if re.match(r"\s*" + re.escape(call), following):
         return text, True
     # Explicit recipes avoid depending on a newer fixture's implicit defaults.
-    statement = "\t" + receiver + ".exportHistory(" + json.dumps(declaration["recipe"]) + ")\n"
+    arguments = (receiver + ", " if standalone else "") + json.dumps(declaration["recipe"])
+    statement = "\t" + call + arguments + ")\n"
     return text[:match.end()] + statement + following, True
+
+
+def backport_nexus_context_capture(text):
+    if "observeNexusHistoryClient(t," in text:
+        return text
+    opening = text.find("func newTestContext(")
+    if opening < 0:
+        raise ValueError("Original Nexus context helper unavailable")
+    following = re.search(r"^func ", text[opening + 1:], re.M)
+    end = opening + 1 + following.start() if following else len(text)
+    body = text[opening:end]
+    edits = [
+        ("\tc, err := clientBase.newDefaultClientContext(",
+         "\tvar historyClient client.Client\n\tc, err := clientBase.newDefaultClientContext("),
+        ("\t\tclientOptions.DataConverter = options.dataConverter\n",
+         "\t\tclientOptions.DataConverter = options.dataConverter\n"
+         "\t\tobserveNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })\n"),
+        ("\t})\n\trequire.NoError(t, err)\n",
+         "\t})\n\trequire.NoError(t, err)\n\thistoryClient = c\n"),
+    ]
+    for before, after in edits:
+        if body.count(before) != 1:
+            raise ValueError(f"Unreviewed original Nexus context lifecycle: {before!r}")
+        body = body.replace(before, after, 1)
+    return text[:opening] + body + text[end:]
 
 
 def backport_heartbeat_capture(text):
@@ -269,6 +302,9 @@ def prepare(revision, factory):
         (dest / "declaration-backport.json").write_text(json.dumps(
             {"declared_original_methods": migrated, "missing_original_methods": missing}, indent=2
         ) + "\n")
+        if any(not d["receiver"] and d["file"] == "test/nexus_test.go" for d in declarations):
+            nexus_context = dest / "test/nexus_test.go"
+            nexus_context.write_text(backport_nexus_context_capture(nexus_context.read_text()))
         shared = {
             "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
             "AsyncBindingsTestSuite": "test/bindings_test.go",

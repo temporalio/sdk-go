@@ -100,6 +100,36 @@ func (ts *{receiver}) SetupTest() {{
         )
         with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
             TOOLS["declaration_selection"]([])
+        standalone = dict(declaration, id="TestStandalone", receiver="",
+                          runner="TestStandalone", method="TestStandalone")
+        original_standalone = "func TestStandalone(test *testing.T) {\n\toriginalBehavior()\n}\n"
+        patched_standalone, found = TOOLS["backport_declaration"](original_standalone, standalone)
+        self.assertTrue(found)
+        self.assertEqual(
+            original_standalone.replace("{\n", '{\n\texportHistory(test, "example:original-recipe")\n', 1),
+            patched_standalone,
+        )
+        self.assertEqual((patched_standalone, True),
+                         TOOLS["backport_declaration"](patched_standalone, standalone))
+
+    def test_nexus_context_backport_preserves_original_client_options(self):
+        original = '''func newTestContext(t *testing.T, ctx context.Context, optionFuncs ...testContextOption) *testContext {
+\tc, err := clientBase.newDefaultClientContext(ctx, func(clientOptions *client.Options) {
+\t\tclientOptions.DataConverter = options.dataConverter
+\t})
+\trequire.NoError(t, err)
+\treturn originalContext(c)
+}
+func nextOriginalHelper() {}
+'''
+        patched = TOOLS["backport_nexus_context_capture"](original)
+        restored = patched.replace("\tvar historyClient client.Client\n", "").replace(
+            "\t\tobserveNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })\n", ""
+        ).replace("\thistoryClient = c\n", "")
+        self.assertEqual(original, restored)
+        self.assertEqual(patched, TOOLS["backport_nexus_context_capture"](patched))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            TOOLS["backport_nexus_context_capture"]("unknown")
 
     def test_transfer_client_backport_stages_before_original_close(self):
         source = '''func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
