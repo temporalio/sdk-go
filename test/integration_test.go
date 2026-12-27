@@ -731,6 +731,7 @@ func (ts *IntegrationTestSuite) TestDeadlockDetectionViaLocalActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityNextRetryDelay() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var activityExecutionTime time.Duration
@@ -1121,6 +1122,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewCarryOver() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewOmitsUnsetSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -2548,6 +2550,7 @@ func (ts *IntegrationTestSuite) TestUpdateWorkflowCancelled() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithMutex() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2616,6 +2619,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithMutex() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithSemaphore() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -2999,6 +3003,7 @@ func (ts *IntegrationTestSuite) TestStartDelaySignalWithStart() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWithStartIdConflictPolicy() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -3259,6 +3264,7 @@ func (ts *IntegrationTestSuite) TestResetWorkflowExecutionWithUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowExecutionUpdateDeadline() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -3289,6 +3295,7 @@ func (ts *IntegrationTestSuite) TestWorkflowExecutionUpdateDeadline() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowExecutionUpdateCancelled() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -3522,6 +3529,7 @@ func (ts *IntegrationTestSuite) TestCancelChildAndExecuteActivityRace() {
 }
 
 func (ts *IntegrationTestSuite) TestQueryWorkflowRejectNotOpen() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -3570,6 +3578,7 @@ func (ts *IntegrationTestSuite) TestQueryWorkflowRejectNotOpen() {
 }
 
 func (ts *IntegrationTestSuite) TestQueryWorkflowRejectNotCompleteCleanly() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -9358,6 +9367,7 @@ func (ts *IntegrationTestSuite) TestPartialHistoryReplayFuzzer() {
 }
 
 func (ts *IntegrationTestSuite) TestRawValue() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -9382,6 +9392,7 @@ func (ts *IntegrationTestSuite) TestRawValue() {
 }
 
 func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -9395,6 +9406,7 @@ func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
 	zlibConv := converter.NewCodecDataConverter(dc, converter.NewZlibCodec(converter.ZlibCodecOptions{}))
 	c, err := ts.newDefaultClient(func(options *client.Options) {
 		options.DataConverter = zlibConv
+		ts.observeHistoryClient(options)
 	})
 	defer c.Close()
 	ts.NoError(err)

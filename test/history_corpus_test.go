@@ -32,7 +32,7 @@ import (
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
 	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
 	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
-		Interceptors: []interceptor.WorkerInterceptor{aliases},
+		Interceptors: []interceptor.WorkerInterceptor{newTracingInterceptor(), newSignalInterceptor(), aliases},
 		ContextPropagators: []workflow.ContextPropagator{
 			NewKeysPropagator([]string{testContextKey1}),
 			NewKeysPropagator([]string{testContextKey2}),
