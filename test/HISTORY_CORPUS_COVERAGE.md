@@ -91,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 178 test-local declarations are the sole maintained selection source.
+The 184 test-local declarations are the sole maintained selection source.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.
@@ -99,6 +99,11 @@ with a separate no-interceptor replay factory. It is not a method on a suite.
 declared with its original named small-payload workflow and a plain factory.
 The original test asserts that no storage operations occurred; this does not
 claim opaque-reference or sidecar coverage for the other storage scenarios.
+The five `WorkflowRandomTestSuite` methods preserve original named implementations
+for run IDs, reset points and continue-as-new. `WorkflowReadOnlyTestSuite.TestIsReadOnly`
+preserves its original named workflow, recorder initialization and plugin.
+These factories are staged only when the producing revision contains the
+corresponding original fixture files; missing original methods remain reported.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

@@ -53,7 +53,11 @@ func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions(opts ...ConfigureCli
         patched = TOOLS["backport_shared_client_options"](base)
         self.assertLess(patched.index("opt(&options)"), patched.index("historyCorpusClientOptions(&options)"))
         self.assertEqual(patched, TOOLS["backport_shared_client_options"](patched))
-        for receiver, teardown in [("DynamicWorkflowTestSuite", ""), ("AsyncBindingsTestSuite", "originalWorkerStop()")]:
+        for receiver, teardown in [
+            ("DynamicWorkflowTestSuite", ""), ("AsyncBindingsTestSuite", "originalWorkerStop()"),
+            ("WorkflowRandomTestSuite", "originalWorkerStop()"),
+            ("WorkflowReadOnlyTestSuite", "originalWorkerStop()"),
+        ]:
             original = f'''type {receiver} struct {{
 \tConfigAndClientSuiteBase
 }}
