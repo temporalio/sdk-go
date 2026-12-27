@@ -311,13 +311,13 @@ def prepare(revision, factory):
                  "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
-    for fixture, plumbing in [
+    for fixture, optional_plumbing in [
         ("test/workflow_random_test.go", "test/history_corpus_random_test.go"),
         ("test/workflow_readonly_test.go", "test/history_corpus_readonly_test.go"),
     ]:
-        if (dest / fixture).exists() and git("ls-tree", "--name-only", factory, "--", plumbing):
-            (dest / plumbing).write_bytes(subprocess.check_output(
-                ["git", "-C", str(ROOT), "show", f"{factory}:{plumbing}"]
+        if (dest / fixture).exists() and git("ls-tree", "--name-only", factory, "--", optional_plumbing):
+            (dest / optional_plumbing).write_bytes(subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{factory}:{optional_plumbing}"]
             ))
     heartbeat = dest / "test/worker_heartbeat_test.go"
     if (dest / "test/history_corpus_registry_test.go").exists():
