@@ -391,7 +391,7 @@ func run(root, output string) error {
 				}
 			}
 			f.key = pkg + ":" + f.receiver + "." + f.name
-			f.environments = environmentStarts(fset, path, fd)
+			f.environments = environmentStarts(fset, path, fd, imports[path])
 			ast.Inspect(fd.Body, func(node ast.Node) bool {
 				if lit, ok := node.(*ast.CompositeLit); ok {
 					f.variants = append(f.variants, tableVariants(fset, path, lit)...)

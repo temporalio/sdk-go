@@ -31,6 +31,9 @@ lexical `NewTestWorkflowEnvironment` constructor. Shadowed clients, reassigned
 bindings and address-escaped bindings are not linked. These are constructor/use
 witnesses, not automatic exclusions: confirm SDK constructor ownership and the
 mock-service implementation before accounting for a row as in-memory-only.
+For locally declared constructor owners, the witnesses also report the explicit
+Go type and resolved import path. A shadowed package alias or opaque factory
+does not establish SDK ownership. No whole-program type inference is attempted.
 
 Shared `SetupSuite`/`TearDownSuite` starts are not attributed as test-body starts.
 For example, namespace-readiness bootstrap does not make a metadata-only schedule
