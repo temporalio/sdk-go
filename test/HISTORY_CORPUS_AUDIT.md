@@ -210,3 +210,51 @@ the populated memory driver and context propagator. Export requires retaining
 the original referenced payload bytes and keys and restoring the exact converter,
 driver and propagator. The current trusted-corpus sidecar contract rejects
 external payload restoration. No inline replacement or re-encoding is approved.
+
+## Non-producing and mocked RPC definitions
+
+The following additional source reviews are definition-specific. They do not
+exclude neighboring methods merely because they share a suite or file:
+
+- Five main integration replay methods (`TestActivityCancelUsingReplay`,
+  `TestActivityStartedAtSameTimeAsTimerCancel_Replay`,
+  `TestCancelTimerAfterActivity_Replay`,
+  `TestWorkflowWithParallelLocalActivitiesUsingReplay`, and
+  `TestWorkflowWithParallelSideEffectsUsingReplay`) only consume committed JSON
+  histories. They create no new workflow executions.
+- `TestNoVersioningBehaviorPanics` only checks versioning registration panics
+  and worker start/stop; `TestNumPollersCounter` only observes poller gauges.
+- `TestScheduleCalendarDefault` remains paused. `TestScheduleCreateDuplicate`
+  and `TestSchedulePause` use empty tick specifications and no trigger/backfill.
+  The action helper only constructs metadata, so these three methods produce
+  no scheduled workflow actions.
+- 51 reviewed `workflowRunSuite`/`workflowClientTestSuite` definitions in
+  `internal/internal_workflow_client_test.go` use the original suite clients
+  created by `NewServiceClient` over injected `MockWorkflowServiceClient`
+  objects with nil transport connections. Their converter-specific replacements
+  retain the same mock; local `client` variables are explicit type assertions
+  of that client. Each record preserves its start/expectation locations and
+  source hash. Mock start responses and fabricated histories are not server
+  recordings.
+- Two `mocks/mock_test.go` client/reset methods use explicit testify mock
+  objects. The two start/update-with-start serialization-context methods use
+  `newSerCtxMockClient`. The standalone update-result-timeout and stored-result
+  methods construct a gomock service locally. The empty-page iterator method
+  consumes a fabricated mock response. None creates a real Temporal execution.
+- The three payload-codec gRPC-interceptor methods use `startTestGRPCServer`.
+  Its local `testGRPCServer.StartWorkflowExecution` only stores the request
+  and returns an empty response. An actual socket does not make this a Temporal
+  server or a source of workflow histories.
+- Three `ScalableTaskPollerSuite` methods inspect slot-supplier fields,
+  concurrent gauge publication and poller initialization panics. They exercise
+  local callbacks/probe pollers, not workflow execution.
+
+Ten further local-environment methods were reviewed manually because they
+reassign `env`: `TestWorkflowIDInsideTestWorkflow`, `Test_ChildWithChild`,
+`Test_MockActivityWait`, `Test_MockActivityWaitFn`, `Test_MockUpsertMemo`,
+`Test_MockUpsertSearchAttributes`, `Test_MockUpsertTypedSearchAttributes`,
+`Test_MockWorkflowWait`, `Test_WorkflowHeartbeatMock`, and
+`Test_WorkflowRegistration`. Every initialization/reassignment in each method
+constructs the original SDK in-memory environment. The lexical discovery
+remains conservative about reassignment; these explicit source reviews are
+not a general alias-interpreter or automatic exclusion rule.
