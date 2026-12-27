@@ -1,0 +1,104 @@
+import runpy
+from pathlib import Path
+import unittest
+
+
+TOOLS = runpy.run_path(str(Path(__file__).with_name("history-corpus.py")))
+
+
+class HistoryCorpusSelectionTests(unittest.TestCase):
+    def test_selection_uses_only_enabled_committed_map_entries(self):
+        definitions = TOOLS["parse_history_definitions"](
+            '''var historyCorpusTests = map[string]bool{
+    "TestZulu": true,
+    "TestDisabled": false,
+    "TestAlpha_Subcase": true,
+}
+var unrelated = map[string]bool{"TestOutside": true}
+'''
+        )
+        self.assertEqual(["TestAlpha_Subcase", "TestZulu"], definitions)
+        self.assertEqual(
+            "TestIntegrationSuite/^(TestAlpha_Subcase|TestZulu)$",
+            TOOLS["selection_regex"](definitions),
+        )
+
+    def test_missing_map_fails_instead_of_selecting_the_entire_suite(self):
+        with self.assertRaisesRegex(ValueError, "literal map"):
+            TOOLS["parse_history_definitions"]("package test_test")
+
+    def test_shared_suite_selection(self):
+        definitions = TOOLS["parse_suite_definitions"](
+            'var historyCorpusSuiteTests = map[string]string{\n'
+            '"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic": historyCorpusHeartbeatFactory,\n}'
+        )
+        self.assertEqual(
+            "^(TestIntegrationSuite|TestWorkerHeartbeatSuite)$/^(TestBasic|TestWorkerHeartbeatBasic)$",
+            TOOLS["selection_regex"](["TestBasic"], definitions),
+        )
+
+    def test_unknown_shared_lifecycle_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "workflow unavailable"):
+            TOOLS["backport_heartbeat_capture"]("package test_test")
+
+    def test_declaration_selector_and_capture_only_backport(self):
+        declaration = {
+            "id": "TestOriginalSuite/TestOriginal", "receiver": "OriginalSuite",
+            "runner": "TestOriginalSuite", "method": "TestOriginal",
+            "recipe": "example:original-recipe",
+        }
+        original = "func (s *OriginalSuite) TestOriginal() {\n\toriginalBehavior()\n}\n"
+        patched, found = TOOLS["backport_declaration"](original, declaration)
+        self.assertTrue(found)
+        self.assertEqual(
+            original.replace("{\n", '{\n\ts.exportHistory("example:original-recipe")\n', 1),
+            patched,
+        )
+        self.assertEqual((patched, True), TOOLS["backport_declaration"](patched, declaration))
+        self.assertEqual((original, False), TOOLS["backport_declaration"](
+            original, dict(declaration, method="TestAbsent")
+        ))
+        self.assertEqual(
+            "^(TestOriginalSuite)$/^(TestOriginal)$",
+            TOOLS["declaration_selection"]([declaration]),
+        )
+        with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
+            TOOLS["declaration_selection"]([])
+
+    def test_alternate_client_backport_preserves_original_options(self):
+        original = '''func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
+    // original plugin options
+\t\toptions.Plugins = []client.Plugin{clientPlugin}
+}
+func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) client.Client {
+\tc, err := ts.newDefaultClient(func(options *client.Options) {
+\t\toptions.ConnectionOptions.DialOptions = []grpc.DialOption{
+\t\t\tgrpc.WithUnaryInterceptor(originalObserver),
+\t\t}
+\t})
+}
+'''
+        patched = TOOLS["backport_heartbeat_alternate_clients"](original)
+        self.assertEqual(2, patched.count("ts.observeHistoryClient(options)"))
+        self.assertEqual(original, patched.replace("\t\tts.observeHistoryClient(options)\n", ""))
+        self.assertEqual(patched, TOOLS["backport_heartbeat_alternate_clients"](patched))
+        inline = original.replace("newWorkerCommandClient(ctx context.Context) client.Client", "TestActivityCancelDeliveredWithoutHeartbeat()")
+        self.assertEqual(2, TOOLS["backport_heartbeat_alternate_clients"](inline).count("ts.observeHistoryClient(options)"))
+        suite_owned = original[:original.index("func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient")] + '''func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
+\tw := worker.New(ts.client, tq, worker.Options{})
+\trun, err := ts.client.ExecuteWorkflow(ctx, opts, originalWorkflow)
+}
+'''
+        self.assertEqual(1, TOOLS["backport_heartbeat_alternate_clients"](suite_owned).count("ts.observeHistoryClient(options)"))
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            TOOLS["backport_heartbeat_alternate_clients"]("package test_test")
+
+    def test_empty_selection_fails_instead_of_matching_every_test(self):
+        with self.assertRaisesRegex(ValueError, "no explicit test opt-ins"):
+            TOOLS["parse_history_definitions"](
+                'var historyCorpusTests = map[string]bool{\n"TestDisabled": false,\n}'
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

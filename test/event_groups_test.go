@@ -49,6 +49,7 @@ import (
 //     child context still requests cancel and inherits the start command's groups.
 
 func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -83,6 +84,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -111,6 +113,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -133,6 +136,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -153,6 +157,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Child() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -175,6 +180,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Child() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_External() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -193,6 +199,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_External() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -220,6 +227,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -252,6 +260,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -276,6 +285,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -363,6 +373,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConvert
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -381,6 +392,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -410,6 +422,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -431,6 +444,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -463,6 +477,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -496,6 +511,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}

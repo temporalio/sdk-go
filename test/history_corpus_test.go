@@ -1,0 +1,498 @@
+package test_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
+	ilog "go.temporal.io/sdk/internal/log"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+func newHistoryCorpusReplayer() worker.WorkflowReplayer {
+	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
+	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		Interceptors: []interceptor.WorkerInterceptor{aliases},
+		ContextPropagators: []workflow.ContextPropagator{
+			NewKeysPropagator([]string{testContextKey1}),
+			NewKeysPropagator([]string{testContextKey2}),
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	w := &Workflows{}
+	registrations := &historyCorpusRegistrationAdapter{Replayer: r, Aliases: aliases.Aliases}
+	w.register(registrations)
+	newActivities().register(registrations)
+	for _, f := range []interface{}{
+		eventGroupsCommandsWorkflow, eventGroupsLocalActivityBackoffWorkflow, eventGroupsLocalActivityCancelWorkflow,
+		eventGroupsCancelWorkflow, eventGroupsChildWorkflow, eventGroupChild, eventGroupSleepChild,
+		eventGroupsExternalWorkflow, eventGroupsScopeWorkflow, eventGroupsUpdateWorkflow, eventGroupsCANWorkflow,
+		eventGroupsLabelWorkflow, eventGroupsScopeBaselineWorkflow, eventGroupNoopChildWorkflow,
+		eventGroupsScopeNestingWorkflow, eventGroupsScopeReenterWorkflow, eventGroupsScopeConcurrentWorkflow,
+		eventGroupsAggregationWorkflow, eventGroupsLabelIDsWorkflow,
+	} {
+		r.RegisterWorkflow(f)
+	}
+	return r
+}
+
+type historyCorpusActivityAliases struct {
+	interceptor.InterceptorBase
+	Aliases map[string]string
+}
+
+func (a *historyCorpusActivityAliases) InterceptWorkflow(_ workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
+	return &historyCorpusAliasInbound{WorkflowInboundInterceptorBase: interceptor.WorkflowInboundInterceptorBase{Next: next}, Aliases: a.Aliases}
+}
+
+type historyCorpusAliasInbound struct {
+	interceptor.WorkflowInboundInterceptorBase
+	Aliases map[string]string
+}
+
+func (in *historyCorpusAliasInbound) Init(next interceptor.WorkflowOutboundInterceptor) error {
+	return in.Next.Init(&historyCorpusAliasOutbound{WorkflowOutboundInterceptorBase: interceptor.WorkflowOutboundInterceptorBase{Next: next}, Aliases: in.Aliases})
+}
+
+type historyCorpusAliasOutbound struct {
+	interceptor.WorkflowOutboundInterceptorBase
+	Aliases map[string]string
+}
+
+func (out *historyCorpusAliasOutbound) ExecuteLocalActivity(ctx workflow.Context, activityType string, args ...interface{}) workflow.Future {
+	// WorkflowReplayer cannot register activity aliases like Activities.register does.
+	// Restore the same name resolution without executing or changing the activity/workflow.
+	if alias, ok := out.Aliases[activityType]; ok {
+		activityType = alias
+	}
+	return out.Next.ExecuteLocalActivity(ctx, activityType, args...)
+}
+
+type historyCorpusManifest struct {
+	SchemaVersion         int                           `json:"schema_version"`
+	SDKVersion            string                        `json:"sdk_version"`
+	SourceRevision        string                        `json:"source_revision"`
+	ReplayFactoryRevision string                        `json:"replay_factory_revision"`
+	TestID                string                        `json:"test_id"`
+	ReplayFactory         string                        `json:"replay_factory"`
+	Environment           string                        `json:"workflow_environment"`
+	Namespace             string                        `json:"namespace"`
+	WorkflowType          string                        `json:"workflow_type"`
+	WorkflowID            string                        `json:"workflow_id"`
+	RunID                 string                        `json:"run_id"`
+	Closed                bool                          `json:"closed"`
+	HistorySHA256         string                        `json:"history_sha256"`
+	Schedule              *historyCorpusScheduleReceipt `json:"schedule,omitempty"`
+}
+
+type historyCorpusExecution struct {
+	Namespace  string
+	WorkflowID string
+	RunID      string
+	TestID     string
+}
+
+type historyCorpusCase struct {
+	manifest historyCorpusManifest
+	history  []byte
+}
+
+func historyCorpusGit(t *testing.T, args ...string) string {
+	t.Helper()
+	b, err := exec.Command("git", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("history corpus git %v: %v: %s", args, err, b)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) {
+	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
+		return
+	}
+	if ts.historyCorpus != nil {
+		if options.Namespace != ts.historyCorpus.options.Namespace || options.HostPort != ts.historyCorpus.options.HostPort {
+			ts.T().Fatal("history capture cannot transfer client ownership across namespaces or server addresses")
+		}
+		options.ConnectionOptions.DialOptions = append(options.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(ts.historyCorpus.intercept))
+		ts.historyCorpus.activate(ts.T())
+		return
+	}
+	ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })
+	ts.historyCorpus.begin(ts.T())
+	ts.historyCorpus.activate(ts.T())
+}
+
+func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClient func() client.Client, options *client.Options, replayFactory string) grpc.UnaryClientInterceptor {
+	dir := os.Getenv("TEMPORAL_TEST_HISTORY_DIR")
+	var source, factoryRevision, version string
+	// Archive sampling has no Git checkout. Its driver supplies verified provenance.
+	if value := os.Getenv("TEMPORAL_HISTORY_SOURCE_REVISION"); value != "" {
+		source = value
+		factoryRevision = os.Getenv("TEMPORAL_HISTORY_FACTORY_REVISION")
+		version = os.Getenv("TEMPORAL_HISTORY_SDK_VERSION")
+		if factoryRevision == "" || version == "" {
+			t.Fatal("archive capture requires source, factory revision, and SDK version")
+		}
+		if strings.TrimPrefix(version, "v") != temporal.SDKVersion {
+			t.Fatalf("producing SDK version mismatch: requested %s, compiled %s", version, temporal.SDKVersion)
+		}
+	} else {
+		source = historyCorpusGit(t, "rev-parse", "HEAD")
+		factoryRevision = source
+		version = temporal.SDKVersion
+		if status := historyCorpusGit(t, "status", "--porcelain", "--untracked-files=normal", "--", "."); status != "" {
+			t.Fatalf("commit test sources and factories before history capture:\n%s", status)
+		}
+	}
+	if options.HostPort != "" && !strings.HasPrefix(options.HostPort, "localhost:") && !strings.HasPrefix(options.HostPort, "127.0.0.1:") {
+		t.Fatalf("history capture requires a local real Temporal server, got %q", options.HostPort)
+	}
+	var mu sync.Mutex
+	var starts []historyCorpusExecution
+	schedules := map[string]*historyCorpusSchedule{}
+	capture := func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if !historyCorpusObservedRequest(req) {
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		actual := currentTest()
+		if actual == nil || (actual.Name() != t.Name() && !strings.HasPrefix(actual.Name(), t.Name()+"/")) {
+			t.Errorf("history capture ownership uncertain for %s: current test is outside owning scope", t.Name())
+			return invoke(ctx, method, req, reply, cc, opts...)
+		}
+		testID := actual.Name()
+		requested := time.Now()
+		err := invoke(ctx, method, req, reply, cc, opts...)
+		if err == nil {
+			executions := historyCorpusStarts(req, reply)
+			mu.Lock()
+			for _, execution := range executions {
+				execution.TestID = testID
+				starts = append(starts, execution)
+			}
+			historyCorpusObserveSchedule(schedules, req, reply, testID, requested)
+			mu.Unlock()
+		}
+		return err
+	}
+
+	var staged []historyCorpusCase
+	// Registered before client cleanups so failures there suppress publication too.
+	t.Cleanup(func() {
+		if t.Failed() || t.Skipped() {
+			return
+		}
+		for _, c := range staged {
+			if err := historyCorpusWrite(dir, c); err != nil {
+				t.Errorf("publish history %s/%s: %v", c.manifest.WorkflowID, c.manifest.RunID, err)
+			}
+		}
+		t.Logf("history corpus: retained %d histories for %s", len(staged), t.Name())
+	})
+	historyCorpusStages.Store(t, func() {
+		if t.Failed() || t.Skipped() {
+			return
+		}
+		mu.Lock()
+		pending := append([]historyCorpusExecution(nil), starts...)
+		mu.Unlock()
+		seen := map[historyCorpusExecution]bool{}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		mu.Lock()
+		var scheduleCopies []historyCorpusSchedule
+		for _, record := range schedules {
+			copy := *record
+			copy.Recent = append([]historyCorpusExecution(nil), record.Recent...)
+			scheduleCopies = append(scheduleCopies, copy)
+		}
+		mu.Unlock()
+		scheduleReceipts := map[historyCorpusExecution]*historyCorpusScheduleReceipt{}
+		for _, record := range scheduleCopies {
+			executions, receipt, err := historyCorpusScheduleExecutions(ctx, record, func(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
+				return getClient().WorkflowService().ListWorkflowExecutions(ctx, request)
+			})
+			if err != nil {
+				t.Errorf("capture schedule for %s: %v", record.TestID, err)
+				return
+			}
+			t.Logf("history corpus schedule %s: reconciled %d actions across %d pages (RecentActions %d)", record.ID, receipt.VisibilityCount, receipt.Pages, receipt.RecentCount)
+			for _, execution := range executions {
+				pending = append(pending, execution)
+				scheduleReceipts[execution] = &receipt
+			}
+		}
+		for len(pending) != 0 {
+			e := pending[0]
+			pending = pending[1:]
+			if seen[e] {
+				continue
+			}
+			seen[e] = true
+			h := &historypb.History{}
+			iter := getClient().GetWorkflowHistory(ctx, e.WorkflowID, e.RunID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+			for iter.HasNext() {
+				event, err := iter.Next()
+				if err != nil {
+					t.Errorf("fetch history %s/%s: %v", e.WorkflowID, e.RunID, err)
+					return
+				}
+				h.Events = append(h.Events, event)
+			}
+			refs, completed, closed := historyCorpusLinks(e, h)
+			pending = append(pending, refs...)
+			if !completed {
+				t.Logf("history corpus: omit %s/%s: no completed workflow task", e.WorkflowID, e.RunID)
+				continue
+			}
+			data, err := protojson.Marshal(h)
+			if err != nil {
+				t.Errorf("serialize history %s/%s: %v", e.WorkflowID, e.RunID, err)
+				return
+			}
+			sum := sha256.Sum256(data)
+			m := historyCorpusManifest{
+				SchemaVersion: 1, SDKVersion: version, SourceRevision: source, ReplayFactoryRevision: factoryRevision,
+				TestID: e.TestID, ReplayFactory: replayFactory,
+				Environment: "local", Namespace: e.Namespace, WorkflowID: e.WorkflowID, RunID: e.RunID,
+				Closed: closed, WorkflowType: h.Events[0].GetWorkflowExecutionStartedEventAttributes().GetWorkflowType().GetName(),
+				HistorySHA256: hex.EncodeToString(sum[:]),
+				Schedule:      scheduleReceipts[e],
+			}
+			staged = append(staged, historyCorpusCase{m, data})
+		}
+	})
+	return capture
+}
+
+var historyCorpusStages sync.Map
+
+func (ts *IntegrationTestSuite) stageHistoryCorpus() {
+	if ts.historyCorpus != nil {
+		ts.historyCorpus.finish(ts.T())
+		ts.historyCorpus = nil
+		return
+	}
+	stageHistoryCorpus(ts.T())
+}
+
+func stageHistoryCorpus(t *testing.T) {
+	if stage, ok := historyCorpusStages.LoadAndDelete(t); ok {
+		stage.(func())()
+	}
+}
+
+func historyCorpusString(m protoreflect.Message, name protoreflect.Name) string {
+	f := m.Descriptor().Fields().ByName(name)
+	if f != nil && f.Kind() == protoreflect.StringKind {
+		return m.Get(f).String()
+	}
+	return ""
+}
+
+func historyCorpusStarts(req, reply interface{}) []historyCorpusExecution {
+	request, ok := req.(proto.Message)
+	if !ok {
+		return nil
+	}
+	response, ok := reply.(proto.Message)
+	if !ok {
+		return nil
+	}
+	name := string(request.ProtoReflect().Descriptor().Name())
+	switch name {
+	case "ExecuteMultiOperationRequest":
+		m, r := request.ProtoReflect(), response.ProtoReflect()
+		operations := m.Descriptor().Fields().ByName("operations")
+		responses := r.Descriptor().Fields().ByName("responses")
+		if operations == nil || responses == nil {
+			return nil
+		}
+		var starts []historyCorpusExecution
+		for i := 0; i < m.Get(operations).List().Len() && i < r.Get(responses).List().Len(); i++ {
+			op, result := m.Get(operations).List().Get(i).Message(), r.Get(responses).List().Get(i).Message()
+			start, reply := op.Descriptor().Fields().ByName("start_workflow"), result.Descriptor().Fields().ByName("start_workflow")
+			if start != nil && reply != nil && op.Has(start) && result.Has(reply) {
+				for _, execution := range historyCorpusStarts(op.Get(start).Message().Interface(), result.Get(reply).Message().Interface()) {
+					if execution.Namespace == "" {
+						execution.Namespace = historyCorpusString(m, "namespace")
+					}
+					starts = append(starts, execution)
+				}
+			}
+		}
+		return starts
+	case "StartWorkflowExecutionRequest", "SignalWithStartWorkflowExecutionRequest", "ResetWorkflowExecutionRequest":
+		m := request.ProtoReflect()
+		id := historyCorpusString(m, "workflow_id")
+		if name == "ResetWorkflowExecutionRequest" {
+			id = historyCorpusString(m.Get(m.Descriptor().Fields().ByName("workflow_execution")).Message(), "workflow_id")
+		}
+		run := historyCorpusString(response.ProtoReflect(), "run_id")
+		if id != "" && run != "" {
+			return []historyCorpusExecution{{historyCorpusString(m, "namespace"), id, run, ""}}
+		}
+	}
+	return nil
+}
+
+func historyCorpusLinks(e historyCorpusExecution, h *historypb.History) (refs []historyCorpusExecution, completed, closed bool) {
+	for _, event := range h.Events {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			completed = true
+		}
+		if child := event.GetChildWorkflowExecutionStartedEventAttributes(); child != nil {
+			refs = append(refs, historyCorpusExecution{e.Namespace, child.WorkflowExecution.WorkflowId, child.WorkflowExecution.RunId, e.TestID})
+		}
+		if a := event.GetWorkflowExecutionCompletedEventAttributes(); a != nil {
+			closed = true
+			if a.NewExecutionRunId != "" {
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
+			}
+		}
+		if a := event.GetWorkflowExecutionFailedEventAttributes(); a != nil {
+			closed = true
+			if a.NewExecutionRunId != "" {
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
+			}
+		}
+		if a := event.GetWorkflowExecutionTimedOutEventAttributes(); a != nil {
+			closed = true
+			if a.NewExecutionRunId != "" {
+				refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
+			}
+		}
+		if a := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); a != nil {
+			closed = true
+			refs = append(refs, historyCorpusExecution{e.Namespace, e.WorkflowID, a.NewExecutionRunId, e.TestID})
+		}
+		if event.GetWorkflowExecutionCanceledEventAttributes() != nil || event.GetWorkflowExecutionTerminatedEventAttributes() != nil {
+			closed = true
+		}
+	}
+	return
+}
+
+func historyCorpusWrite(dir string, c historyCorpusCase) error {
+	manifest, err := json.MarshalIndent(c.manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	key := sha256.Sum256(append(manifest, c.history...))
+	parent := filepath.Join(dir, c.manifest.SDKVersion)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	temp, err := os.MkdirTemp(parent, ".staging-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(temp) }()
+	if err := os.WriteFile(filepath.Join(temp, "manifest.json"), manifest, 0644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(temp, "history.json"), c.history, 0644); err != nil {
+		return err
+	}
+	dest := filepath.Join(parent, hex.EncodeToString(key[:]))
+	if existing, err := os.ReadFile(filepath.Join(dest, "manifest.json")); err == nil && string(existing) == string(manifest) {
+		return nil
+	}
+	return os.Rename(temp, dest)
+}
+
+func TestHistoryCorpusReplay(t *testing.T) {
+	dir := os.Getenv("TEMPORAL_REPLAY_HISTORY_DIR")
+	if dir == "" {
+		t.Skip("set TEMPORAL_REPLAY_HISTORY_DIR to replay staged histories")
+	}
+	t.Logf("replay SDK version: %s", temporal.SDKVersion)
+	if expected := os.Getenv("TEMPORAL_HISTORY_REPLAY_SDK_VERSION"); expected != "" && strings.TrimPrefix(expected, "v") != temporal.SDKVersion {
+		t.Fatalf("replay SDK mismatch: requested %s, compiled %s", expected, temporal.SDKVersion)
+	}
+	var manifests []string
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.Name() == "manifest.json" {
+			manifests = append(manifests, path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(manifests)
+	if len(manifests) == 0 {
+		t.Fatal("no corpus manifests found")
+	}
+	for _, path := range manifests {
+		t.Run(filepath.Base(filepath.Dir(path)), func(t *testing.T) {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m historyCorpusManifest
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			source := os.Getenv("TEMPORAL_HISTORY_SOURCE_REVISION")
+			if source == "" {
+				source = historyCorpusGit(t, "rev-parse", "HEAD")
+			}
+			factory := os.Getenv("TEMPORAL_HISTORY_FACTORY_REVISION")
+			if factory == "" {
+				factory = source
+			}
+			_, knownRecipe := historyCorpusFactories[m.ReplayFactory]
+			if m.SchemaVersion != 1 || m.Environment != "local" || !knownRecipe || m.SourceRevision != source || m.ReplayFactoryRevision != factory {
+				t.Fatalf("unsupported case or wrong committed sources: %+v; compiled source revision %s", m, source)
+			}
+			data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "history.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := sha256.Sum256(data)
+			if hex.EncodeToString(sum[:]) != m.HistorySHA256 {
+				t.Fatal("history checksum mismatch")
+			}
+			h := &historypb.History{}
+			if err := protojson.Unmarshal(data, h); err != nil {
+				t.Fatal(err)
+			}
+			_, completed, _ := historyCorpusLinks(historyCorpusExecution{}, h)
+			if !completed {
+				t.Skip("no completed workflow task")
+			}
+			replayer, ok := historyCorpusFactory(m.ReplayFactory)
+			if !ok {
+				t.Fatalf("unknown replay factory %q", m.ReplayFactory)
+			}
+			if err := replayer.ReplayWorkflowHistoryWithOptions(ilog.NewDefaultLogger(), h, worker.ReplayWorkflowHistoryOptions{
+				OriginalExecution: workflow.Execution{ID: m.WorkflowID, RunID: m.RunID},
+			}); err != nil {
+				t.Fatalf("%s %s/%s: %v", m.TestID, m.WorkflowID, m.RunID, err)
+			}
+		})
+	}
+}

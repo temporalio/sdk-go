@@ -78,6 +78,7 @@ const (
 )
 
 type IntegrationTestSuite struct {
+	historyCorpus *historyCorpusSuiteObserver
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
@@ -184,6 +185,7 @@ func (ts *IntegrationTestSuite) SetupTest() {
 		options.MetricsHandler = ts.metricsHandler
 		options.TrafficController = trafficController
 		options.Interceptors = clientInterceptors
+		ts.configureHistoryCorpus(options)
 	})
 	ts.NoError(err)
 
@@ -296,6 +298,7 @@ func (ts *IntegrationTestSuite) SetupTest() {
 }
 
 func (ts *IntegrationTestSuite) TearDownTest() {
+	ts.stageHistoryCorpus()
 	// Stop worker before closing client so ShutdownWorker RPC reaches the server
 	if !ts.workerStopped {
 		ts.worker.Stop()
@@ -331,6 +334,7 @@ func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
 }
 
 func (ts *IntegrationTestSuite) TestBasic() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-basic-"+ts.taskQueueName, ts.workflows.Basic, &expected)
 	ts.NoError(err)
@@ -728,6 +732,7 @@ func (ts *IntegrationTestSuite) TestPanicFailWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestPanicActivityWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var res []string
 	// Retry once on each activity
 	const maxAttempts int32 = 2
@@ -740,6 +745,7 @@ func (ts *IntegrationTestSuite) TestPanicActivityWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSDKNameAndVersionWritten() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const wfID = "test-sdk-name-and-version"
 	wfOpts := ts.startWorkflowOptions(wfID)
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -814,6 +820,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityNextRetryDelay() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnError() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-activity-retry-on-error", ts.workflows.ActivityRetryOnError, &expected)
 	ts.NoError(err)
@@ -832,6 +839,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnError() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityNotRegisteredRetry() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected string
 	err := ts.executeWorkflow("test-activity-retry-on-error", ts.workflows.CallUnregisteredActivityRetry, &expected)
 	ts.NoError(err)
@@ -843,12 +851,14 @@ func (ts *IntegrationTestSuite) TestActivityNotRegisteredRetry() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnTimeoutStableError() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-activity-retry-on-timeout-stable-error", ts.workflows.RetryTimeoutStableErrorWorkflow, &expected)
 	ts.Nil(err)
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOptionsChange() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-activity-retry-options-change", ts.workflows.ActivityRetryOptionsChange, &expected)
 	ts.NoError(err)
@@ -869,6 +879,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnStartToCloseTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityRetryOnHBTimeout() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-activity-retry-on-hbtimeout", ts.workflows.ActivityRetryOnHBTimeout, &expected)
 	ts.NoError(err)
@@ -876,6 +887,7 @@ func (ts *IntegrationTestSuite) TestActivityRetryOnHBTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHB() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-long-running-activity-with-hb", ts.workflows.LongRunningActivityWithHB, &expected)
 	ts.NoError(err)
@@ -994,6 +1006,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndPersistentRpcDea
 }
 
 func (ts *IntegrationTestSuite) TestHeartbeatOnActivityFailure() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var heartbeatCounts int
 	err := ts.executeWorkflow("test-heartbeat-on-activity-failure",
 		ts.workflows.ActivityHeartbeatWithRetry, &heartbeatCounts)
@@ -1066,6 +1079,7 @@ func (ts *IntegrationTestSuite) TestActivityReset() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNew() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result int
 	err := ts.executeWorkflow("test-continueasnew", ts.workflows.ContinueAsNew, &result, 4, ts.taskQueueName)
 	ts.NoError(err)
@@ -1073,6 +1087,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNew() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowLocalVar() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1139,6 +1154,7 @@ func (ts *IntegrationTestSuite) TestWorkflowLocalVar() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewCarryOver() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	var result string
 	startOptions := ts.startWorkflowOptions("test-continueasnew-carryover")
@@ -1177,6 +1193,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewOmitsUnsetSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewWithRetryPolicy() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const (
 		initialMaximumAttempts = 3
 		newMaximumAttempts     = 100
@@ -1208,6 +1225,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewWithRetryPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestContinueAsNewWithWithChildWF() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const (
 		iterations = 6
 	)
@@ -1228,6 +1246,7 @@ func (ts *IntegrationTestSuite) TestContinueAsNewWithWithChildWF() {
 }
 
 func (ts *IntegrationTestSuite) TestCancellation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -1242,6 +1261,7 @@ func (ts *IntegrationTestSuite) TestCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestCancellationWithOptions() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	workflowID := "test-cancellation-with-options"
@@ -1282,6 +1302,7 @@ func (ts *IntegrationTestSuite) TestCancellationWithOptions() {
 }
 
 func (ts *IntegrationTestSuite) TestTerminationWithOptions() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	workflowID := "test-termination-with-options"
@@ -1308,6 +1329,7 @@ func (ts *IntegrationTestSuite) TestTerminationWithOptions() {
 }
 
 func (ts *IntegrationTestSuite) TestCascadingCancellation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	workflowID := "test-cascading-cancellation-" + uuid.NewString()
 	childWorkflowID := workflowID + "-child"
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1348,6 +1370,7 @@ func (ts *IntegrationTestSuite) TestCascadingCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestStackTraceQuery() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -1362,6 +1385,7 @@ func (ts *IntegrationTestSuite) TestStackTraceQuery() {
 }
 
 func (ts *IntegrationTestSuite) TestConsistentQuery() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	// this workflow will start a local activity which blocks for long enough
@@ -1396,6 +1420,7 @@ func (ts *IntegrationTestSuite) TestConsistentQuery() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1458,6 +1483,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflowWithStubbornGrpcError() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicateNoChildWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	specialstr := uuid.NewString()
 	wfOpts := ts.startWorkflowOptions("test-workflow-id-reuse-reject-dupes-no-children-" + specialstr)
 	wfOpts.WorkflowIDReusePolicy = enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
@@ -1485,6 +1511,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicateNoChildWorkflo
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result string
 	err := ts.executeWorkflow(
 		"test-workflowidreuse-reject-duplicate",
@@ -1504,6 +1531,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseRejectDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly1() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result string
 	err := ts.executeWorkflow(
 		"test-workflowidreuse-reject-duplicate-failed-only1",
@@ -1523,6 +1551,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly1() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly2() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result string
 	err := ts.executeWorkflow(
 		"test-workflowidreuse-reject-duplicate-failed-only2",
@@ -1538,6 +1567,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicateFailedOnly2() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result string
 	err := ts.executeWorkflow(
 		"test-workflowidreuse-allow-duplicate",
@@ -1553,6 +1583,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseAllowDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDReuseIgnoreDuplicateWhileRunning() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1592,6 +1623,7 @@ func (ts *IntegrationTestSuite) TestWorkflowIDReuseIgnoreDuplicateWhileRunning()
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowIDConflictPolicy() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1629,14 +1661,17 @@ func (ts *IntegrationTestSuite) TestWorkflowIDConflictPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_ShortLived() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithRetryPolicy, 0)
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_LongRunning() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithRetryPolicy, 4)
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithRetryPolicy_LongRunningWithCustomRetry() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.testChildWFWithRetryPolicy(ts.workflows.ChildWorkflowWithCustomRetryPolicy, 6)
 }
 
@@ -1669,18 +1704,21 @@ func (ts *IntegrationTestSuite) testChildWFWithRetryPolicy(wfFunc any, iteration
 }
 
 func (ts *IntegrationTestSuite) TestChildWFRetryOnError() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	err := ts.executeWorkflow("test-childwf-retry-on-error", ts.workflows.ChildWorkflowRetryOnError, nil)
 	ts.Error(err)
 	ts.EqualValues([]string{"toUpper", "toUpper", "toUpper"}, ts.activities.invoked())
 }
 
 func (ts *IntegrationTestSuite) TestChildWFRetryOnTimeout() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	err := ts.executeWorkflow("test-childwf-retry-on-timeout", ts.workflows.ChildWorkflowRetryOnTimeout, nil)
 	ts.Error(err)
 	ts.EqualValues([]string{"sleep", "sleep", "sleep"}, ts.activities.invoked())
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithMemoAndSearchAttributes() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	var result string
 	err := ts.executeWorkflow("test-childwf-success-memo-searchAttr", ts.workflows.ChildWorkflowSuccess, &result)
@@ -1691,6 +1729,7 @@ func (ts *IntegrationTestSuite) TestChildWFWithMemoAndSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyTerminate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var childWorkflowID string
 	err := ts.executeWorkflow("test-childwf-parent-close-policy", ts.workflows.ChildWorkflowSuccessWithParentClosePolicyTerminate, &childWorkflowID)
 	ts.NoError(err)
@@ -1706,6 +1745,7 @@ func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyTerminate() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWFWithParentClosePolicyAbandon() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var childWorkflowID string
 	err := ts.executeWorkflow("test-childwf-parent-close-policy", ts.workflows.ChildWorkflowSuccessWithParentClosePolicyAbandon, &childWorkflowID)
 	ts.NoError(err)
@@ -1736,6 +1776,7 @@ func (ts *IntegrationTestSuite) TestActivityCancelRepro() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelActivity() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-cancel-activity", ts.workflows.CancelActivity, &expected)
 	ts.NoError(err)
@@ -1743,6 +1784,7 @@ func (ts *IntegrationTestSuite) TestCancelActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimer() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-cancel-timer", ts.workflows.CancelTimer, &expected)
 	ts.NoError(err)
@@ -1750,6 +1792,7 @@ func (ts *IntegrationTestSuite) TestCancelTimer() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var wfResult string
 	err := ts.executeWorkflow("test-cancel-timer-after-activity", ts.workflows.CancelTimerAfterActivity, &wfResult)
 	ts.NoError(err)
@@ -1822,6 +1865,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithTimeoutCancelTimerOnCondition() {
 // before the timeout expires. This is the current default behavior.
 // TODO: Remove this test when SDKFlagCancelAwaitTimerOnCondition is enabled by default.
 func (ts *IntegrationTestSuite) TestAwaitWithTimeoutTimerNotCancelledByDefault() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -1874,6 +1918,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithTimeoutTimerNotCancelledByDefault()
 }
 
 func (ts *IntegrationTestSuite) TestAwaitWithTimeoutConditionAlreadyTrue() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var result bool
 	err := ts.executeWorkflow("test-await-condition-already-true", ts.workflows.AwaitWithTimeoutConditionAlreadyTrue, &result)
 	ts.NoError(err)
@@ -1888,6 +1933,7 @@ func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity_Replay() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-cancel-child-workflow", ts.workflows.CancelChildWorkflow, &expected)
 	ts.NoError(err)
@@ -2013,6 +2059,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowDuplicateGetExecutionStuck_Regr
 }
 
 func (ts *IntegrationTestSuite) TestCancelActivityImmediately() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-cancel-activity-immediately", ts.workflows.CancelActivityImmediately, &expected)
 	ts.NoError(err)
@@ -2020,6 +2067,7 @@ func (ts *IntegrationTestSuite) TestCancelActivityImmediately() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelMultipleCommandsOverMultipleTasks() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -2036,6 +2084,7 @@ func (ts *IntegrationTestSuite) TestCancelMultipleCommandsOverMultipleTasks() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityCtxPropagation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected string
 	err := ts.executeWorkflow("test-wf-local-activity-ctx-prop", ts.workflows.WorkflowWithLocalActivityCtxPropagation, &expected)
 	ts.NoError(err)
@@ -2043,6 +2092,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityCtxPropagation() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivities() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-local-activities", ts.workflows.WorkflowWithParallelLocalActivities, nil))
 }
 
@@ -2082,14 +2132,17 @@ func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel_Repla
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetries() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries", ts.workflows.WorkflowWithLocalActivityRetries, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesDefaultRetryPolicy() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries-default-policy", ts.workflows.WorkflowWithLocalActivityRetriesAndDefaultRetryPolicy, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithLocalActivityRetriesPartialPolicy() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-local-activity-retries-partial-policy", ts.workflows.WorkflowWithLocalActivityRetriesAndPartialRetryPolicy, nil))
 }
 
@@ -2100,6 +2153,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelLongLocalActivityAndHear
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffects() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-side-effects", ts.workflows.WorkflowWithParallelSideEffects, nil))
 }
 
@@ -2130,10 +2184,12 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelSideEffectsUsingReplay()
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowWithParallelMutableSideEffects() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.NoError(ts.executeWorkflow("test-wf-parallel-mutable-side-effects", ts.workflows.WorkflowWithParallelMutableSideEffects, nil))
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	options := ts.startWorkflowOptions("test-wf-typed-search-attributes")
 	// Need to disable eager workflow start until https://github.com/temporalio/temporal/pull/5124 fixed
@@ -2146,6 +2202,7 @@ func (ts *IntegrationTestSuite) TestWorkflowTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	wfID := "test-signal-with-start-wf-typed-search-attributes"
 	options := ts.startWorkflowOptions(wfID)
@@ -2166,6 +2223,7 @@ func (ts *IntegrationTestSuite) TestSignalWithStartWorkflowTypedSearchAttributes
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowTypedSearchAttributes() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 	options := ts.startWorkflowOptions("test-child-wf-typed-search-attributes")
 	// Need to disable eager workflow start until https://github.com/temporalio/temporal/pull/5124 fixed
@@ -2229,6 +2287,7 @@ func (ts *IntegrationTestSuite) TestMutatingUpdateValidator() {
 }
 
 func (ts *IntegrationTestSuite) TestWaitForCancelWithDisconnectedContext() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx,
 		ts.startWorkflowOptions("test-wait-for-cancel-with-disconnected-contex"), ts.workflows.WaitForCancelWithDisconnectedContextWorkflow)
@@ -2273,6 +2332,7 @@ func (ts *IntegrationTestSuite) TestInspectLocalActivityInfoLocalActivityWorkerO
 }
 
 func (ts *IntegrationTestSuite) TestUpdateInfo() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx,
 		ts.startWorkflowOptions("test-update-info"), ts.workflows.UpdateInfoWorkflow)
@@ -2307,6 +2367,7 @@ func (ts *IntegrationTestSuite) TestUpdateInfo() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateValidatorRejectedFirstWFT() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	wfOptions := ts.startWorkflowOptions("test-update-validator-rejected-first-wft")
 	// Add start delay to make sure the update is in the first WFT
@@ -2330,6 +2391,7 @@ func (ts *IntegrationTestSuite) TestUpdateValidatorRejectedFirstWFT() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateValidatorRejected() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	wfOptions := ts.startWorkflowOptions("test-update-validator-rejected")
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -2353,6 +2415,7 @@ func (ts *IntegrationTestSuite) TestUpdateValidatorRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWorkflowCancelled() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	wfOptions := ts.startWorkflowOptions("test-update-workflow-cancelled")
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -2498,6 +2561,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithSemaphore() {
 }
 
 func (ts *IntegrationTestSuite) TestBasicSession() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected []string
 	err := ts.executeWorkflow("test-basic-session", ts.workflows.BasicSession, &expected)
 	ts.NoError(err)
@@ -2632,6 +2696,7 @@ func (ts *IntegrationTestSuite) TestSessionStateFailedWorkerFailed() {
 }
 
 func (ts *IntegrationTestSuite) TestAsyncActivityCompletion() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	workflowID := "test-async-activity-completion"
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -2685,6 +2750,7 @@ func (ts *IntegrationTestSuite) TestAsyncActivityCompletion() {
 }
 
 func (ts *IntegrationTestSuite) TestVersionLoopWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -2701,6 +2767,7 @@ func (ts *IntegrationTestSuite) TestVersionLoopWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestContextPropagator() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var propagatedValues []string
 	ctx := context.Background()
 	// Propagate values using different context propagators.
@@ -2719,6 +2786,7 @@ func (ts *IntegrationTestSuite) TestContextPropagator() {
 const CronWorkflowID = "test-cron"
 
 func (ts *IntegrationTestSuite) TestFailurePropagation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var expected int
 	err := ts.executeWorkflow(CronWorkflowID, ts.workflows.CronWorkflow, &expected)
 	// Workflow asks to be cancelled
@@ -2731,6 +2799,7 @@ func (ts *IntegrationTestSuite) TestFailurePropagation() {
 }
 
 func (ts *IntegrationTestSuite) TestTimerCancellationConcurrentWithOtherCommandDoesNotCausePanic() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const wfID = "test-timer-cancel-concurrent-with-other-cmd"
 	wfOpts := ts.startWorkflowOptions(wfID)
 	wfOpts.WorkflowTaskTimeout = 10 * time.Second
@@ -2749,6 +2818,7 @@ func (ts *IntegrationTestSuite) TestTimerCancellationConcurrentWithOtherCommandD
 }
 
 func (ts *IntegrationTestSuite) TestStartDelay() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const wfID = "test-start-delay"
 	wfOpts := ts.startWorkflowOptions(wfID)
 	wfOpts.StartDelay = 5 * time.Second
@@ -2770,6 +2840,7 @@ func (ts *IntegrationTestSuite) TestStartDelay() {
 }
 
 func (ts *IntegrationTestSuite) TestStartDelaySignalWithStart() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	const wfID = "test-start-delay-signal-with-start"
 	wfOpts := ts.startWorkflowOptions(wfID)
 	wfOpts.StartDelay = 5 * time.Second
@@ -2826,6 +2897,7 @@ func (ts *IntegrationTestSuite) TestSignalWithStartIdConflictPolicy() {
 }
 
 func (ts *IntegrationTestSuite) TestResetWorkflowExecution() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var originalResult []string
 	err := ts.executeWorkflow("basic-reset-workflow-execution", ts.workflows.Basic, &originalResult)
 	ts.NoError(err)
@@ -4308,6 +4380,7 @@ func (ts *IntegrationTestSuite) TestOpenTracingNoopTracer() {
 }
 
 func (ts *IntegrationTestSuite) TestAdvancedPostCancellation() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -4355,6 +4428,7 @@ func (ts *IntegrationTestSuite) TestAdvancedPostCancellation() {
 }
 
 func (ts *IntegrationTestSuite) TestAdvancedPostCancellationChildWithDone() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -4822,6 +4896,7 @@ func (ts *IntegrationTestSuite) TestSlotSuppliersWithSessionAndOneConcurrentMax(
 }
 
 func (ts *IntegrationTestSuite) TestTooFewParams() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	var res ParamsValue
 	// Only give first param
 	ts.NoError(ts.executeWorkflow("test-too-few-params", "TooFewParams", &res, "first param"))
@@ -4830,6 +4905,7 @@ func (ts *IntegrationTestSuite) TestTooFewParams() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityOnlyWorker() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	// Start worker
 	taskQueue := "test-activity-only-queue-" + uuid.NewString()
 	activityOnlyWorker := worker.New(ts.client, taskQueue, worker.Options{DisableWorkflowWorker: true})
@@ -4848,6 +4924,7 @@ func (ts *IntegrationTestSuite) TestActivityOnlyWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestReturnCancelError() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	wfIDPrefix := "test-return-cancel-error-"
@@ -5007,6 +5084,7 @@ func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeWithRecreat
 }
 
 func (ts *IntegrationTestSuite) TestUpdateBasic() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx,
 		ts.startWorkflowOptions("test-update-basic"), ts.workflows.UpdateBasicWorkflow)
@@ -5057,6 +5135,7 @@ func (ts *IntegrationTestSuite) TestUpdateBasic() {
 }
 
 func (ts *IntegrationTestSuite) TestLongUpdateWaitOnCompleted() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx,
 		ts.startWorkflowOptions("test-long-update-wait-on-completed"), ts.workflows.UpdateBasicWorkflow)
@@ -5101,6 +5180,7 @@ func (ts *IntegrationTestSuite) TestUpdateAdmittedNoWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithNoHandlerRejected() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-with-no-handle-rejected")
@@ -5124,6 +5204,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithNoHandlerRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithWrongHandleRejected() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-with-wrong-handle-rejected")
@@ -5148,6 +5229,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithWrongHandleRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestWaitOnUpdate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-wait-on-update")
@@ -5172,6 +5254,7 @@ func (ts *IntegrationTestSuite) TestWaitOnUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateHandlerRegisteredLate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-handler-registered-late")
@@ -5210,6 +5293,7 @@ func (ts *IntegrationTestSuite) TestUpdateHandlerRegisteredLate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSDKFlag() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-SDK-flag")
@@ -5255,6 +5339,7 @@ func (ts *IntegrationTestSuite) TestUpdateSDKFlag() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateOrdering() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-ordering")
@@ -5288,10 +5373,12 @@ func (ts *IntegrationTestSuite) TestUpdateOrdering() {
 }
 
 func (ts *IntegrationTestSuite) TestMultipleUpdateOrderingCancel() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.testUpdateOrderingCancel(true)
 }
 
 func (ts *IntegrationTestSuite) TestMultipleUpdateOrdering() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ts.testUpdateOrderingCancel(false)
 }
 
@@ -5344,6 +5431,7 @@ func (ts *IntegrationTestSuite) testUpdateOrderingCancel(cancelWf bool) {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateAlwaysHandled() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-always-handled")
@@ -5364,6 +5452,7 @@ func (ts *IntegrationTestSuite) TestUpdateAlwaysHandled() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateRejected() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-rejected")
@@ -5383,6 +5472,7 @@ func (ts *IntegrationTestSuite) TestUpdateRejected() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateRejectedDuplicated() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-rejected-duplicated")
@@ -5412,6 +5502,7 @@ func (ts *IntegrationTestSuite) TestUpdateRejectedDuplicated() {
 }
 
 func (ts *IntegrationTestSuite) TestSpeculativeUpdate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-speculative-update")
@@ -5467,6 +5558,7 @@ func (ts *IntegrationTestSuite) TestSpeculativeUpdate() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInGoroutine() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-setting-handler-in-goroutine")
@@ -5486,6 +5578,7 @@ func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInGoroutine() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInHandler() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-update-setting-handler-in-handler")
@@ -5523,6 +5616,7 @@ func (ts *IntegrationTestSuite) TestUpdateSettingHandlerInHandler() {
 }
 
 func (ts *IntegrationTestSuite) TestUpdateWithStartWorkflow() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6408,6 +6502,7 @@ func (ts *IntegrationTestSuite) TestClientGetNotFollowingRuns() {
 }
 
 func (ts *IntegrationTestSuite) TestMutableSideEffects() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -7310,6 +7405,7 @@ func (ts *IntegrationTestSuite) TestSchedulePause() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleTrigger() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
 	// Create a paused workflow
@@ -7357,6 +7453,7 @@ func (ts *IntegrationTestSuite) TestScheduleTrigger() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleBackfillCreate() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Create a paused workflow
@@ -7399,6 +7496,7 @@ func (ts *IntegrationTestSuite) TestScheduleBackfillCreate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleBackfill() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// Create a paused workflow
@@ -8054,6 +8152,7 @@ func (ts *IntegrationTestSuite) TestRequestFailureMetric() {
 }
 
 func (ts *IntegrationTestSuite) TestUserMetadata() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -8187,6 +8286,7 @@ func (ts *IntegrationTestSuite) TestTaskQueuePriority() {
 }
 
 func (ts *IntegrationTestSuite) TestAwaitWithOptionsTimeout() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var str string
@@ -8632,6 +8732,7 @@ func (ts *IntegrationTestSuite) getReportedOperationCount(metricName string, ope
 }
 
 func (ts *IntegrationTestSuite) TestSelectorNoBlock() {
+	ts.exportHistory("go.temporal.io/sdk/test:newHistoryCorpusReplayer")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	options := ts.startWorkflowOptions("test-selector-no-block")
