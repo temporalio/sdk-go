@@ -31,6 +31,8 @@ address-escaped bindings are not reported as proven workflow literals. Shared
 suite registrations are not evidence that every test executes those workflows.
 These records identify factory-review points; they do not approve exclusions or
 authorize copying original workflow bodies into replacement implementations.
+Method-local captures retain the original binding name and declaration location;
+their values are not evaluated, guessed or replaced by this source inventory.
 
 For the exact maintained export selection, without running tests:
 
