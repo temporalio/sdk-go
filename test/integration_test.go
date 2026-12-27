@@ -1775,6 +1775,7 @@ func (ts *IntegrationTestSuite) TestActivityCancelUsingReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityCancelRepro() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -1976,6 +1977,7 @@ func (ts *IntegrationTestSuite) TestConcurrentMapWriteWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestCantStartChildAfterBeingCancelled() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	const wfID = "test-cant-start-child-after-cancel"
@@ -1996,6 +1998,7 @@ func (ts *IntegrationTestSuite) TestCantStartChildAfterBeingCancelled() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflowUnusualTransitions() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	wfid := "test-cancel-child-workflow-unusual-transitions"
@@ -2036,6 +2039,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflowUnusualTransitions() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflowAndParentWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
@@ -2072,6 +2076,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflowAndParentWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowDuplicatePanic_Regression() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	wfid := "test-child-workflow-duplicate-panic-regression"
@@ -2084,6 +2089,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowDuplicatePanic_Regression() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowDuplicateGetExecutionStuck_Regression() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	wfid := "test-child-workflow-duplicate-get-execution-stuck-regression"
@@ -2149,6 +2155,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivitiesUsingRepl
 }
 
 func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	wfID := "test-activity-start-with-timer-cancel"
@@ -3528,6 +3535,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityTaskTimeoutHeartbeat() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildAndExecuteActivityRace() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("cancel-child-and-execute-act-race", ts.workflows.CancelChildAndExecuteActivityRace, nil)
