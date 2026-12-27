@@ -35,6 +35,12 @@ func (s *MySuite) TestTrigger() { handle.Trigger(ctx, opts) }
 func (s *MySuite) TestBackfill() { handle.Backfill(ctx, opts) }
 func (s *MySuite) TestBackfillCreate() { c.Create(ctx, Options{ScheduleBackfill: []Backfill{{}}}) }
 func (s *MySuite) TestMetadataOnly() { c.Create(ctx, Options{Spec: Spec{}}) }
+type VariableSuite struct{}
+func TestVariableRunner(t *T) {
+ s := new(VariableSuite)
+ suite.Run(t, s)
+}
+func (s *VariableSuite) TestVariableOwned() { c.ExecuteWorkflow(ctx, opts, OriginalWorkflow) }
 func (s *MySuite) TestVariants() {
  for _, tc := range []struct{name string; value int}{{"first", 1}, {name: "second", value: 2}} {
   s.Run(tc.name, func() { s.helper() })
@@ -65,12 +71,12 @@ func (s *MySuite) TestVariants() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var inventory inventory
-	if err := json.Unmarshal(data, &inventory); err != nil {
+	var discovered inventory
+	if err := json.Unmarshal(data, &discovered); err != nil {
 		t.Fatal(err)
 	}
 	tests := map[string]test{}
-	for _, row := range inventory.Tests {
+	for _, row := range discovered.Tests {
 		tests[row.Symbol] = row
 	}
 	for _, name := range []string{"TestHelper", "TestTrigger", "TestBackfill", "TestBackfillCreate"} {
@@ -85,6 +91,9 @@ func (s *MySuite) TestVariants() {
 	if tests["TestUnowned"].Disposition != "history-start-review-required" {
 		t.Errorf("unregistered suite method was implicitly opted in: %+v", tests["TestUnowned"])
 	}
+	if tests["TestVariableOwned"].Runner != "TestVariableRunner" {
+		t.Errorf("local suite variable lost its original runner: %+v", tests["TestVariableOwned"])
+	}
 	metadata := tests["TestMetadataOnly"]
 	if len(metadata.StartEvidence) != 0 || len(metadata.SharedFixtureStarts) != 1 {
 		t.Errorf("metadata-only test was conflated with bootstrap: %+v", metadata)
@@ -97,5 +106,34 @@ func (s *MySuite) TestVariants() {
 	}
 	if len(names) != 2 || names[0] != "first" || names[1] != "second" {
 		t.Fatalf("named table variants missing: %v", names)
+	}
+	if err := os.WriteFile(filepath.Join(root, "example_test.go"),
+		[]byte("package example\nfunc TestWorkingEdit(t *T) { c.ExecuteWorkflow(ctx, opts, Modified) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "untracked_test.go"),
+		[]byte("package example\nfunc TestUntracked(t *T) { c.ExecuteWorkflow(ctx, opts, Untracked) }\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRevision(root, output, "HEAD"); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var committed inventory
+	if err := json.Unmarshal(data, &committed); err != nil {
+		t.Fatal(err)
+	}
+	foundOriginal := false
+	for _, row := range committed.Tests {
+		if row.Symbol == "TestWorkingEdit" || row.Symbol == "TestUntracked" {
+			t.Errorf("working-tree source leaked into committed inventory: %s", row.Symbol)
+		}
+		foundOriginal = foundOriginal || row.Symbol == "TestHelper"
+	}
+	if !foundOriginal || len(committed.ParseErrors) != 0 {
+		t.Fatalf("committed source inventory lost original declarations: %+v", committed)
 	}
 }

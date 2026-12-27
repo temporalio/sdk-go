@@ -3,6 +3,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -46,6 +48,9 @@ type function struct {
 	variants                          []variant
 	literals                          []ref
 	environments                      []environmentStart
+	bodySHA256                        string
+	signature                         string
+	goVersion                         string
 }
 
 type test struct {
@@ -69,6 +74,11 @@ type test struct {
 	Reason              string             `json:"reason"`
 	Factory             string             `json:"factory,omitempty"`
 	DiscoveryLimits     []string           `json:"discovery_limits,omitempty"`
+	BodySHA256          string             `json:"body_sha256"`
+	Signature           string             `json:"signature"`
+	GoVersion           string             `json:"source_go_version,omitempty"`
+	DirectCalls         []call             `json:"direct_calls,omitempty"`
+	Imports             map[string]string  `json:"imports,omitempty"`
 }
 
 type inventory struct {
@@ -94,7 +104,7 @@ func main() {
 	rootFlag := flag.String("root", ".", "SDK repository root")
 	output := flag.String("output", "", "JSON output path; stdout when empty")
 	declarations := flag.Bool("declarations", false, "List first-statement exportHistory declarations only")
-	revision := flag.String("revision", "", "Committed source revision for -declarations; working tree when empty")
+	revision := flag.String("revision", "", "Committed source revision to inspect; working tree when empty")
 	flag.Parse()
 	root, err := filepath.Abs(*rootFlag)
 	if err == nil && *declarations {
@@ -110,7 +120,7 @@ func main() {
 		return
 	}
 	if err == nil {
-		err = run(root, *output)
+		err = runRevision(root, *output, *revision)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -231,19 +241,38 @@ func tableVariants(fset *token.FileSet, path string, lit *ast.CompositeLit) []va
 }
 
 func run(root, output string) error {
-	files, err := git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+	return runRevision(root, output, "")
+}
+
+func runRevision(root, output, sourceRevision string) error {
+	committed := sourceRevision != ""
+	reference := "HEAD"
+	if committed {
+		reference = sourceRevision
+	}
+	revision, err := git(root, "rev-parse", "--verify", reference+"^{commit}")
 	if err != nil {
 		return err
 	}
-	revision, err := git(root, "rev-parse", "HEAD")
+	sourceRevision = strings.TrimSpace(string(revision))
+	listCommand := []string{"ls-files", "--cached", "--others", "--exclude-standard", "-z"}
+	if committed {
+		listCommand = []string{"ls-tree", "-rz", "--name-only", sourceRevision}
+	}
+	files, err := git(root, listCommand...)
 	if err != nil {
 		return err
+	}
+	readSource := func(path string) ([]byte, error) {
+		if committed {
+			return git(root, "show", sourceRevision+":"+path)
+		}
+		return os.ReadFile(filepath.Join(root, path))
 	}
 	result := inventory{
 		SchemaVersion: 1, SourceRevision: strings.TrimSpace(string(revision)),
 		Commands: []string{
-			"git ls-files --cached --others --exclude-standard -z",
-			"go run ./internal/cmd/history-inventory -root . -output .build/history-corpus/inventory/discovery.json",
+			"git " + strings.Join(listCommand, " "),
 		},
 		Limits: []string{
 			"Go AST discovery, not a workflow interpreter or proof of runtime reachability.",
@@ -257,7 +286,7 @@ func run(root, output string) error {
 	moduleDirs := map[string]string{}
 	for _, path := range strings.Split(string(files), "\x00") {
 		if filepath.Base(path) == "go.mod" {
-			b, readErr := os.ReadFile(filepath.Join(root, path))
+			b, readErr := readSource(path)
 			if readErr != nil {
 				return readErr
 			}
@@ -284,7 +313,11 @@ func run(root, output string) error {
 	suiteOpted := map[string]string{}
 	constants := map[string]string{}
 	declarationsByID := map[string]exportDeclaration{}
-	declarations, declarationErr := discoverDeclarations(root, "")
+	declarationRevision := ""
+	if committed {
+		declarationRevision = sourceRevision
+	}
+	declarations, declarationErr := discoverDeclarations(root, declarationRevision)
 	if declarationErr != nil {
 		result.ParseErrors = append(result.ParseErrors, declarationErr.Error())
 	}
@@ -294,7 +327,11 @@ func run(root, output string) error {
 	imports := map[string]map[string]string{}
 	importPackages := map[string]string{}
 	for _, path := range paths {
-		file, parseErr := parser.ParseFile(fset, filepath.Join(root, path), nil, 0)
+		source, readErr := readSource(path)
+		if readErr != nil {
+			return readErr
+		}
+		file, parseErr := parser.ParseFile(fset, filepath.Join(root, path), source, 0)
 		if parseErr != nil {
 			result.ParseErrors = append(result.ParseErrors, path+": "+parseErr.Error())
 			continue
@@ -392,6 +429,10 @@ func run(root, output string) error {
 				}
 			}
 			f.key = pkg + ":" + f.receiver + "." + f.name
+			f.signature = text(fset, fd.Type)
+			f.goVersion = file.GoVersion
+			bodyHash := sha256.Sum256([]byte(text(fset, fd.Body)))
+			f.bodySHA256 = hex.EncodeToString(bodyHash[:])
 			f.environments = environmentStarts(fset, path, fd, environmentBindings)
 			ast.Inspect(fd.Body, func(node ast.Node) bool {
 				if lit, ok := node.(*ast.CompositeLit); ok {
@@ -436,6 +477,8 @@ func run(root, output string) error {
 							if cl, ok := n.X.(*ast.CompositeLit); ok {
 								suiteType = receiverName(cl.Type)
 							}
+						case *ast.Ident:
+							suiteType = receiverName(environmentBindings.bindingType(n))
 						}
 						if suiteType != "" {
 							runners[pkg+":"+suiteType] = f.name
@@ -506,7 +549,12 @@ func run(root, output string) error {
 				break
 			}
 		}
-		t := test{ref: f.ref, Module: module, Package: f.pkg, Receiver: f.receiver, Symbol: f.name, EnvironmentBindings: f.environments}
+		t := test{
+			ref: f.ref, Module: module, Package: f.pkg, Receiver: f.receiver, Symbol: f.name,
+			EnvironmentBindings: f.environments, BodySHA256: f.bodySHA256,
+			Signature: f.signature, GoVersion: f.goVersion, DirectCalls: f.calls,
+			Imports: imports[f.File],
+		}
 		t.ID = f.pkg + "::" + f.receiver + "." + f.name
 		if f.receiver == "" {
 			t.Runner = f.name
