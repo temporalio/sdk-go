@@ -7,11 +7,17 @@ import (
 )
 
 type workflowLiteralBinding struct {
-	Registration   ref    `json:"registration"`
-	Implementation ref    `json:"implementation"`
-	Expression     string `json:"registration_expression"`
-	Binding        string `json:"binding"`
-	Scope          string `json:"scope,omitempty"`
+	Registration   ref                      `json:"registration"`
+	Implementation ref                      `json:"implementation"`
+	Expression     string                   `json:"registration_expression"`
+	Binding        string                   `json:"binding"`
+	Scope          string                   `json:"scope,omitempty"`
+	Captures       []workflowLiteralCapture `json:"method_local_captures,omitempty"`
+}
+
+type workflowLiteralCapture struct {
+	ref
+	Name string `json:"name"`
 }
 
 func workflowLiteralBindings(fset *token.FileSet, path string, fd *ast.FuncDecl, bindings environmentBindings) []workflowLiteralBinding {
@@ -62,12 +68,31 @@ func workflowLiteralBindings(fset *token.FileSet, path string, fd *ast.FuncDecl,
 			}
 		}
 		if literal != nil {
-			result = append(result, workflowLiteralBinding{
+			binding := workflowLiteralBinding{
 				Registration:   ref{path, fset.Position(call.Pos()).Line},
 				Implementation: ref{path, fset.Position(literal.Pos()).Line},
 				Expression:     text(fset, call.Fun),
 				Binding:        text(fset, implementation),
+			}
+			seen := map[types.Object]bool{}
+			ast.Inspect(literal.Body, func(node ast.Node) bool {
+				id, ok := node.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				object := bindings.info.Uses[id]
+				if object == nil || seen[object] ||
+					object.Pos() < fd.Pos() || object.Pos() > fd.End() ||
+					(object.Pos() >= literal.Pos() && object.Pos() <= literal.End()) {
+					return true
+				}
+				seen[object] = true
+				binding.Captures = append(binding.Captures, workflowLiteralCapture{
+					ref: ref{path, fset.Position(object.Pos()).Line}, Name: object.Name(),
+				})
+				return true
 			})
+			result = append(result, binding)
 		}
 		return true
 	})

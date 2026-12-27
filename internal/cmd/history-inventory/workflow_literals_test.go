@@ -33,3 +33,22 @@ func TestRegistrations() {
 		t.Fatalf("original workflow implementation bindings were guessed: %+v", rows)
 	}
 }
+
+func TestWorkflowLiteralBindingsIdentifyOriginalLocalCaptures(t *testing.T) {
+	source := `package fixture
+func TestCapture() {
+ originalEndpoint := "original"
+ wf := func(ctx Context) string { return originalEndpoint }
+ w.RegisterWorkflow(wf)
+}`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "fixture.go", source, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := workflowLiteralBindings(fset, "fixture.go", file.Decls[0].(*ast.FuncDecl), bindEnvironments(fset, file))
+	if len(rows) != 1 || len(rows[0].Captures) != 1 ||
+		rows[0].Captures[0].Name != "originalEndpoint" || rows[0].Captures[0].Line != 3 {
+		t.Fatalf("original local capture provenance missing: %+v", rows)
+	}
+}
