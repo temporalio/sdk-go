@@ -5,6 +5,37 @@ Temporal server**. Normal tests neither fetch histories nor validate factories.
 Time-skipping suites, remote servers, in-memory test environments, external
 payload stores, and secrets are not supported.
 
+## Approved corpus replay in CI
+
+The independent `history-replay` CI job checks out
+`temporalio/sdk-history-corpus` at the exact commit in `test/history-corpus-ref`.
+The pin must contain exactly one 40-character lowercase commit SHA; a missing
+or invalid pin fails the job. Moving branches/tags and empty/disabled replay
+successes are not supported.
+
+```sh
+python3 .github/scripts/history_ci.py fetch-sources /path/to/sdk-history-corpus/go
+python3 .github/scripts/history_ci.py replay /path/to/sdk-history-corpus/go
+```
+
+The trusted index enumerates all manifests and original history checksums.
+Replay fetches only recorded SDK commits from the fixed public SDK repository,
+reconstructs original released tests plus their exact compatible replay recipes,
+and replaces only the SDK module with this checkout. It invokes the canonical
+race-enabled replay test, checks loaded/compiled SDK identity and requires one
+pass for every indexed case. Missing sources, payload references requiring
+unsupported restoration, corruption, absent completed tasks and any skipped or
+failed case are fatal. No server, export, expected-failure list or broad skip is
+part of this job. Use only a reviewed corpus: replay executes its recorded
+test-source code in an isolated runner.
+
+For corpus publication, the same command with `--producing` first checks the
+original producing SDK and then this checkout, using identical staged bytes.
+Activation requires the exact replay-factory commit to have a durable public
+SDK ref, followed by the reviewed corpus import/commit, followed by its exact
+SDK pin. Until those refs exist the CI change is not ready to land; never invent
+a SHA or suppress the job to make it appear validated.
+
 ## Capture
 
 Commit the test sources and factory first. To capture the **entire checked-in

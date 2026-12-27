@@ -108,6 +108,62 @@ jobs:
         env:
           ARTIFACT_URL: ${{ steps.upload-test-logs.outputs.artifact-url }}
 
+  history-replay:
+    name: Replay approved Go history corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout SDK under test
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate replay driver
+        run: python3 -m unittest discover -s .github/scripts -p history_ci_test.py -v
+
+      - name: Read approved corpus commit
+        id: corpus-ref
+        run: python3 .github/scripts/history_ci.py ref --github-output "$GITHUB_OUTPUT"
+
+      - name: Checkout pinned trusted corpus
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: temporalio/sdk-history-corpus
+          ref: ${{ steps.corpus-ref.outputs.sha }}
+          path: .build/approved-history-corpus
+          persist-credentials: false
+
+      - name: Fetch recorded SDK test and replay-recipe sources
+        run: python3 .github/scripts/history_ci.py fetch-sources .build/approved-history-corpus/go
+
+      - name: Strict replay against SDK under test
+        run: python3 .github/scripts/history_ci.py replay .build/approved-history-corpus/go
+        timeout-minutes: 12
+
+      - name: Upload replay receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-approved-history-replay
+          path: .build/history-corpus/approved-replay
+          if-no-files-found: ignore
+          retention-days: 14
+
   integ-test:
     strategy:
       fail-fast: false

@@ -22,7 +22,10 @@ CHECKSUM = re.compile(r"[0-9a-f]{64}")
 
 
 def read_ref(path):
-    value = path.read_text().strip()
+    try:
+        value = path.read_text().strip()
+    except FileNotFoundError as error:
+        raise ValueError(f"{path}: corpus import/pin is not ready; add the reviewed corpus commit before CI activation") from error
     if not SHA.fullmatch(value):
         raise ValueError(f"{path}: pin a reviewed corpus commit as exactly 40 lowercase hexadecimal characters")
     return value

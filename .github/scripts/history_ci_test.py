@@ -62,6 +62,9 @@ class HistoryCITests(unittest.TestCase):
         ref.write_text("main\n")
         with self.assertRaisesRegex(ValueError, "pin a reviewed corpus commit"):
             CI.read_ref(ref)
+        ref.unlink()
+        with self.assertRaisesRegex(ValueError, "corpus import/pin is not ready"):
+            CI.read_ref(ref)
 
     def test_corruption_is_fatal(self):
         (self.case / "history.json").write_text("{}")
