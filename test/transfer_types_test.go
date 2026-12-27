@@ -52,15 +52,21 @@ func intTestTransferActivityWorkflow(ctx workflow.Context, input intTestTransfer
 }
 
 func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
-	c, err := ts.newIntegrationTestClient()
+	var observed client.Client
+	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
+		ts.configureOwnedHistoryClient(options, func() client.Client { return observed })
+	})
+	observed = c
 	ts.NoError(err)
 	return c, worker.New(c, taskQueue, worker.Options{})
 }
 
 func (ts *IntegrationTestSuite) TestTransferTypes_WorkflowRoundTrip() {
+	ts.exportHistory(historyCorpusTransferTypesFactory)
 	taskQueue := "transfer-types-workflow-" + ts.T().Name()
 	c, w := ts.newTransferTypesClientAndWorker(taskQueue)
 	defer c.Close()
+	defer ts.stageHistoryCorpus()
 
 	w.RegisterWorkflow(intTestTransferWorkflow)
 	ts.NoError(w.Start())
@@ -81,9 +87,11 @@ func (ts *IntegrationTestSuite) TestTransferTypes_WorkflowRoundTrip() {
 }
 
 func (ts *IntegrationTestSuite) TestTransferTypes_RemoteActivityRoundTrip() {
+	ts.exportHistory(historyCorpusTransferTypesFactory)
 	taskQueue := "transfer-types-activity-" + ts.T().Name()
 	c, w := ts.newTransferTypesClientAndWorker(taskQueue)
 	defer c.Close()
+	defer ts.stageHistoryCorpus()
 
 	w.RegisterWorkflow(intTestTransferActivityWorkflow)
 	w.RegisterActivity(intTestTransferActivity)

@@ -153,6 +153,22 @@ def backport_integration_alternate_clients(text):
     return text[:opening.start()] + body + text[end:]
 
 
+def backport_transfer_client_capture(text):
+    if "ts.configureOwnedHistoryClient(options" in text:
+        return text
+    original = "\tc, err := ts.newIntegrationTestClient()\n"
+    if text.count(original) != 1:
+        raise ValueError("Unknown original transfer-type client ownership; capture requires review")
+    replacement = ("\tvar observed client.Client\n"
+                   "\tc, err := ts.newIntegrationTestClient(func(options *client.Options) {\n"
+                   "\t\tts.configureOwnedHistoryClient(options, func() client.Client { return observed })\n"
+                   "\t})\n\tobserved = c\n")
+    text = text.replace(original, replacement, 1)
+    if text.count("\tdefer c.Close()\n") != 2:
+        raise ValueError("Unknown original transfer-type client cleanup; capture requires review")
+    return text.replace("\tdefer c.Close()\n", "\tdefer c.Close()\n\tdefer ts.stageHistoryCorpus()\n")
+
+
 def run(args, cwd, env, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
@@ -229,6 +245,9 @@ def prepare(revision, factory):
             raise SystemExit("Unknown teardown; capture backport needs review")
         text = text.replace(teardown, teardown + "\tts.stageHistoryCorpus()\n", 1)
     integration.write_text(text)
+    transfer = dest / "test/transfer_types_test.go"
+    if transfer.exists() and b"func (ts *IntegrationTestSuite) configureOwnedHistoryClient" in plumbing:
+        transfer.write_text(backport_transfer_client_capture(transfer.read_text()))
     subprocess.run(["gofmt", "-w", str(integration), str(dest / "test/history_corpus_test.go")], check=True)
     return source, dest, hashlib.sha256(archive.read_bytes()).hexdigest()
 

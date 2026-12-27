@@ -32,6 +32,8 @@ func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newHistoryCorpusReplayer() })
 	require.NotPanics(t, func() { newWorkerHeartbeatPluginsHistoryReplayer() })
 	require.NotPanics(t, func() { newWorkerCommandHistoryReplayer() })
+	require.NotPanics(t, func() { newCancellationCauseHistoryReplayer() })
+	require.NotPanics(t, func() { newTransferTypesHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}

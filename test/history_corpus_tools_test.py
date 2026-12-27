@@ -65,6 +65,27 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
             TOOLS["declaration_selection"]([])
 
+    def test_transfer_client_backport_stages_before_original_close(self):
+        source = '''func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
+\tc, err := ts.newIntegrationTestClient()
+\tts.NoError(err)
+\treturn c, worker.New(c, taskQueue, worker.Options{})
+}
+func (ts *IntegrationTestSuite) TestOne() {
+\tdefer c.Close()
+\tdefer w.Stop()
+}
+func (ts *IntegrationTestSuite) TestTwo() {
+\tdefer c.Close()
+\tdefer w.Stop()
+}
+'''
+        result = TOOLS["backport_transfer_client_capture"](source)
+        self.assertEqual(2, result.count("defer ts.stageHistoryCorpus()"))
+        self.assertEqual(1, result.count("configureOwnedHistoryClient(options"))
+        self.assertEqual(2, result.count("defer c.Close()\n\tdefer ts.stageHistoryCorpus()\n\tdefer w.Stop()"))
+        self.assertEqual(result, TOOLS["backport_transfer_client_capture"](result))
+
     def test_integration_codec_client_backport_preserves_converter(self):
         source = '''func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
 \tc, err := ts.newDefaultClient(func(options *client.Options) {

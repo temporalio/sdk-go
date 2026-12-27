@@ -119,3 +119,21 @@ The standard recipe includes the original default tracing and signal
 interceptors, plus the activity-alias reconstruction needed by the public
 replayer. That configuration-fidelity restoration is not an expected-failure
 policy or a claimed fix for producing-SDK limitations.
+
+## Named cancellation-cause and transfer-type fixtures
+
+The four original methods in `cancellation_cause_test.go` declare the explicit
+named cancellation-cause recipe: client cancellation (two legacy/new inputs),
+external cancellation (two target/requester pairs), inherited external
+cancellation (three target/requester pairs), and parent-to-child cancellation.
+The recipe registers the same four original named workflows as the file's
+existing strict replay helper. The workflows and parameter loops are unchanged.
+
+Both original transfer-type round trips declare their explicit default-converter
+recipe, registering `intTestTransferWorkflow` and
+`intTestTransferActivityWorkflow`. Automatic original transfer conversion and
+private-field checks remain intact. Their helper still creates the original
+client/worker. Capture alone installs a declared fixture observer with a getter
+for that exact owned client. Explicit deferred staging runs after worker shutdown
+but before the original deferred client close; publication still waits for test
+cleanup success. No suite-client replacement or payload rewriting is introduced.

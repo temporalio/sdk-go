@@ -63,12 +63,16 @@ const historyCorpusIntegrationFactory = "go.temporal.io/sdk/test:newHistoryCorpu
 const historyCorpusHeartbeatFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatHistoryReplayer"
 const historyCorpusHeartbeatPluginsFactory = "go.temporal.io/sdk/test:newWorkerHeartbeatPluginsHistoryReplayer"
 const historyCorpusWorkerCommandFactory = "go.temporal.io/sdk/test:newWorkerCommandHistoryReplayer"
+const historyCorpusCancellationCauseFactory = "go.temporal.io/sdk/test:newCancellationCauseHistoryReplayer"
+const historyCorpusTransferTypesFactory = "go.temporal.io/sdk/test:newTransferTypesHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
-	historyCorpusIntegrationFactory:      newHistoryCorpusReplayer,
-	historyCorpusHeartbeatFactory:        newWorkerHeartbeatHistoryReplayer,
-	historyCorpusHeartbeatPluginsFactory: newWorkerHeartbeatPluginsHistoryReplayer,
-	historyCorpusWorkerCommandFactory:    newWorkerCommandHistoryReplayer,
+	historyCorpusIntegrationFactory:       newHistoryCorpusReplayer,
+	historyCorpusHeartbeatFactory:         newWorkerHeartbeatHistoryReplayer,
+	historyCorpusHeartbeatPluginsFactory:  newWorkerHeartbeatPluginsHistoryReplayer,
+	historyCorpusWorkerCommandFactory:     newWorkerCommandHistoryReplayer,
+	historyCorpusCancellationCauseFactory: newCancellationCauseHistoryReplayer,
+	historyCorpusTransferTypesFactory:     newTransferTypesHistoryReplayer,
 }
 
 func historyCorpusFactory(name string) (worker.WorkflowReplayer, bool) {
@@ -102,6 +106,22 @@ func newWorkerHeartbeatPluginsHistoryReplayer() worker.WorkflowReplayer {
 func newWorkerCommandHistoryReplayer() worker.WorkflowReplayer {
 	r := worker.NewWorkflowReplayer()
 	r.RegisterWorkflow(workerCommandCancelActivityWorkflow)
+	return r
+}
+
+func newCancellationCauseHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflow(cancellationCauseWorkflow)
+	r.RegisterWorkflow(requestCancellationCauseWorkflow)
+	r.RegisterWorkflow(forwardCancellationCauseWorkflow)
+	r.RegisterWorkflow(cancellationCauseParentWorkflow)
+	return r
+}
+
+func newTransferTypesHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflow(intTestTransferWorkflow)
+	r.RegisterWorkflow(intTestTransferActivityWorkflow)
 	return r
 }
 
