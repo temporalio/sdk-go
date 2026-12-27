@@ -1024,6 +1024,7 @@ func (ts *IntegrationTestSuite) TestHeartbeatOnActivityFailure() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityPause() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	// Run ActivityHeartbeat workflow, this workflow will call
@@ -1062,6 +1063,7 @@ func (ts *IntegrationTestSuite) TestActivityPause() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityReset() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	// Run ActivityHeartbeat workflow, this workflow will call
@@ -1950,6 +1952,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestConcurrentMapWriteWorkflow() {
+	ts.exportHistory()
 	testCases := []string{"activity", "child_workflow", "timer"}
 	for _, t := range testCases {
 		err := ts.executeWorkflow("test-concurrent-map-write-workflow", ts.workflows.RaceOnCacheEviction, nil, t)
@@ -2278,6 +2281,7 @@ func (ts *IntegrationTestSuite) TestLargeQueryResultError() {
 }
 
 func (ts *IntegrationTestSuite) TestMutatingQuery() {
+	ts.exportHistory()
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx,
 		ts.startWorkflowOptions("test-mutating-query"), ts.workflows.MutatingQueryWorkflow)
@@ -5036,6 +5040,7 @@ func (ts *IntegrationTestSuite) TestReturnCancelError() {
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityStringNameReplay() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -7098,6 +7103,7 @@ func (ts *IntegrationTestSuite) TestScheduleCreateDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleDescribeSpec() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	handle, err := ts.client.ScheduleClient().Create(ctx, client.ScheduleOptions{
@@ -7257,6 +7263,7 @@ func (ts *IntegrationTestSuite) TestScheduleDescribeSpec() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleDescribeSpecCron() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -8171,6 +8178,7 @@ func (ts *IntegrationTestSuite) TestSendsCorrectMeteringData() {
 }
 
 func (ts *IntegrationTestSuite) TestNondeterministicUpdateRegistertion() {
+	ts.exportHistory()
 	var expected []string
 	err := ts.executeWorkflow("test-activity-retry-options-change", ts.workflows.ActivityRetryOptionsChange, &expected)
 	ts.NoError(err)
@@ -8848,6 +8856,7 @@ func (ts *IntegrationTestSuite) TestTemporalPrefixSignal() {
 }
 
 func (ts *IntegrationTestSuite) TestPartialHistoryReplayFuzzer() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
