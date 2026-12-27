@@ -2328,6 +2328,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestLargeQueryResultError() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.DisablePayloadErrorLimit = true
 	})
@@ -5337,6 +5338,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityStringNameReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeNoWait() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 		opts.MaxConcurrentSessionExecutionSize = 3
@@ -5357,6 +5359,7 @@ func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeNoWait() {
 }
 
 func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeWithRecreationAndWait() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 		opts.MaxConcurrentSessionExecutionSize = 3
