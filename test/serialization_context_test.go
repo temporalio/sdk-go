@@ -110,9 +110,11 @@ func intTestCombinedWorkflow(ctx workflow.Context, input string) (string, error)
 func (ts *IntegrationTestSuite) newSerCtxClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
 	codecDC := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &intTestSigningCodec{})
 
-	c, err := ts.newDefaultClient(func(options *client.Options) {
+	var c client.Client
+	var err error
+	c, err = ts.newDefaultClient(func(options *client.Options) {
 		options.DataConverter = codecDC
-		ts.observeHistoryClient(options)
+		ts.configureOwnedHistoryClient(options, func() client.Client { return c })
 	})
 	ts.NoError(err)
 
