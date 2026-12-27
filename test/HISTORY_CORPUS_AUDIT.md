@@ -137,3 +137,18 @@ client/worker. Capture alone installs a declared fixture observer with a getter
 for that exact owned client. Explicit deferred staging runs after worker shutdown
 but before the original deferred client close; publication still waits for test
 cleanup success. No suite-client replacement or payload rewriting is introduced.
+
+## Activity-info and history identity fixtures
+
+Seven further named original standard-fixture methods declare export:
+`TestInspectActivityInfo`, `TestInspectActivityInfoLocalActivityWorkerOnly`,
+`TestInspectLocalActivityInfo`,
+`TestInspectLocalActivityInfoLocalActivityWorkerOnly`,
+`TestClientGetNotFollowingRuns`, `TestRootWorkflow`, and `TestHistoryLength`.
+Both inspector workflows use their original activity/local-activity info
+implementations; the local-only worker option changes polling, not the workflow
+or converter. The intentionally unserviced remote activity remains the original
+timeout case. Continue-as-new and root/child identity cases preserve original
+concrete execution links, while `HistoryLengths` retains alternating normal and
+local activities and its recorded history-length observations. Declarations
+remain distinct from strict replay validation.
