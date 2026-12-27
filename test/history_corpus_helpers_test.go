@@ -73,6 +73,13 @@ func TestHistoryCorpusActivityAliasMatchesWorkerRegistration(t *testing.T) {
 	out.ExecuteActivity(nil, "failNTimes", input)
 	require.Equal(t, "failNTimes", next.activityType, "normal activities are not changed")
 	require.Same(t, input, next.args[0])
+	out.RemoteAliases = adapter.Aliases
+	out.ExecuteActivity(nil, "failNTimes", input, 2)
+	require.Equal(t, registeredName, next.activityType, "audited function-based remote registrations retain their original aliases")
+	require.Same(t, input, next.args[0])
+	require.Equal(t, 2, next.args[1])
+	out.ExecuteActivity(nil, "otherActivity", input)
+	require.Equal(t, "otherActivity", next.activityType)
 }
 
 func TestHistoryCorpusStarts(t *testing.T) {
