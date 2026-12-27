@@ -85,6 +85,11 @@ func (ts *IntegrationTestSuite) TestTwo() {
         self.assertEqual(1, result.count("configureOwnedHistoryClient(options"))
         self.assertEqual(2, result.count("defer c.Close()\n\tdefer ts.stageHistoryCorpus()\n\tdefer w.Stop()"))
         self.assertEqual(result, TOOLS["backport_transfer_client_capture"](result))
+        released = source.replace("newIntegrationTestClient()", "newDefaultClient()")
+        released_result = TOOLS["backport_transfer_client_capture"](released)
+        self.assertIn("ts.newDefaultClient(func(options", released_result)
+        self.assertNotIn("newIntegrationTestClient", released_result)
+        self.assertEqual(2, released_result.count("defer ts.stageHistoryCorpus()"))
 
     def test_integration_codec_client_backport_preserves_converter(self):
         source = '''func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {

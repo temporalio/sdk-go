@@ -156,11 +156,14 @@ def backport_integration_alternate_clients(text):
 def backport_transfer_client_capture(text):
     if "ts.configureOwnedHistoryClient(options" in text:
         return text
-    original = "\tc, err := ts.newIntegrationTestClient()\n"
-    if text.count(original) != 1:
+    constructors = [name for name in ("newIntegrationTestClient", "newDefaultClient")
+                    if text.count(f"\tc, err := ts.{name}()\n") == 1]
+    if len(constructors) != 1:
         raise ValueError("Unknown original transfer-type client ownership; capture requires review")
+    constructor = constructors[0]
+    original = f"\tc, err := ts.{constructor}()\n"
     replacement = ("\tvar observed client.Client\n"
-                   "\tc, err := ts.newIntegrationTestClient(func(options *client.Options) {\n"
+                   f"\tc, err := ts.{constructor}(func(options *client.Options) {{\n"
                    "\t\tts.configureOwnedHistoryClient(options, func() client.Client { return observed })\n"
                    "\t})\n\tobserved = c\n")
     text = text.replace(original, replacement, 1)
