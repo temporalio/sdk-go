@@ -300,6 +300,7 @@ func run(root, output string) error {
 			continue
 		}
 		pkg := filepath.ToSlash(filepath.Dir(path)) + ":" + file.Name.Name
+		environmentBindings := bindEnvironments(fset, file)
 		imports[path] = map[string]string{}
 		for _, spec := range file.Imports {
 			importPath, _ := strconv.Unquote(spec.Path.Value)
@@ -391,7 +392,7 @@ func run(root, output string) error {
 				}
 			}
 			f.key = pkg + ":" + f.receiver + "." + f.name
-			f.environments = environmentStarts(fset, path, fd, imports[path])
+			f.environments = environmentStarts(fset, path, fd, environmentBindings)
 			ast.Inspect(fd.Body, func(node ast.Node) bool {
 				if lit, ok := node.(*ast.CompositeLit); ok {
 					f.variants = append(f.variants, tableVariants(fset, path, lit)...)

@@ -34,6 +34,9 @@ mock-service implementation before accounting for a row as in-memory-only.
 For locally declared constructor owners, the witnesses also report the explicit
 Go type and resolved import path. A shadowed package alias or opaque factory
 does not establish SDK ownership. No whole-program type inference is attempted.
+Bindings use `go/types` objects, not the deprecated parser object resolver.
+Files are not required to type-check independently: unresolved types/imports
+remain unproven, and only bindings actually recorded by the compiler are emitted.
 
 Shared `SetupSuite`/`TearDownSuite` starts are not attributed as test-body starts.
 For example, namespace-readiness bootstrap does not make a metadata-only schedule
