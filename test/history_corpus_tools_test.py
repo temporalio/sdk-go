@@ -57,6 +57,7 @@ func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions(opts ...ConfigureCli
             ("DynamicWorkflowTestSuite", ""), ("AsyncBindingsTestSuite", "originalWorkerStop()"),
             ("WorkflowRandomTestSuite", "originalWorkerStop()"),
             ("WorkflowReadOnlyTestSuite", "originalWorkerStop()"),
+            ("WorkerTunerTestSuite", ""),
         ]:
             original = f'''type {receiver} struct {{
 \tConfigAndClientSuiteBase

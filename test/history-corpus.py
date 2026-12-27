@@ -258,7 +258,7 @@ def backport_shared_client_options(text):
 
 def backport_shared_suite_capture(text, receiver):
     if receiver not in ("DynamicWorkflowTestSuite", "AsyncBindingsTestSuite",
-                        "WorkflowRandomTestSuite", "WorkflowReadOnlyTestSuite"):
+                        "WorkflowRandomTestSuite", "WorkflowReadOnlyTestSuite", "WorkerTunerTestSuite"):
         raise ValueError(f"Unreviewed shared history fixture: {receiver}")
     if "ts.configureHistoryCorpusSuite(" in text:
         return text
@@ -314,6 +314,7 @@ def prepare(revision, factory):
     for fixture, optional_plumbing in [
         ("test/workflow_random_test.go", "test/history_corpus_random_test.go"),
         ("test/workflow_readonly_test.go", "test/history_corpus_readonly_test.go"),
+        ("test/worker_tuner_test.go", "test/history_corpus_tuner_test.go"),
     ]:
         if (dest / fixture).exists() and git("ls-tree", "--name-only", factory, "--", optional_plumbing):
             (dest / optional_plumbing).write_bytes(subprocess.check_output(
@@ -352,6 +353,7 @@ def prepare(revision, factory):
             "AsyncBindingsTestSuite": "test/bindings_test.go",
             "WorkflowRandomTestSuite": "test/workflow_random_test.go",
             "WorkflowReadOnlyTestSuite": "test/workflow_readonly_test.go",
+            "WorkerTunerTestSuite": "test/worker_tuner_test.go",
         }
         active = {d["receiver"] for d in declarations} & shared.keys()
         if active:

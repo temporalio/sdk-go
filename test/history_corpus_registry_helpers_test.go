@@ -110,6 +110,7 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		"TestExternalStorageSuite":      &ExternalStorageTestSuite{},
 		"TestWorkflowRandomTestSuite":   &WorkflowRandomTestSuite{},
 		"TestWorkflowReadOnlyTestSuite": &WorkflowReadOnlyTestSuite{},
+		"TestWorkerTunerTestSuite":      &WorkerTunerTestSuite{},
 	} {
 		typ := reflect.TypeOf(fixture)
 		for i := 0; i < typ.NumMethod(); i++ {
