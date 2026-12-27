@@ -25,7 +25,9 @@ func bindEnvironments(fset *token.FileSet, file *ast.File) environmentBindings {
 	found := false
 	ast.Inspect(file, func(node ast.Node) bool {
 		if selector, ok := node.(*ast.SelectorExpr); ok &&
-			(selector.Sel.Name == "NewTestWorkflowEnvironment" || selector.Sel.Name == "Run") {
+			(selector.Sel.Name == "NewTestWorkflowEnvironment" || selector.Sel.Name == "Run" ||
+				selector.Sel.Name == "RegisterWorkflow" || selector.Sel.Name == "RegisterWorkflowWithOptions" ||
+				selector.Sel.Name == "RegisterDynamicWorkflow") {
 			found = true
 		}
 		return !found

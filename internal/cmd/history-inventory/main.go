@@ -54,37 +54,41 @@ type function struct {
 	goVersion                         string
 	exampleRecognized                 bool
 	exampleHasOutput                  bool
+	workflowLiterals                  []workflowLiteralBinding
+	firstStatement                    string
 }
 
 type test struct {
 	ref
-	ID                  string             `json:"id"`
-	Module              string             `json:"module"`
-	Package             string             `json:"package"`
-	Receiver            string             `json:"receiver,omitempty"`
-	Symbol              string             `json:"symbol"`
-	Runner              string             `json:"runner,omitempty"`
-	Variants            []variant          `json:"variants,omitempty"`
-	StartEvidence       []call             `json:"start_evidence,omitempty"`
-	EnvironmentBindings []environmentStart `json:"local_environment_bindings,omitempty"`
-	SharedFixtureStarts []call             `json:"shared_fixture_starts,omitempty"`
-	FixtureEvidence     []call             `json:"fixture_evidence,omitempty"`
-	Registrations       []call             `json:"workflow_registrations,omitempty"`
-	Helpers             []string           `json:"reachable_local_helpers,omitempty"`
-	Unresolved          []call             `json:"unresolved_helper_calls,omitempty"`
-	WorkflowLiterals    []ref              `json:"reachable_function_literals,omitempty"`
-	Disposition         string             `json:"disposition"`
-	Reason              string             `json:"reason"`
-	Factory             string             `json:"factory,omitempty"`
-	DiscoveryLimits     []string           `json:"discovery_limits,omitempty"`
-	BodySHA256          string             `json:"body_sha256"`
-	Signature           string             `json:"signature"`
-	GoVersion           string             `json:"source_go_version,omitempty"`
-	DirectCalls         []call             `json:"direct_calls,omitempty"`
-	Imports             map[string]string  `json:"imports,omitempty"`
-	Kind                string             `json:"kind"`
-	ExampleRecognized   bool               `json:"example_recognized,omitempty"`
-	ExampleHasOutput    bool               `json:"example_has_output,omitempty"`
+	ID                      string                   `json:"id"`
+	Module                  string                   `json:"module"`
+	Package                 string                   `json:"package"`
+	Receiver                string                   `json:"receiver,omitempty"`
+	Symbol                  string                   `json:"symbol"`
+	Runner                  string                   `json:"runner,omitempty"`
+	Variants                []variant                `json:"variants,omitempty"`
+	StartEvidence           []call                   `json:"start_evidence,omitempty"`
+	EnvironmentBindings     []environmentStart       `json:"local_environment_bindings,omitempty"`
+	SharedFixtureStarts     []call                   `json:"shared_fixture_starts,omitempty"`
+	FixtureEvidence         []call                   `json:"fixture_evidence,omitempty"`
+	Registrations           []call                   `json:"workflow_registrations,omitempty"`
+	Helpers                 []string                 `json:"reachable_local_helpers,omitempty"`
+	Unresolved              []call                   `json:"unresolved_helper_calls,omitempty"`
+	WorkflowLiterals        []ref                    `json:"reachable_function_literals,omitempty"`
+	Disposition             string                   `json:"disposition"`
+	Reason                  string                   `json:"reason"`
+	Factory                 string                   `json:"factory,omitempty"`
+	DiscoveryLimits         []string                 `json:"discovery_limits,omitempty"`
+	BodySHA256              string                   `json:"body_sha256"`
+	Signature               string                   `json:"signature"`
+	GoVersion               string                   `json:"source_go_version,omitempty"`
+	DirectCalls             []call                   `json:"direct_calls,omitempty"`
+	Imports                 map[string]string        `json:"imports,omitempty"`
+	Kind                    string                   `json:"kind"`
+	ExampleRecognized       bool                     `json:"example_recognized,omitempty"`
+	ExampleHasOutput        bool                     `json:"example_has_output,omitempty"`
+	WorkflowLiteralBindings []workflowLiteralBinding `json:"workflow_literal_bindings,omitempty"`
+	FirstStatement          string                   `json:"first_statement,omitempty"`
 }
 
 type inventory struct {
@@ -445,6 +449,9 @@ func runRevision(root, output, sourceRevision string) error {
 			}
 			f.key = pkg + ":" + f.receiver + "." + f.name
 			f.signature = text(fset, fd.Type)
+			if len(fd.Body.List) > 0 {
+				f.firstStatement = text(fset, fd.Body.List[0])
+			}
 			f.goVersion = file.GoVersion
 			if example := examples[f.name]; example != nil {
 				f.exampleRecognized = true
@@ -453,6 +460,7 @@ func runRevision(root, output, sourceRevision string) error {
 			bodyHash := sha256.Sum256([]byte(text(fset, fd.Body)))
 			f.bodySHA256 = hex.EncodeToString(bodyHash[:])
 			f.environments = environmentStarts(fset, path, fd, environmentBindings)
+			f.workflowLiterals = workflowLiteralBindings(fset, path, fd, environmentBindings)
 			ast.Inspect(fd.Body, func(node ast.Node) bool {
 				if lit, ok := node.(*ast.CompositeLit); ok {
 					f.variants = append(f.variants, tableVariants(fset, path, lit)...)
@@ -585,6 +593,7 @@ func runRevision(root, output, sourceRevision string) error {
 			Imports:           imports[f.File],
 			Kind:              kind,
 			ExampleRecognized: f.exampleRecognized, ExampleHasOutput: f.exampleHasOutput,
+			FirstStatement: f.firstStatement,
 		}
 		t.ID = f.pkg + "::" + f.receiver + "." + f.name
 		if f.receiver == "" {
@@ -635,6 +644,10 @@ func runRevision(root, output, sourceRevision string) error {
 			}
 			t.Variants = append(t.Variants, current.variants...)
 			t.WorkflowLiterals = append(t.WorkflowLiterals, current.literals...)
+			for _, literal := range current.workflowLiterals {
+				literal.Scope = next.scope
+				t.WorkflowLiteralBindings = append(t.WorkflowLiteralBindings, literal)
+			}
 			for _, c := range current.calls {
 				c.Scope = next.scope
 				if startNames[c.Name] || c.Name == "schedule-action-config" {

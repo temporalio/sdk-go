@@ -24,6 +24,14 @@ Their presence is not a claim that normal tests execute benchmarks or examples
 without output directives. Join concrete runtime events and retain unmatched
 started instances explicitly rather than inventing a pass.
 
+`workflow_literal_bindings` links workflow-registration arguments to original
+inline or compiler-bound local function implementations, retaining lifecycle
+scope. Activity callbacks, shadowed named functions, reassigned variables and
+address-escaped bindings are not reported as proven workflow literals. Shared
+suite registrations are not evidence that every test executes those workflows.
+These records identify factory-review points; they do not approve exclusions or
+authorize copying original workflow bodies into replacement implementations.
+
 For the exact maintained export selection, without running tests:
 
 ```sh
