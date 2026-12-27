@@ -19,11 +19,11 @@ do not count as cross-validated cases.
 ## Configured integration coverage
 
 The current checkout has 309 `IntegrationTestSuite` methods across its test
-files. The 156 explicit integration opt-ins comprise:
+files. The 159 explicit integration opt-ins comprise:
 
 | Source | Original definitions | Opted in | Scenario families |
 |---|---:|---:|---|
-| `integration_test.go` | 266 | 134 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
+| `integration_test.go` | 266 | 137 | Activities, retries/timeouts/heartbeats, async completion, sessions, cancellation, queries, workflow ID reuse/conflict, children and parent-close policies, continue-as-new/retry/cron, context propagation, side effects/version markers, search attributes, reset, updates, update-with-start and server-created schedule actions |
 | `event_groups_test.go` | 20 | 16 | Commands, local activity backoff/cancel, child/external operations, scope/nesting/re-entry/concurrency, aggregation, implicit update groups, labels and continue-as-new |
 | Other files extending `IntegrationTestSuite` | 23 | 6 | Named cancellation-cause workflows and transfer-type round trips; remaining fixtures still need individual review |
 
@@ -91,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 166 test-local declarations are the sole maintained selection source.
+The 169 test-local declarations are the sole maintained selection source.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

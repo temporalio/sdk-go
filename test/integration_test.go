@@ -2259,6 +2259,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestLargeQueryResultError() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -5059,6 +5060,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityStringNameReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeNoWait() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ts.activities.manualStopContext = ctx
@@ -5074,6 +5076,7 @@ func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeNoWait() {
 }
 
 func (ts *IntegrationTestSuite) TestMaxConcurrentSessionExecutionSizeWithRecreationAndWait() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var manualCancel context.CancelFunc
