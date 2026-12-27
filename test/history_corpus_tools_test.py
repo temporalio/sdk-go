@@ -170,6 +170,11 @@ func originalWorkflow() {}
             restored = restored.replace(line, "")
         self.assertEqual(original, restored)
         self.assertEqual(patched, TOOLS["backport_storage_inline_capture"](patched))
+        released = original.replace("\tif s.client != nil {\n\t\ts.client.Close()\n\t}\n",
+                                    "\ts.client.Close()\n")
+        released_patched = TOOLS["backport_storage_inline_capture"](released)
+        self.assertIn("\ts.worker.Stop()\n\ts.historyCorpus.finish(s.T())\n\ts.client.Close()\n",
+                      released_patched)
 
     def test_transfer_client_backport_stages_before_original_close(self):
         source = '''func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
