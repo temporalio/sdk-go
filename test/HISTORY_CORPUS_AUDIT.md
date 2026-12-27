@@ -258,3 +258,10 @@ reassign `env`: `TestWorkflowIDInsideTestWorkflow`, `Test_ChildWithChild`,
 constructs the original SDK in-memory environment. The lexical discovery
 remains conservative about reassignment; these explicit source reviews are
 not a general alias-interpreter or automatic exclusion rule.
+
+Five additional original definitions unconditionally skip before test-body
+work: the replay-suite history generator, `TestGrpcMessageTooLarge`,
+`TestStandaloneActivityHeartbeatDetailsRegression`, `TestReachabilityVersions`,
+and `TestReachabilityVersionsWithRules`. Their original skip statements and
+reasons remain intact. They are not opted in by deleting gates or manufacturing
+executions.
