@@ -41,6 +41,13 @@ func TestVariableRunner(t *T) {
  suite.Run(t, s)
 }
 func (s *VariableSuite) TestVariableOwned() { c.ExecuteWorkflow(ctx, opts, OriginalWorkflow) }
+func ExamplePure() { println("example") }
+func ExampleOutput() {
+ println("example")
+ // Output: example
+}
+func FuzzPure(f *F) { f.Add("seed") }
+func BenchmarkPure(b *B) { for b.Loop() {} }
 func (s *MySuite) TestVariants() {
  for _, tc := range []struct{name string; value int}{{"first", 1}, {name: "second", value: 2}} {
   s.Run(tc.name, func() { s.helper() })
@@ -93,6 +100,16 @@ func (s *MySuite) TestVariants() {
 	}
 	if tests["TestVariableOwned"].Runner != "TestVariableRunner" {
 		t.Errorf("local suite variable lost its original runner: %+v", tests["TestVariableOwned"])
+	}
+	for name, kind := range map[string]string{"ExamplePure": "example", "ExampleOutput": "example", "FuzzPure": "fuzz", "BenchmarkPure": "benchmark"} {
+		if tests[name].Kind != kind || tests[name].BodySHA256 == "" {
+			t.Errorf("additional Go declaration omitted from complete census: %+v", tests[name])
+		}
+	}
+	if !tests["ExamplePure"].ExampleRecognized || tests["ExamplePure"].ExampleHasOutput ||
+		!tests["ExampleOutput"].ExampleHasOutput {
+		t.Errorf("Go example runnability was guessed rather than read from output directives: %+v %+v",
+			tests["ExamplePure"], tests["ExampleOutput"])
 	}
 	metadata := tests["TestMetadataOnly"]
 	if len(metadata.StartEvidence) != 0 || len(metadata.SharedFixtureStarts) != 1 {

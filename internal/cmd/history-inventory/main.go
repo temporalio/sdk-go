@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/doc"
 	"go/format"
 	"go/parser"
 	"go/token"
@@ -51,6 +52,8 @@ type function struct {
 	bodySHA256                        string
 	signature                         string
 	goVersion                         string
+	exampleRecognized                 bool
+	exampleHasOutput                  bool
 }
 
 type test struct {
@@ -79,6 +82,9 @@ type test struct {
 	GoVersion           string             `json:"source_go_version,omitempty"`
 	DirectCalls         []call             `json:"direct_calls,omitempty"`
 	Imports             map[string]string  `json:"imports,omitempty"`
+	Kind                string             `json:"kind"`
+	ExampleRecognized   bool               `json:"example_recognized,omitempty"`
+	ExampleHasOutput    bool               `json:"example_has_output,omitempty"`
 }
 
 type inventory struct {
@@ -338,6 +344,15 @@ func runRevision(root, output, sourceRevision string) error {
 		}
 		pkg := filepath.ToSlash(filepath.Dir(path)) + ":" + file.Name.Name
 		environmentBindings := bindEnvironments(fset, file)
+		examples := map[string]*doc.Example{}
+		if strings.Contains(string(source), "func Example") {
+			commented, commentErr := parser.ParseFile(token.NewFileSet(), path, source, parser.ParseComments)
+			if commentErr == nil {
+				for _, example := range doc.Examples(commented) {
+					examples["Example"+example.Name] = example
+				}
+			}
+		}
 		imports[path] = map[string]string{}
 		for _, spec := range file.Imports {
 			importPath, _ := strconv.Unquote(spec.Path.Value)
@@ -431,6 +446,10 @@ func runRevision(root, output, sourceRevision string) error {
 			f.key = pkg + ":" + f.receiver + "." + f.name
 			f.signature = text(fset, fd.Type)
 			f.goVersion = file.GoVersion
+			if example := examples[f.name]; example != nil {
+				f.exampleRecognized = true
+				f.exampleHasOutput = example.Output != "" || example.EmptyOutput
+			}
 			bodyHash := sha256.Sum256([]byte(text(fset, fd.Body)))
 			f.bodySHA256 = hex.EncodeToString(bodyHash[:])
 			f.environments = environmentStarts(fset, path, fd, environmentBindings)
@@ -533,7 +552,17 @@ func runRevision(root, output, sourceRevision string) error {
 	sort.Strings(keys)
 	for _, key := range keys {
 		f := functions[key]
-		if !strings.HasSuffix(f.File, "_test.go") || !strings.HasPrefix(f.name, "Test") {
+		if !strings.HasSuffix(f.File, "_test.go") {
+			continue
+		}
+		kind := ""
+		for _, prefix := range []string{"Test", "Example", "Fuzz", "Benchmark"} {
+			if strings.HasPrefix(f.name, prefix) {
+				kind = strings.ToLower(prefix)
+				break
+			}
+		}
+		if kind == "" {
 			continue
 		}
 		dir := filepath.ToSlash(filepath.Dir(f.File))
@@ -553,7 +582,9 @@ func runRevision(root, output, sourceRevision string) error {
 			ref: f.ref, Module: module, Package: f.pkg, Receiver: f.receiver, Symbol: f.name,
 			EnvironmentBindings: f.environments, BodySHA256: f.bodySHA256,
 			Signature: f.signature, GoVersion: f.goVersion, DirectCalls: f.calls,
-			Imports: imports[f.File],
+			Imports:           imports[f.File],
+			Kind:              kind,
+			ExampleRecognized: f.exampleRecognized, ExampleHasOutput: f.exampleHasOutput,
 		}
 		t.ID = f.pkg + "::" + f.receiver + "." + f.name
 		if f.receiver == "" {
