@@ -18,6 +18,11 @@ go run ./internal/cmd/history-inventory -revision v1.53.0 \
 This reads the committed tree and blobs, not a backported checkout, working edits
 or an archive's enclosing Git repository. An explicit `-revision HEAD` also
 means committed bytes. Omitting the flag preserves working-tree discovery.
+The full census also records Go examples, fuzz targets and benchmarks with
+separate `kind` values, signatures, build-version gates and source-body hashes.
+Their presence is not a claim that normal tests execute benchmarks or examples
+without output directives. Join concrete runtime events and retain unmatched
+started instances explicitly rather than inventing a pass.
 
 For the exact maintained export selection, without running tests:
 
