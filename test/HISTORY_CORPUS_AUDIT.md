@@ -294,3 +294,24 @@ a local environment, including its original test data converter. These exact
 helper paths produce mock-backed unit executions, not real-server histories;
 the misleading "dev server" comment in the duplicate-update helper does not
 override the constructor evidence.
+
+Additional inspected non-server paths include the two Nexus JSON-replay methods
+in `test/replaytests/replay_test.go`; four signal-limit tests using
+`newSignalLimitTestClient`; and three signal-link tests using
+`newSignalLinkTestClient`. Both client helpers inject a gomock workflow service
+with a nil transport connection. `TestTransferTypesMockClientWorkflowInput`
+likewise uses `newTransferTestClient`, while
+`TestNexusBackedWorkflowStartSerializationContext` constructs its mock explicitly.
+`TestSystemNexusMock`, the Nexus failure-converter test-environment method and
+the two system-Nexus workflow-service methods execute local SDK environments or
+dispatchers with injected callbacks, not Temporal server histories.
+
+`TestDoubleStartGuard`, `TestStartUpdateWithStartWorkflowGuards` and the
+Go-1.27-gated `TestNexusClientStartWorkflow` return local validation errors before
+the execution callback. The lazy client in the update-with-start guard test
+only constructs start-operation options. The source build constraint is
+recorded separately; no newer-toolchain execution is claimed.
+`Test_ApplicationError_Pointer`, `TestNexusClientStartWorkflowSmoke` and
+`TestNexusDynamicWorkflowTestEnvironmentCancel` each construct explicit
+mock-backed SDK environments, including the nested backing Nexus workflow.
+These are individual constructor/guard reviews, not a blanket Nexus exclusion.
