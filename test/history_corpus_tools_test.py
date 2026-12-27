@@ -118,6 +118,9 @@ func (ts *{receiver}) SetupTest() {{
 \t\tclientOptions.DataConverter = options.dataConverter
 \t})
 \trequire.NoError(t, err)
+\t_, err = c.OperatorService().CreateNexusEndpoint(ctx, &originalEndpoint{
+\t})
+\trequire.NoError(t, err)
 \treturn originalContext(c)
 }
 func nextOriginalHelper() {}
