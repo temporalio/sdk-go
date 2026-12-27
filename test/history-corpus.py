@@ -258,7 +258,8 @@ def backport_shared_client_options(text):
 
 def backport_shared_suite_capture(text, receiver):
     if receiver not in ("DynamicWorkflowTestSuite", "AsyncBindingsTestSuite",
-                        "WorkflowRandomTestSuite", "WorkflowReadOnlyTestSuite", "WorkerTunerTestSuite"):
+                        "WorkflowRandomTestSuite", "WorkflowReadOnlyTestSuite", "WorkerTunerTestSuite",
+                        "WorkerVersioningTestSuite", "WorkerDeploymentTestSuite"):
         raise ValueError(f"Unreviewed shared history fixture: {receiver}")
     if "ts.configureHistoryCorpusSuite(" in text:
         return text
@@ -315,8 +316,11 @@ def prepare(revision, factory):
         ("test/workflow_random_test.go", "test/history_corpus_random_test.go"),
         ("test/workflow_readonly_test.go", "test/history_corpus_readonly_test.go"),
         ("test/worker_tuner_test.go", "test/history_corpus_tuner_test.go"),
+        (("test/worker_versioning_test.go", "test/worker_deployment_test.go"),
+         "test/history_corpus_versioning_test.go"),
     ]:
-        if (dest / fixture).exists() and git("ls-tree", "--name-only", factory, "--", optional_plumbing):
+        fixtures = (fixture,) if isinstance(fixture, str) else fixture
+        if all((dest / path).exists() for path in fixtures) and git("ls-tree", "--name-only", factory, "--", optional_plumbing):
             (dest / optional_plumbing).write_bytes(subprocess.check_output(
                 ["git", "-C", str(ROOT), "show", f"{factory}:{optional_plumbing}"]
             ))
@@ -354,6 +358,8 @@ def prepare(revision, factory):
             "WorkflowRandomTestSuite": "test/workflow_random_test.go",
             "WorkflowReadOnlyTestSuite": "test/workflow_readonly_test.go",
             "WorkerTunerTestSuite": "test/worker_tuner_test.go",
+            "WorkerVersioningTestSuite": "test/worker_versioning_test.go",
+            "WorkerDeploymentTestSuite": "test/worker_deployment_test.go",
         }
         active = {d["receiver"] for d in declarations} & shared.keys()
         if active:

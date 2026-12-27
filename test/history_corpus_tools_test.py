@@ -58,6 +58,8 @@ func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions(opts ...ConfigureCli
             ("WorkflowRandomTestSuite", "originalWorkerStop()"),
             ("WorkflowReadOnlyTestSuite", "originalWorkerStop()"),
             ("WorkerTunerTestSuite", ""),
+            ("WorkerVersioningTestSuite", ""),
+            ("WorkerDeploymentTestSuite", ""),
         ]:
             original = f'''type {receiver} struct {{
 \tConfigAndClientSuiteBase

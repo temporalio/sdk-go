@@ -36,6 +36,8 @@ func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newTransferTypesHistoryReplayer() })
 	require.NotPanics(t, func() { newDynamicHistoryReplayer() })
 	require.NotPanics(t, func() { newBindingsHistoryReplayer() })
+	require.NotPanics(t, func() { newLegacyVersioningHistoryReplayer() })
+	require.NotPanics(t, func() { newDeploymentBuildIDHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}
@@ -111,6 +113,8 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		"TestWorkflowRandomTestSuite":   &WorkflowRandomTestSuite{},
 		"TestWorkflowReadOnlyTestSuite": &WorkflowReadOnlyTestSuite{},
 		"TestWorkerTunerTestSuite":      &WorkerTunerTestSuite{},
+		"TestWorkerVersioningTestSuite": &WorkerVersioningTestSuite{},
+		"TestWorkerDeploymentTestSuite": &WorkerDeploymentTestSuite{},
 	} {
 		typ := reflect.TypeOf(fixture)
 		for i := 0; i < typ.NumMethod(); i++ {
