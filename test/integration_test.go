@@ -7039,7 +7039,7 @@ func (l *localActivityWorkflowInterceptor) ExecuteWorkflow(
 }
 
 func (ts *IntegrationTestSuite) TestReplayerWithInterceptor() {
-	ts.exportHistory()
+	ts.exportHistory(historyCorpusLocalInterceptorFactory)
 	ts.startWorker(func(opts *worker.Options) {
 		opts.Interceptors = append(opts.Interceptors, &localActivityInterceptor{})
 	})

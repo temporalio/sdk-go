@@ -40,6 +40,11 @@ func TestHistoryCorpusOriginalRegistrationAdapter(t *testing.T) {
 	require.NotPanics(t, func() { newDeploymentBuildIDHistoryReplayer() })
 	require.NotPanics(t, func() { newQueryBoundaryHistoryReplayer() })
 	require.NotPanics(t, func() { newSerializationContextHistoryReplayer() })
+	require.NotPanics(t, func() { newLocalInterceptorHistoryReplayer() })
+	require.NotPanics(t, func() { newEventGroupCustomHistoryReplayer() })
+	require.NotPanics(t, func() { newEventGroupCodecHistoryReplayer() })
+	require.NotPanics(t, func() { newEventGroupInterceptorHistoryReplayer() })
+	require.NotPanics(t, func() { newDynamicVersioningHistoryReplayer() })
 	recorder := &historyCorpusWorkflowOptionsRecorder{}
 	adapter := &historyCorpusRegistrationAdapter{Replayer: recorder, Aliases: map[string]string{}}
 	options := workflow.RegisterOptions{Name: "custom-workflow-alias", DisableAlreadyRegisteredCheck: true}

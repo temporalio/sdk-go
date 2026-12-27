@@ -161,6 +161,7 @@ func (ts *DynamicWorkflowTestSuite) getVersionFromHistory(ctx context.Context, h
 }
 
 func (ts *DynamicWorkflowTestSuite) TestBasicDynamicWorkflowActivityWithVersioning() {
+	ts.exportHistory(historyCorpusDynamicVersioningFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 

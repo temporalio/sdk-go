@@ -174,6 +174,36 @@ def backport_serialization_context_capture(text):
     return text[:start] + body + text[end:]
 
 
+def backport_event_group_clients(text):
+    for method in ["TestEventGroups_LabelPayloadCodec", "TestEventGroups_LabelPayloadIgnoresCustomConverter"]:
+        start = text.find(f"func (ts *IntegrationTestSuite) {method}(")
+        if start < 0:
+            continue
+        following = re.search(r"^func ", text[start + 1:], re.M)
+        end = start + 1 + following.start() if following else len(text)
+        body = text[start:end]
+        if "ts.configureOwnedHistoryClient(options," not in body:
+            builder = ("newIntegrationTestClient" if "ts.newIntegrationTestClient(" in body
+                       else "newDefaultClient")
+            before = f"\tc, err := ts.{builder}("
+            if body.count(before) != 1:
+                raise ValueError(f"Unreviewed original {method} client construction")
+            body = body.replace(before, f"\tvar c client.Client\n\tvar err error\n\tc, err = ts.{builder}(", 1)
+            converter_line = ("\t\toptions.DataConverter = codecDC\n" if method.endswith("Codec")
+                              else "\t\toptions.DataConverter = customDC\n")
+            if body.count(converter_line) != 1:
+                raise ValueError(f"Original {method} converter binding unavailable")
+            body = body.replace(converter_line, converter_line +
+                                "\t\tts.configureOwnedHistoryClient(options, func() client.Client { return c })\n", 1)
+        if "ts.T().Cleanup(ts.stageHistoryCorpus)" not in body:
+            before = "\tts.T().Cleanup(c.Close)\n"
+            if body.count(before) != 1:
+                raise ValueError(f"Original {method} client cleanup unavailable")
+            body = body.replace(before, before + "\tts.T().Cleanup(ts.stageHistoryCorpus)\n", 1)
+        text = text[:start] + body + text[end:]
+    return text
+
+
 def backport_heartbeat_capture(text):
     if "newHistoryCorpusSuiteObserver" in text:
         return text
@@ -350,6 +380,17 @@ def prepare(revision, factory):
             (dest / optional_plumbing).write_bytes(subprocess.check_output(
                 ["git", "-C", str(ROOT), "show", f"{factory}:{optional_plumbing}"]
             ))
+    for fixture, marker, optional_plumbing in [
+        ("test/dynamic_workflows_test.go", "TestBasicDynamicWorkflowActivityWithVersioning",
+         "test/history_corpus_dynamic_versioning_test.go"),
+        ("test/event_groups_test.go", "TestEventGroups_LabelPayloadIgnoresCustomConverter",
+         "test/history_corpus_event_extras_test.go"),
+    ]:
+        if ((dest / fixture).exists() and marker in (dest / fixture).read_text() and
+                git("ls-tree", "--name-only", factory, "--", optional_plumbing)):
+            (dest / optional_plumbing).write_bytes(subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{factory}:{optional_plumbing}"]
+            ))
     heartbeat = dest / "test/worker_heartbeat_test.go"
     if (dest / "test/history_corpus_registry_test.go").exists():
         heartbeat.write_text(backport_heartbeat_capture(heartbeat.read_text()))
@@ -381,6 +422,11 @@ def prepare(revision, factory):
         if any(d["method"] == "TestSerializationContext_EndToEnd" for d in declarations):
             serialization = dest / "test/serialization_context_test.go"
             serialization.write_text(backport_serialization_context_capture(serialization.read_text()))
+        if any(d["method"] in ["TestEventGroups_LabelPayloadCodec",
+                              "TestEventGroups_LabelPayloadIgnoresCustomConverter"] for d in declarations):
+            event_groups = dest / "test/event_groups_test.go"
+            if event_groups.exists():
+                event_groups.write_text(backport_event_group_clients(event_groups.read_text()))
         shared = {
             "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
             "AsyncBindingsTestSuite": "test/bindings_test.go",
