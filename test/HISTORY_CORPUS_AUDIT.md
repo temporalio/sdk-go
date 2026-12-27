@@ -159,3 +159,23 @@ registered implementations use ordinary/local activities; activity-client
 visibility calls and metrics assertions remain outside workflow replay.
 Graceful-stop capture preserves the original open prefix after the activity
 completes without restarting the stopped worker to manufacture a closed history.
+
+## Local test-environment receiver audit
+
+The discovery command records exact local constructor/start bindings without
+changing dispositions. A separately reviewed group of 114 baseline candidates
+has every discovered start bound to a local SDK `NewTestWorkflowEnvironment`,
+with SDK constructor and mock-workflow-service provenance:
+
+| Source | Individually bound definitions |
+|---|---:|
+| `internal/serialization_context_test.go` | 16 |
+| `internal/session_test.go` | 17 |
+| `internal/internal_workflow_testsuite_test.go` | 81 |
+
+The implementation constructs `TestWorkflowEnvironment` in
+`internal/workflow_testsuite.go` and installs a mock clock and workflow service
+in `internal/internal_workflow_testsuite.go`. These specific starts do not
+produce real-server histories. The audit preserves each definition's source,
+constructor and start locations; other methods in these files are not covered
+by this conclusion. No unit workflow is rewritten into an integration fixture.
