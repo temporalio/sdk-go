@@ -110,7 +110,9 @@ def backport_nexus_context_capture(text):
         ("\t\tclientOptions.DataConverter = options.dataConverter\n",
          "\t\tclientOptions.DataConverter = options.dataConverter\n"
          "\t\tobserveNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })\n"),
-        ("\t})\n\trequire.NoError(t, err)\n",
+        ("\t\tobserveNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })\n"
+         "\t})\n\trequire.NoError(t, err)\n",
+         "\t\tobserveNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })\n"
          "\t})\n\trequire.NoError(t, err)\n\thistoryClient = c\n"),
     ]
     for before, after in edits:
