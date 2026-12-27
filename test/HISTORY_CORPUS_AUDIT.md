@@ -265,3 +265,32 @@ work: the replay-suite history generator, `TestGrpcMessageTooLarge`,
 and `TestReachabilityVersionsWithRules`. Their original skip statements and
 reasons remain intact. They are not opted in by deleting gates or manufacturing
 executions.
+
+## Cancellation and child-transition regressions
+
+Eight original default-fixture methods declare export: `TestActivityCancelRepro`,
+`TestActivityStartedAtSameTimeAsTimerCancel`,
+`TestCancelChildAndExecuteActivityRace`,
+`TestCancelChildWorkflowAndParentWorkflow`,
+`TestCancelChildWorkflowUnusualTransitions`,
+`TestCantStartChildAfterBeingCancelled`,
+`TestChildWorkflowDuplicateGetExecutionStuck_Regression`, and
+`TestChildWorkflowDuplicatePanic_Regression`.
+Their original named implementations and child functions are registered by
+`Workflows.register`; they use the existing converter/interceptor/alias recipe.
+Original test waits, activity task queues, cancellation ordering and duplicate
+child IDs remain unchanged. Successful declarations do not establish captured
+or replayed history counts; retain no-completed-task omissions and actual
+per-execution replay outcomes separately.
+
+Twelve further helper-driven unit definitions have explicit in-memory
+provenance. The five `TestWorkflowDuplicateIDDedup*` methods call
+`duplicateIDDedup`, whose local `WorkflowTestSuite` constructs the sole
+environment before executing its update workflow. Six `TestWorkflowEnvPlugin*`
+methods construct through `newEnvPluginWorkflowEnv`, which returns a local
+`TestWorkflowEnvironment` configured with original plugin options.
+`TestVariousActivitySchedulingOption` calls two helpers that each construct
+a local environment, including its original test data converter. These exact
+helper paths produce mock-backed unit executions, not real-server histories;
+the misleading "dev server" comment in the duplicate-update helper does not
+override the constructor evidence.

@@ -1771,6 +1771,7 @@ func (ts *IntegrationTestSuite) TestActivityCancelUsingReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityCancelRepro() {
+	ts.exportHistory()
 	var expected []string
 	err := ts.executeWorkflow("test-activity-cancel-sm", ts.workflows.ActivityCancelRepro, &expected)
 	ts.NoError(err)
@@ -1951,6 +1952,7 @@ func (ts *IntegrationTestSuite) TestConcurrentMapWriteWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestCantStartChildAfterBeingCancelled() {
+	ts.exportHistory()
 	const wfID = "test-cant-start-child-after-cancel"
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -1969,6 +1971,7 @@ func (ts *IntegrationTestSuite) TestCantStartChildAfterBeingCancelled() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflowUnusualTransitions() {
+	ts.exportHistory()
 	wfid := "test-cancel-child-workflow-unusual-transitions"
 	run, err := ts.client.ExecuteWorkflow(context.Background(),
 		ts.startWorkflowOptions(wfid),
@@ -2007,6 +2010,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflowUnusualTransitions() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildWorkflowAndParentWorkflow() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
 	wfid := "test-cancel-child-workflow-and-parent-workflow"
@@ -2041,6 +2045,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflowAndParentWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowDuplicatePanic_Regression() {
+	ts.exportHistory()
 	wfid := "test-child-workflow-duplicate-panic-regression"
 	run, err := ts.client.ExecuteWorkflow(context.Background(),
 		ts.startWorkflowOptions(wfid),
@@ -2051,6 +2056,7 @@ func (ts *IntegrationTestSuite) TestChildWorkflowDuplicatePanic_Regression() {
 }
 
 func (ts *IntegrationTestSuite) TestChildWorkflowDuplicateGetExecutionStuck_Regression() {
+	ts.exportHistory()
 	wfid := "test-child-workflow-duplicate-get-execution-stuck-regression"
 	run, err := ts.client.ExecuteWorkflow(context.Background(),
 		ts.startWorkflowOptions(wfid),
@@ -2106,6 +2112,7 @@ func (ts *IntegrationTestSuite) TestWorkflowWithParallelLocalActivitiesUsingRepl
 }
 
 func (ts *IntegrationTestSuite) TestActivityStartedAtSameTimeAsTimerCancel() {
+	ts.exportHistory()
 	wfID := "test-activity-start-with-timer-cancel"
 	wfOpts := ts.startWorkflowOptions(wfID)
 	wfOpts.WorkflowExecutionTimeout = 5 * time.Second
@@ -3367,6 +3374,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityTaskTimeoutHeartbeat() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelChildAndExecuteActivityRace() {
+	ts.exportHistory()
 	err := ts.executeWorkflow("cancel-child-and-execute-act-race", ts.workflows.CancelChildAndExecuteActivityRace, nil)
 	ts.NoError(err)
 }
