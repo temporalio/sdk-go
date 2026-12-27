@@ -256,3 +256,33 @@ func TestWorkflowContinueAsNew(t *testing.T) {
 		})
 	}
 }
+
+func rolloverWorkflow(ctx workflow.Context, priorState *WorkflowStreamState) error {
+	stream, err := NewWorkflowStream(ctx, priorState)
+	if err != nil {
+		return err
+	}
+	workflow.GetSignalChannel(ctx, "rollover").Receive(ctx, nil)
+	return stream.NewContinueAsNewError(ctx, rolloverWorkflow, func(state *WorkflowStreamState) []any {
+		return []any{state}
+	})
+}
+
+func TestContinueAsNewKeepsPublishFromSameWorkflowTask(t *testing.T) {
+	var ts testsuite.WorkflowTestSuite
+	env := ts.NewTestWorkflowEnvironment()
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflowSkippingWorkflowTask(PublishSignalName,
+			mustPublishInput(t, "pub", 1, topicVal{"events", "hello"}))
+		env.SignalWorkflow("rollover", nil)
+	}, time.Millisecond)
+
+	env.ExecuteWorkflow(rolloverWorkflow, (*WorkflowStreamState)(nil))
+
+	var canErr *workflow.ContinueAsNewError
+	require.ErrorAs(t, env.GetWorkflowError(), &canErr)
+	var state WorkflowStreamState
+	require.NoError(t, converter.GetDefaultDataConverter().FromPayloads(canErr.Input, &state))
+	require.Len(t, state.Log, 1)
+	require.EqualValues(t, 1, state.PublisherSeqs["pub"])
+}
