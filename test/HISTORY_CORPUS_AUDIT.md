@@ -315,3 +315,15 @@ recorded separately; no newer-toolchain execution is claimed.
 `TestNexusDynamicWorkflowTestEnvironmentCancel` each construct explicit
 mock-backed SDK environments, including the nested backing Nexus workflow.
 These are individual constructor/guard reviews, not a blanket Nexus exclusion.
+
+## Timeout, heartbeat-failure and local-activity scenarios
+
+Seven named default-fixture methods declare export: `TestActivityTimeoutsWorkflow`,
+`TestEndToEndLatencyOnFailureMetrics`, `TestWorkflowWithLocalActivityStartToClose`,
+`TestWorkflowWithParallelLongLocalActivityAndHeartbeat`, and the three
+`TestLongRunningActivityWithHBAnd*RpcDeadline` methods. They preserve original
+activity options, local-activity retries, traffic-controller heartbeat failures
+and metrics assertions. The original parallel-local-activity method does no work
+when the cache is disabled; a passing no-cache test is not counted as a recording.
+The activity-options test's invalid-option executions can have no completed
+workflow task; keep those omissions and concrete identities explicit.
