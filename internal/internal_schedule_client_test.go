@@ -441,3 +441,36 @@ func (s *scheduleClientTestSuite) TestDescribeSchedulePopulatesPriority() {
 	s.Equal("fairness-key", action.Priority.FairnessKey)
 	s.Equal(float32(2.5), action.Priority.FairnessWeight)
 }
+
+func (s *scheduleClientTestSuite) TestUpdateScheduleWithoutPolicyOrState() {
+	s.service.EXPECT().DescribeSchedule(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&workflowservice.DescribeScheduleResponse{
+			Schedule: &schedulepb.Schedule{
+				Action: &schedulepb.ScheduleAction{
+					Action: &schedulepb.ScheduleAction_StartWorkflow{
+						StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+							WorkflowId:   workflowID,
+							WorkflowType: &commonpb.WorkflowType{Name: "wf-type"},
+							TaskQueue:    &taskqueuepb.TaskQueue{Name: taskqueue},
+						},
+					},
+				},
+			},
+			Info: &schedulepb.ScheduleInfo{},
+		}, nil)
+	s.service.EXPECT().UpdateSchedule(gomock.Any(), gomock.Any(), gomock.Any()).
+		Do(func(_ any, req *workflowservice.UpdateScheduleRequest, _ ...any) {
+			s.Nil(req.Schedule.Policies)
+			s.Nil(req.Schedule.State)
+		}).
+		Return(&workflowservice.UpdateScheduleResponse{}, nil)
+
+	handle := s.client.ScheduleClient().GetHandle(context.Background(), scheduleID)
+	s.NotPanics(func() {
+		s.NoError(handle.Update(context.Background(), ScheduleUpdateOptions{
+			DoUpdate: func(input ScheduleUpdateInput) (*ScheduleUpdate, error) {
+				return &ScheduleUpdate{Schedule: &Schedule{Action: input.Description.Schedule.Action}}, nil
+			},
+		}))
+	})
+}

@@ -588,26 +588,36 @@ func convertToPBSchedule(
 		return nil, nil, err
 	}
 
-	var catchupWindow *durationpb.Duration
-	if schedule.Policy.CatchupWindow != 0 {
-		// Only convert non-zero CatchWindow so server treats 0 as nil and uses the default catchup window.
-		catchupWindow = durationpb.New(schedule.Policy.CatchupWindow)
+	// Leave unset policies and state nil so the server applies its defaults.
+	var policies *schedulepb.SchedulePolicies
+	if policy := schedule.Policy; policy != nil {
+		var catchupWindow *durationpb.Duration
+		if policy.CatchupWindow != 0 {
+			// Only convert non-zero CatchWindow so server treats 0 as nil and uses the default catchup window.
+			catchupWindow = durationpb.New(policy.CatchupWindow)
+		}
+		policies = &schedulepb.SchedulePolicies{
+			OverlapPolicy:  policy.Overlap,
+			CatchupWindow:  catchupWindow,
+			PauseOnFailure: policy.PauseOnFailure,
+		}
+	}
+
+	var state *schedulepb.ScheduleState
+	if s := schedule.State; s != nil {
+		state = &schedulepb.ScheduleState{
+			Notes:            s.Note,
+			Paused:           s.Paused,
+			LimitedActions:   s.LimitedActions,
+			RemainingActions: int64(s.RemainingActions),
+		}
 	}
 
 	return &schedulepb.Schedule{
-		Spec:   convertToPBScheduleSpec(schedule.Spec),
-		Action: action,
-		Policies: &schedulepb.SchedulePolicies{
-			OverlapPolicy:  schedule.Policy.Overlap,
-			CatchupWindow:  catchupWindow,
-			PauseOnFailure: schedule.Policy.PauseOnFailure,
-		},
-		State: &schedulepb.ScheduleState{
-			Notes:            schedule.State.Note,
-			Paused:           schedule.State.Paused,
-			LimitedActions:   schedule.State.LimitedActions,
-			RemainingActions: int64(schedule.State.RemainingActions),
-		},
+		Spec:     convertToPBScheduleSpec(schedule.Spec),
+		Action:   action,
+		Policies: policies,
+		State:    state,
 	}, reuse, nil
 }
 
