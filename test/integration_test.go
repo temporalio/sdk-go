@@ -961,6 +961,7 @@ func (ts *IntegrationTestSuite) TestHeartbeatOnActivityFailure() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityPause() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1001,6 +1002,7 @@ func (ts *IntegrationTestSuite) TestActivityPause() {
 }
 
 func (ts *IntegrationTestSuite) TestActivityReset() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1973,6 +1975,7 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestConcurrentMapWriteWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	testCases := []string{"activity", "child_workflow", "timer"}
@@ -2351,6 +2354,7 @@ func (ts *IntegrationTestSuite) TestLargeQueryResultError() {
 }
 
 func (ts *IntegrationTestSuite) TestMutatingQuery() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -5312,6 +5316,7 @@ func (ts *IntegrationTestSuite) TestReturnCancelError() {
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityStringNameReplay() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -7564,6 +7569,7 @@ func (ts *IntegrationTestSuite) TestScheduleCreateDuplicate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleDescribeSpec() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -7725,6 +7731,7 @@ func (ts *IntegrationTestSuite) TestScheduleDescribeSpec() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleDescribeSpecCron() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -8661,6 +8668,7 @@ func (ts *IntegrationTestSuite) TestSendsCorrectMeteringData() {
 }
 
 func (ts *IntegrationTestSuite) TestNondeterministicUpdateRegistertion() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	var expected []string
@@ -9356,6 +9364,7 @@ func (ts *IntegrationTestSuite) TestTemporalPrefixSignal() {
 }
 
 func (ts *IntegrationTestSuite) TestPartialHistoryReplayFuzzer() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
