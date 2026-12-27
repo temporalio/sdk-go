@@ -251,6 +251,17 @@ def backport_heartbeat_alternate_clients(text):
                        if method == "TestWorkerHeartbeatPlugins" else "\t\t}\n\t\tts.observeHistoryClient(options)\n\t})")
         body = body.replace(marker, replacement, 1)
         text = text[:opening.start()] + body + text[end:]
+    opening = re.search(r"^func \(ts \*WorkerHeartbeatTestSuite\) TestWorkerHeartbeatStorageDrivers\(", text, re.M)
+    if opening is not None:
+        following = re.search(r"^func ", text[opening.end():], re.M)
+        end = opening.end() + following.start() if following else len(text)
+        body = text[opening.start():end]
+        if "ts.observeHistoryClient(options)" not in body:
+            marker = '\t\toptions.Identity = "StorageDriverTest"\n'
+            if body.count(marker) != 1:
+                raise ValueError("Unreviewed original heartbeat storage-driver client options")
+            body = body.replace(marker, marker + "\t\tts.observeHistoryClient(options)\n", 1)
+            text = text[:opening.start()] + body + text[end:]
     return text
 
 
@@ -366,6 +377,17 @@ def prepare(revision, factory):
                  "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
+    tracing_plumbing = "test/history_corpus_tracing_test.go"
+    if git("ls-tree", "--name-only", factory, "--", tracing_plumbing):
+        (dest / tracing_plumbing).write_bytes(subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", f"{factory}:{tracing_plumbing}"]
+        ))
+    standalone_nexus_plumbing = "test/history_corpus_standalone_nexus_test.go"
+    if ("registerStandaloneNexusOperations" in (dest / "test/integration_test.go").read_text() and
+            git("ls-tree", "--name-only", factory, "--", standalone_nexus_plumbing)):
+        (dest / standalone_nexus_plumbing).write_bytes(subprocess.check_output(
+            ["git", "-C", str(ROOT), "show", f"{factory}:{standalone_nexus_plumbing}"]
+        ))
     for fixture, optional_plumbing in [
         ("test/workflow_random_test.go", "test/history_corpus_random_test.go"),
         ("test/workflow_readonly_test.go", "test/history_corpus_readonly_test.go"),

@@ -4284,18 +4284,22 @@ func (ts *IntegrationTestSuite) startOpenTelemetryClient(options opentelemetry.T
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryTracing() {
+	ts.exportHistory(historyCorpusOpenTelemetryFactory)
 	ts.testOpenTelemetryTracing(true, false)
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryTracingWithUpdateWithStart() {
+	ts.exportHistory(historyCorpusOpenTelemetryFactory)
 	ts.testOpenTelemetryTracing(true, true)
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryTracingWithoutMessages() {
+	ts.exportHistory(historyCorpusOpenTelemetryNoMessagesFactory)
 	ts.testOpenTelemetryTracing(false, false)
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryTracingSpanOrder() {
+	ts.exportHistory(historyCorpusOpenTelemetryFactory)
 	ts.startOpenTelemetryClient(opentelemetry.TracerOptions{})
 	ts.startWorker()
 
@@ -4600,10 +4604,12 @@ func (ts *IntegrationTestSuite) addOpenTelemetryChildren(
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryBaggageHandling() {
+	ts.exportHistory(historyCorpusOpenTelemetryFactory)
 	ts.testOpenTelemetryBaggageHandling(false)
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryBaggageHandlingWithDisableBaggageOption() {
+	ts.exportHistory(historyCorpusOpenTelemetryNoBaggageFactory)
 	ts.testOpenTelemetryBaggageHandling(true)
 }
 
@@ -4639,6 +4645,7 @@ func (ts *IntegrationTestSuite) testOpenTelemetryBaggageHandling(disableBaggage 
 }
 
 func (ts *IntegrationTestSuite) TestOpenTracingNoopTracer() {
+	ts.exportHistory(historyCorpusOpenTracingNoopFactory)
 	tracing, err := sdkopentracing.NewInterceptor(sdkopentracing.TracerOptions{Tracer: opentracing.NoopTracer{}})
 	ts.NoError(err)
 	ts.startClient(func(opts *client.Options) {
@@ -11345,6 +11352,7 @@ func (ts *IntegrationTestSuite) TestPayloadSizeWarningDefaultSize() {
 }
 
 func (ts *IntegrationTestSuite) TestExecuteNexusOperationSuite() {
+	ts.exportHistory(historyCorpusStandaloneNexusFactory)
 	skipOnCloud(ts.T(), cloudRequiresProvisioning, "standalone Nexus tests create namespace endpoints through Operator Service")
 	if os.Getenv("DISABLE_STANDALONE_NEXUS_TESTS") != "" {
 		ts.T().SkipNow()

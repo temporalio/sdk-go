@@ -1249,6 +1249,7 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	driver1 := newMemDriver("test-driver1")
@@ -1265,6 +1266,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {
 		}
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "StorageDriverTest"
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	defer storageClient.Close()
