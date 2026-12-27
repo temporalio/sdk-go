@@ -94,3 +94,28 @@ not claimed as producer/replay evidence; no skip is removed.
 No literal extraction/interpreter or workflow substitution is approved for
 these three rows. The separate storage-client case is not part of this batch;
 payload reference/provenance checks remain necessary before enrollment.
+
+## Further standard-fixture declarations
+
+These original methods exist in both the main-target sources and the original
+v1.53.0 tag. Each body and named workflow implementation was reviewed; the
+declaration is eligibility, not an inferred replay pass.
+
+| Original `IntegrationTestSuite` method | Original configuration and implementation |
+|---|---|
+| `TestContinueAsNewOmitsUnsetSearchAttributes` | Standard worker and `ContinueAsNewAfterUnsetSearchAttribute`; original typed attributes, unset operation and successor implementation |
+| `TestQueryWorkflowRejectNotOpen` | Standard `QueryTestWorkflow`; query rejection checks before/after clean completion |
+| `TestQueryWorkflowRejectNotCompleteCleanly` | Same named implementation with the original failing signal payload; no workflow substitution |
+| `TestUpdateWithMutex` | Standard `UpdateWithMutex`, workflow-local mutex, original validator/update/signal/cancellation sequencing |
+| `TestUpdateWithSemaphore` | Standard `UpdateWithSemaphore`, workflow-local semaphore and original update cancellation |
+| `TestWorkflowExecutionUpdateDeadline` | Standard `UpdateBasicWorkflow`; original five-second request deadline and finish signal; open prefix remains eligible |
+| `TestWorkflowExecutionUpdateCancelled` | Same named workflow; original cancelled request context and finish signal |
+| `TestSignalWithStartIdConflictPolicy` | Standard `IDConflictPolicy`; original use-existing and terminate-existing concrete runs are retained |
+| `TestLocalActivityNextRetryDelay` | Named `LocalActivityNextRetryDelay`/`ErrorWithNextDelay`; original local retry marker/delay behavior |
+| `TestRawValue` | Standard `WorkflowRawValue` and original activity; encoded payload bytes remain original |
+| `TestRawValueQueryMetadata` | Original alternate zlib/no-protobuf client and standard worker; explicit same-owner observer is appended to that client. Replay preserves the worker's default converter, not an invented codec-worker configuration |
+
+The standard recipe includes the original default tracing and signal
+interceptors, plus the activity-alias reconstruction needed by the public
+replayer. That configuration-fidelity restoration is not an expected-failure
+policy or a claimed fix for producing-SDK limitations.

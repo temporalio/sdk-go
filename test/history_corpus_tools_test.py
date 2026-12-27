@@ -65,6 +65,18 @@ var unrelated = map[string]bool{"TestOutside": true}
         with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
             TOOLS["declaration_selection"]([])
 
+    def test_integration_codec_client_backport_preserves_converter(self):
+        source = '''func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
+\tc, err := ts.newDefaultClient(func(options *client.Options) {
+\t\toptions.DataConverter = zlibConv
+\t})
+}
+'''
+        result = TOOLS["backport_integration_alternate_clients"](source)
+        self.assertEqual(source, result.replace("\t\tts.observeHistoryClient(options)\n", ""))
+        self.assertEqual(1, result.count("ts.observeHistoryClient(options)"))
+        self.assertEqual(result, TOOLS["backport_integration_alternate_clients"](result))
+
     def test_alternate_client_backport_preserves_original_options(self):
         original = '''func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
     // original plugin options

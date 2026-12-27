@@ -147,6 +147,10 @@ func TestHistoryCorpusAlternateClientKeepsOriginalConfiguration(t *testing.T) {
 	fixture.SetT(t)
 	fixture.observeHistoryClient(&options)
 	require.Len(t, options.ConnectionOptions.DialOptions, 2, "disabled capture must not install an alternate-client observer")
+	integration := &IntegrationTestSuite{}
+	integration.SetT(t)
+	integration.observeHistoryClient(&options)
+	require.Len(t, options.ConnectionOptions.DialOptions, 2, "disabled integration capture must preserve alternate-client options")
 }
 
 func TestHistoryCorpusSuiteObserverDrainsBeforeStaging(t *testing.T) {

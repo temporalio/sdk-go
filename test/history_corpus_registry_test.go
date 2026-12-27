@@ -105,6 +105,19 @@ func newWorkerCommandHistoryReplayer() worker.WorkflowReplayer {
 	return r
 }
 
+func (ts *IntegrationTestSuite) observeHistoryClient(options *client.Options) {
+	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
+		return
+	}
+	if _, declared := historyCorpusDeclarationFor(ts.T()); !declared {
+		return
+	}
+	if ts.historyCorpus == nil {
+		ts.T().Fatal("construct the owning declared integration client before attaching an alternate history client")
+	}
+	ts.historyCorpus.attach(ts.T(), options)
+}
+
 func (ts *WorkerHeartbeatTestSuite) observeHistoryClient(options *client.Options) {
 	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
 		return

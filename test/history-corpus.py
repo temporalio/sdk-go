@@ -137,6 +137,22 @@ def backport_heartbeat_alternate_clients(text):
     return text
 
 
+def backport_integration_alternate_clients(text):
+    opening = re.search(r"^func \(ts \*IntegrationTestSuite\) TestRawValueQueryMetadata\(", text, re.M)
+    if opening is None:
+        return text
+    following = re.search(r"^func ", text[opening.end():], re.M)
+    end = opening.end() + following.start() if following else len(text)
+    body = text[opening.start():end]
+    if "ts.observeHistoryClient(options)" in body:
+        return text
+    marker = "\t\toptions.DataConverter = zlibConv\n"
+    if body.count(marker) != 1:
+        raise ValueError("Unknown original raw-value query client options; capture requires review")
+    body = body.replace(marker, marker + "\t\tts.observeHistoryClient(options)\n", 1)
+    return text[:opening.start()] + body + text[end:]
+
+
 def run(args, cwd, env, log):
     log.parent.mkdir(parents=True, exist_ok=True)
     print(f"{cwd}: {' '.join(map(str, args))} -> {log}", flush=True)
@@ -187,6 +203,9 @@ def prepare(revision, factory):
         ) + "\n")
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
+    registry = dest / "test/history_corpus_registry_test.go"
+    if registry.exists() and "func (ts *IntegrationTestSuite) observeHistoryClient" in registry.read_text():
+        text = backport_integration_alternate_clients(text)
     if declarations is not None and not re.search(r"\bhistoryCorpus\s+\*historyCorpusSuiteObserver", text):
         opening = "type IntegrationTestSuite struct {\n"
         if text.count(opening) != 1:
