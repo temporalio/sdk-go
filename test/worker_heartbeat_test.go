@@ -755,6 +755,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatFailureMetrics() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskFailureMetrics() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	failingWorkflowShouldFail.Store(true)

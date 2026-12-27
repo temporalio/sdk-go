@@ -69,18 +69,26 @@ const historyCorpusDynamicFactory = "go.temporal.io/sdk/test:newDynamicHistoryRe
 const historyCorpusBindingsFactory = "go.temporal.io/sdk/test:newBindingsHistoryReplayer"
 const historyCorpusNexusRunFactory = "go.temporal.io/sdk/test:newNexusRunHistoryReplayer"
 const historyCorpusStorageInlineFactory = "go.temporal.io/sdk/test:newStorageInlineHistoryReplayer"
+const historyCorpusOriginalDeterminismFactory = "go.temporal.io/sdk/test:newOriginalDeterminismHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
-	historyCorpusIntegrationFactory:       newHistoryCorpusReplayer,
-	historyCorpusHeartbeatFactory:         newWorkerHeartbeatHistoryReplayer,
-	historyCorpusHeartbeatPluginsFactory:  newWorkerHeartbeatPluginsHistoryReplayer,
-	historyCorpusWorkerCommandFactory:     newWorkerCommandHistoryReplayer,
-	historyCorpusCancellationCauseFactory: newCancellationCauseHistoryReplayer,
-	historyCorpusTransferTypesFactory:     newTransferTypesHistoryReplayer,
-	historyCorpusDynamicFactory:           newDynamicHistoryReplayer,
-	historyCorpusBindingsFactory:          newBindingsHistoryReplayer,
-	historyCorpusNexusRunFactory:          newNexusRunHistoryReplayer,
-	historyCorpusStorageInlineFactory:     newStorageInlineHistoryReplayer,
+	historyCorpusIntegrationFactory:         newHistoryCorpusReplayer,
+	historyCorpusHeartbeatFactory:           newWorkerHeartbeatHistoryReplayer,
+	historyCorpusHeartbeatPluginsFactory:    newWorkerHeartbeatPluginsHistoryReplayer,
+	historyCorpusWorkerCommandFactory:       newWorkerCommandHistoryReplayer,
+	historyCorpusCancellationCauseFactory:   newCancellationCauseHistoryReplayer,
+	historyCorpusTransferTypesFactory:       newTransferTypesHistoryReplayer,
+	historyCorpusDynamicFactory:             newDynamicHistoryReplayer,
+	historyCorpusBindingsFactory:            newBindingsHistoryReplayer,
+	historyCorpusNexusRunFactory:            newNexusRunHistoryReplayer,
+	historyCorpusStorageInlineFactory:       newStorageInlineHistoryReplayer,
+	historyCorpusOriginalDeterminismFactory: newOriginalDeterminismHistoryReplayer,
+}
+
+func newOriginalDeterminismHistoryReplayer() worker.WorkflowReplayer {
+	// Match the original generation tests' initial state, not their injected later query fault.
+	forcedNonDeterminismCounter = 0
+	return newHistoryCorpusReplayer()
 }
 
 func newStorageInlineHistoryReplayer() worker.WorkflowReplayer {
@@ -215,6 +223,7 @@ func newWorkerHeartbeatHistoryReplayer() worker.WorkflowReplayer {
 	r.RegisterWorkflow(workflowWithBlockingActivity)
 	r.RegisterWorkflow(simpleWorkflow)
 	r.RegisterWorkflow(workflowWithFailingActivity)
+	r.RegisterWorkflow(failingWorkflow)
 	return r
 }
 

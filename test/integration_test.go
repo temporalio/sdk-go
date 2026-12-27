@@ -835,6 +835,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHB() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndGrpcRetries() {
+	ts.exportHistory()
 	const (
 		heartbeatOperation = "RecordActivityTaskHeartbeat"
 		heartbeatMethod    = "/temporal.api.workflowservice.v1.WorkflowService/" + heartbeatOperation
@@ -3662,6 +3663,7 @@ func (ts *IntegrationTestSuite) startWorkerWithCallRecorder() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorCalls() {
+	ts.exportHistory()
 	ts.startWorkerWithCallRecorder()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -3872,6 +3874,7 @@ func (ts *IntegrationTestSuite) TestInterceptorCalls() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorWorkflowIDMapping() {
+	ts.exportHistory()
 	ts.startWorkerWithCallRecorder()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -3910,6 +3913,7 @@ func (ts *IntegrationTestSuite) TestInterceptorWorkflowIDMapping() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorStartWithSignal() {
+	ts.exportHistory()
 	ts.startWorkerWithCallRecorder()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -6290,6 +6294,7 @@ func (ts *IntegrationTestSuite) TestSessionOnWorkerFailure() {
 }
 
 func (ts *IntegrationTestSuite) TestQueryOnlyCoroutineUsage() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
@@ -6526,10 +6531,12 @@ func (ts *IntegrationTestSuite) startNonDeterminismWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseBadStateMachine() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.testNonDeterminismFailureCause(false)
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseHistoryMismatch() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.testNonDeterminismFailureCause(true)
 }
 
@@ -6746,6 +6753,7 @@ func (ts *IntegrationTestSuite) TestLegacyQueryTaskFailureReportedToCaller() {
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseReplay() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.startNonDeterminismWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -6826,6 +6834,7 @@ func (ts *IntegrationTestSuite) TestDeterminismUpsertSearchAttributesConditional
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityWorkerRestart() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -6864,6 +6873,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityWorkerRestart() {
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityStaleCache() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -7029,6 +7039,7 @@ func (l *localActivityWorkflowInterceptor) ExecuteWorkflow(
 }
 
 func (ts *IntegrationTestSuite) TestReplayerWithInterceptor() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.Interceptors = append(opts.Interceptors, &localActivityInterceptor{})
 	})
@@ -7137,6 +7148,7 @@ func (ts *IntegrationTestSuite) TestMultiNamespaceClient() {
 }
 
 func (ts *IntegrationTestSuite) TestHeartbeatThrottleDisabled() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	// Heartbeat 4 times, 100ms apart
