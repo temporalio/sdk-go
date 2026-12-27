@@ -218,6 +218,7 @@ func (ts *IntegrationTestSuite) TearDownTest() {
 }
 
 func (ts *IntegrationTestSuite) TestWorkflowTaskCompletionPagination() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		// A ~5 MiB completion can exceed the default deadlock-detection window on slow CI.
 		opts.DeadlockDetectionTimeout = 10 * time.Second
@@ -1445,6 +1446,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflowWithInterceptorError() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflowWithStubbornGrpcError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -1818,6 +1820,7 @@ func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerViaDeferAfterWFTFailure() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.WorkflowPanicPolicy = worker.BlockWorkflow
 	})
@@ -7367,6 +7370,7 @@ func (ts *IntegrationTestSuite) TestScheduleCreate() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleTypedSearchAttributes() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -7404,6 +7408,7 @@ func (ts *IntegrationTestSuite) TestScheduleTypedSearchAttributes() {
 }
 
 func (ts *IntegrationTestSuite) TestScheduleWorkflowActionTypedSearchAttributes() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -8797,6 +8802,7 @@ func (ts *IntegrationTestSuite) TestUserMetadata() {
 }
 
 func (ts *IntegrationTestSuite) TestTaskQueuePriority() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_PRIORITY_TESTS") != "" {
 		ts.T().SkipNow()
 	}
@@ -9944,6 +9950,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityCompleteWithinGracefulShutdown(
 }
 
 func (ts *IntegrationTestSuite) TestShutdownDuringActiveTimerActivityWorkflows() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.WorkerStopTimeout = 10 * time.Second
 	})
