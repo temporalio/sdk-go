@@ -83,6 +83,12 @@ fixture declares an explicit named recipe, for example
 `ts.exportHistory(historyCorpusHeartbeatFactory)`. The recipe identifier is
 stored unchanged in each manifest. Add only tests whose workflows can all replay
 with that recipe, including child and successor runs.
+Standalone Nexus tests using the original `newTestContext` helper can declare
+`exportHistory(t, historyCorpusNexusRunFactory)` first. The same observer/recipe
+registry stages at `testing.T.Cleanup`, after original worker cleanups. The
+maintained standalone test has no nested subtests. Declaration discovery rejects
+direct standalone `t.Run` variants because the shared Go `-run` expression would
+otherwise narrow them; those require a separately reviewed command group.
 Configure converters, workflow aliases, interceptors and context propagators in
 the factory when the workflow requires them. Tests changing implementations or
 depending on mutable process globals need a separate reproducible factory before

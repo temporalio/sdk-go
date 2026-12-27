@@ -106,15 +106,23 @@ func discoverDeclarations(root, revision string) ([]exportDeclaration, error) {
 		pkg := filepath.Dir(path) + ":" + file.Name.Name
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Test") {
+			if !ok || fn.Body == nil || !strings.HasPrefix(fn.Name.Name, "Test") {
 				continue
 			}
 			var declaration *ast.CallExpr
+			standaloneSubtests := false
 			ast.Inspect(fn.Body, func(node ast.Node) bool {
 				call, ok := node.(*ast.CallExpr)
 				if ok {
 					name, recv := called(call.Fun)
-					if name == "exportHistory" && len(fn.Recv.List[0].Names) == 1 && recv == fn.Recv.List[0].Names[0].Name {
+					if fn.Recv == nil && name == "Run" && fn.Type.Params.NumFields() == 1 &&
+						len(fn.Type.Params.List[0].Names) == 1 &&
+						recv == fn.Type.Params.List[0].Names[0].Name {
+						standaloneSubtests = true
+					}
+					ownedMethod := fn.Recv != nil && len(fn.Recv.List[0].Names) == 1 &&
+						recv == fn.Recv.List[0].Names[0].Name
+					if name == "exportHistory" && (ownedMethod || (fn.Recv == nil && recv == "")) {
 						declaration = call
 					}
 				}
@@ -123,16 +131,30 @@ func discoverDeclarations(root, revision string) ([]exportDeclaration, error) {
 			if declaration == nil {
 				continue
 			}
+			if standaloneSubtests {
+				return nil, fmt.Errorf("%s: standalone export with subtests requires a separately reviewed selection group", fn.Name.Name)
+			}
 			first, ok := fn.Body.List[0].(*ast.ExprStmt)
 			if !ok || first.X != declaration {
 				return nil, fmt.Errorf("%s:%d: exportHistory must be the test's first statement", path, fset.Position(declaration.Pos()).Line)
 			}
-			receiver := receiverName(fn.Recv.List[0].Type)
+			receiver := ""
+			arguments := declaration.Args
+			if fn.Recv == nil {
+				if len(arguments) != 2 || fn.Type.Params.NumFields() != 1 ||
+					len(fn.Type.Params.List[0].Names) != 1 ||
+					text(fset, arguments[0]) != fn.Type.Params.List[0].Names[0].Name {
+					return nil, fmt.Errorf("%s: standalone exportHistory requires its testing.T parameter and an explicit recipe", fn.Name.Name)
+				}
+				arguments = arguments[1:]
+			} else {
+				receiver = receiverName(fn.Recv.List[0].Type)
+			}
 			key := pkg + ":" + receiver
 			recipeExpression := defaults[key]
-			if len(declaration.Args) == 1 {
-				recipeExpression = text(fset, declaration.Args[0])
-			} else if len(declaration.Args) > 1 {
+			if len(arguments) == 1 {
+				recipeExpression = text(fset, arguments[0])
+			} else if len(arguments) > 1 {
 				return nil, fmt.Errorf("%s: exportHistory accepts at most one explicit recipe", fn.Name.Name)
 			}
 			recipe := constants[pkg+":"+recipeExpression]
@@ -143,12 +165,16 @@ func discoverDeclarations(root, revision string) ([]exportDeclaration, error) {
 				}
 			}
 			runner := runners[key]
+			id := runner + "/" + fn.Name.Name
+			if fn.Recv == nil {
+				runner, id = fn.Name.Name, fn.Name.Name
+			}
 			if recipe == "" || runner == "" {
 				return nil, fmt.Errorf("%s:%d: unresolved export recipe %q or suite runner for %s", path, fset.Position(fn.Pos()).Line, recipeExpression, receiver)
 			}
 			result = append(result, exportDeclaration{
 				ref: ref{path, fset.Position(declaration.Pos()).Line},
-				ID:  runner + "/" + fn.Name.Name, Receiver: receiver, Method: fn.Name.Name,
+				ID:  id, Receiver: receiver, Method: fn.Name.Name,
 				Runner: runner, Recipe: recipe, RecipeExpression: recipeExpression,
 			})
 		}
