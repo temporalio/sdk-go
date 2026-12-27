@@ -179,3 +179,12 @@ in `internal/internal_workflow_testsuite.go`. These specific starts do not
 produce real-server histories. The audit preserves each definition's source,
 constructor and start locations; other methods in these files are not covered
 by this conclusion. No unit workflow is rewritten into an integration fixture.
+
+A further 112 individually witnessed definitions use an explicitly declared
+`WorkflowTestSuite` in the internal package, or an imported
+`go.temporal.io/sdk/testsuite.WorkflowTestSuite`. The public type is an alias of
+the same internal mock-backed suite (`testsuite/testsuite.go`). These records
+include lexical owner types/imports as well as constructor/start locations;
+shadowed import aliases and opaque constructors remain unresolved. Combined
+with the earlier reviewed unit cases, these are evidence-backed non-server
+starts, not a file-wide exclusion or a reason to replace the tested environment.
