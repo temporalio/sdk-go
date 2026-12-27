@@ -223,8 +223,12 @@ func (ts *IntegrationTestSuite) TestSerializationContext_EndToEnd() {
 type intTestNexusInput struct {}
 '''
         patched = TOOLS["backport_serialization_context_capture"](source)
-        restored = patched.replace("\t\tts.observeHistoryClient(options)\n", "").replace(
-            "\tdefer ts.stageHistoryCorpus()\n", "")
+        restored = patched.replace(
+            "\t\tts.configureOwnedHistoryClient(options, func() client.Client { return c })\n", ""
+        ).replace("\tdefer ts.stageHistoryCorpus()\n", "").replace(
+            "\tvar c client.Client\n\tvar err error\n\tc, err = ts.newDefaultClient(",
+            "\tc, err := ts.newDefaultClient(",
+        )
         self.assertEqual(source, restored)
         self.assertIn("defer c.Close()\n\tdefer ts.stageHistoryCorpus()\n\tdefer w.Stop()", patched)
         self.assertEqual(patched, TOOLS["backport_serialization_context_capture"](patched))

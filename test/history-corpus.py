@@ -156,11 +156,16 @@ def backport_serialization_context_capture(text):
     if start < 0 or end < 0:
         raise ValueError("Unreviewed original serialization client fixture")
     body = text[start:end]
-    if "ts.observeHistoryClient(options)" not in body:
+    if "ts.configureOwnedHistoryClient(options," not in body:
+        opening = "\tc, err := ts.newDefaultClient("
+        if body.count(opening) != 1:
+            raise ValueError("Original serialization owned client construction unavailable")
+        body = body.replace(opening, "\tvar c client.Client\n\tvar err error\n\tc, err = ts.newDefaultClient(", 1)
         before = "\t\toptions.DataConverter = codecDC\n"
         if body.count(before) != 1:
             raise ValueError("Original serialization converter binding unavailable")
-        body = body.replace(before, before + "\t\tts.observeHistoryClient(options)\n", 1)
+        body = body.replace(before, before +
+                            "\t\tts.configureOwnedHistoryClient(options, func() client.Client { return c })\n", 1)
     if "defer ts.stageHistoryCorpus()" not in body:
         before = "\tdefer c.Close()\n"
         if body.count(before) != 1:
