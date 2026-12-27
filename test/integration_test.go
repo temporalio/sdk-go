@@ -1454,6 +1454,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflowWithInterceptorError() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -2651,6 +2652,7 @@ func (ts *IntegrationTestSuite) TestSessionCreationSignalUsesClientDataConverter
 }
 
 func (ts *IntegrationTestSuite) TestSessionWorkerShutdownWithPollComplete() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -2673,6 +2675,7 @@ func (ts *IntegrationTestSuite) TestSessionWorkerShutdownWithPollComplete() {
 }
 
 func (ts *IntegrationTestSuite) TestEagerWorkflowDispatchRaceWithWorkerStop() {
+	ts.exportHistory()
 	// Attempt to stop a worker while trying to schedule an eager workflow task
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -2693,6 +2696,7 @@ func (ts *IntegrationTestSuite) TestEagerWorkflowDispatchRaceWithWorkerStop() {
 }
 
 func (ts *IntegrationTestSuite) TestSessionStateFailedWorkerFailed() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ts.activities.manualStopContext = ctx
@@ -2953,6 +2957,7 @@ func (ts *IntegrationTestSuite) TestResetWorkflowExecution() {
 // TestResetWorkflowExecutionWithChildren tests the behavior of child workflow ID generation when a workflow with children is reset.
 // It repeatedly resets the workflow at different points in its execution and verifies that the child workflow IDs are generated correctly.
 func (ts *IntegrationTestSuite) TestResetWorkflowExecutionWithChildren() {
+	ts.exportHistory()
 	wfID := "reset-workflow-with-children"
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
@@ -3088,6 +3093,7 @@ func (ts *IntegrationTestSuite) getWorkflowTaskFinishEventIdAfterChild(ctx conte
 }
 
 func (ts *IntegrationTestSuite) TestResetWorkflowExecutionWithUpdate() {
+	ts.exportHistory()
 	ctx := context.Background()
 	wfId := "reset-workflow-execution-with-update"
 	run, err := ts.client.ExecuteWorkflow(ctx,
@@ -3488,6 +3494,7 @@ func (ts *IntegrationTestSuite) TestQueryWorkflowRejectNotCompleteCleanly() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorCalls() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -3696,6 +3703,7 @@ func (ts *IntegrationTestSuite) TestInterceptorCalls() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorWorkflowIDMapping() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 	run, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions("test-interceptor-workflow-id-mapping"),
@@ -3732,6 +3740,7 @@ func (ts *IntegrationTestSuite) TestInterceptorWorkflowIDMapping() {
 }
 
 func (ts *IntegrationTestSuite) TestInterceptorStartWithSignal() {
+	ts.exportHistory()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -4085,6 +4094,7 @@ func (ts *IntegrationTestSuite) TestOpenTelemetryTracingWithoutMessages() {
 }
 
 func (ts *IntegrationTestSuite) TestOpenTelemetryTracingSpanOrder() {
+	ts.exportHistory(historyCorpusOpenTelemetryFactory)
 	const rootName = "root"
 	const firstName = "first"
 	const secondName = "second"
@@ -4414,6 +4424,7 @@ func (ts *IntegrationTestSuite) testOpenTelemetryBaggageHandling(disableBaggage 
 }
 
 func (ts *IntegrationTestSuite) TestOpenTracingNoopTracer() {
+	ts.exportHistory(historyCorpusOpenTracingNoopFactory)
 	// The setup of the test already puts a noop tracer on the client. In past
 	// versions, this would break due to tracer.Extract returning an error every
 	// time.
@@ -4863,6 +4874,7 @@ func (ts *IntegrationTestSuite) TestSlotSupplierWontExceedLimits() {
 }
 
 func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierWorks() {
+	ts.exportHistory(historyCorpusTunerFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 	defer cancel()
 
@@ -4890,6 +4902,7 @@ func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierWorks() {
 }
 
 func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierManyActs() {
+	ts.exportHistory(historyCorpusTunerFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	defer cancel()
 
@@ -4919,6 +4932,7 @@ func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierManyActs() {
 }
 
 func (ts *IntegrationTestSuite) TestSlotSuppliersWithSessionAndOneConcurrentMax() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	defer cancel()
 
@@ -5932,6 +5946,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithStartWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSessionOnWorkerFailure() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ts.activities.manualStopContext = ctx
@@ -5970,6 +5985,7 @@ func (ts *IntegrationTestSuite) TestSessionOnWorkerFailure() {
 }
 
 func (ts *IntegrationTestSuite) TestQueryOnlyCoroutineUsage() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
@@ -6186,6 +6202,7 @@ func (ts *IntegrationTestSuite) testNonDeterminismFailureCause(historyMismatch b
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseCommandNotFound() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	// Create a situation in which, on replay, an event (MARKER_RECORDED) is encountered and yet the
 	// code emits no corresponding command.
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -6335,6 +6352,7 @@ func (ts *IntegrationTestSuite) TestLegacyQueryTaskFailureReportedToCaller() {
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseReplay() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6411,6 +6429,7 @@ func (ts *IntegrationTestSuite) TestDeterminismUpsertSearchAttributesConditional
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityWorkerRestart() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6447,6 +6466,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityWorkerRestart() {
 }
 
 func (ts *IntegrationTestSuite) TestLocalActivityStaleCache() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6483,6 +6503,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityStaleCache() {
 }
 
 func (ts *IntegrationTestSuite) TestDeterminismUpsertMemoConditional() {
+	ts.exportHistory()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6604,6 +6625,7 @@ func (l *localActivityWorkflowInterceptor) ExecuteWorkflow(
 }
 
 func (ts *IntegrationTestSuite) TestReplayerWithInterceptor() {
+	ts.exportHistory(historyCorpusLocalInterceptorFactory)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -6702,6 +6724,7 @@ func (ts *IntegrationTestSuite) TestMultiNamespaceClient() {
 }
 
 func (ts *IntegrationTestSuite) TestHeartbeatThrottleDisabled() {
+	ts.exportHistory()
 	// Heartbeat 4 times, 100ms apart
 	ts.NoError(ts.executeWorkflow("test-heartbeat-throttle-disabled-1", ts.workflows.HeartbeatSpecificCount, nil,
 		100*time.Millisecond, 4))
