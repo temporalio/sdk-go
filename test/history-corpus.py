@@ -257,7 +257,8 @@ def backport_shared_client_options(text):
 
 
 def backport_shared_suite_capture(text, receiver):
-    if receiver not in ("DynamicWorkflowTestSuite", "AsyncBindingsTestSuite"):
+    if receiver not in ("DynamicWorkflowTestSuite", "AsyncBindingsTestSuite",
+                        "WorkflowRandomTestSuite", "WorkflowReadOnlyTestSuite"):
         raise ValueError(f"Unreviewed shared history fixture: {receiver}")
     if "ts.configureHistoryCorpusSuite(" in text:
         return text
@@ -310,6 +311,14 @@ def prepare(revision, factory):
                  "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
+    for fixture, plumbing in [
+        ("test/workflow_random_test.go", "test/history_corpus_random_test.go"),
+        ("test/workflow_readonly_test.go", "test/history_corpus_readonly_test.go"),
+    ]:
+        if (dest / fixture).exists() and git("ls-tree", "--name-only", factory, "--", plumbing):
+            (dest / plumbing).write_bytes(subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{factory}:{plumbing}"]
+            ))
     heartbeat = dest / "test/worker_heartbeat_test.go"
     if (dest / "test/history_corpus_registry_test.go").exists():
         heartbeat.write_text(backport_heartbeat_capture(heartbeat.read_text()))
@@ -341,6 +350,8 @@ def prepare(revision, factory):
         shared = {
             "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
             "AsyncBindingsTestSuite": "test/bindings_test.go",
+            "WorkflowRandomTestSuite": "test/workflow_random_test.go",
+            "WorkflowReadOnlyTestSuite": "test/workflow_readonly_test.go",
         }
         active = {d["receiver"] for d in declarations} & shared.keys()
         if active:
@@ -348,7 +359,8 @@ def prepare(revision, factory):
             base.write_text(backport_shared_client_options(base.read_text()))
             for receiver in sorted(active):
                 path = dest / shared[receiver]
-                path.write_text(backport_shared_suite_capture(path.read_text(), receiver))
+                if path.exists():
+                    path.write_text(backport_shared_suite_capture(path.read_text(), receiver))
     integration = dest / "test/integration_test.go"
     text = integration.read_text()
     registry = dest / "test/history_corpus_registry_test.go"

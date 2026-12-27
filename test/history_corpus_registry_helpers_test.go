@@ -103,11 +103,13 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		selectedIDs[declaration.ID] = true
 	}
 	for runner, fixture := range map[string]interface{}{
-		"TestIntegrationSuite":         &IntegrationTestSuite{},
-		"TestWorkerHeartbeatSuite":     &WorkerHeartbeatTestSuite{},
-		"TestDynamicWorkflowTestSuite": &DynamicWorkflowTestSuite{},
-		"TestAsyncBindingsTestSuite":   &AsyncBindingsTestSuite{},
-		"TestExternalStorageSuite":     &ExternalStorageTestSuite{},
+		"TestIntegrationSuite":          &IntegrationTestSuite{},
+		"TestWorkerHeartbeatSuite":      &WorkerHeartbeatTestSuite{},
+		"TestDynamicWorkflowTestSuite":  &DynamicWorkflowTestSuite{},
+		"TestAsyncBindingsTestSuite":    &AsyncBindingsTestSuite{},
+		"TestExternalStorageSuite":      &ExternalStorageTestSuite{},
+		"TestWorkflowRandomTestSuite":   &WorkflowRandomTestSuite{},
+		"TestWorkflowReadOnlyTestSuite": &WorkflowReadOnlyTestSuite{},
 	} {
 		typ := reflect.TypeOf(fixture)
 		for i := 0; i < typ.NumMethod(); i++ {
