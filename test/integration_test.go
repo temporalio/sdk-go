@@ -2397,6 +2397,7 @@ func (ts *IntegrationTestSuite) TestMutatingMutableSideEffect() {
 }
 
 func (ts *IntegrationTestSuite) TestInspectActivityInfo() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("test-activity-info", ts.workflows.InspectActivityInfo, nil)
@@ -2404,6 +2405,7 @@ func (ts *IntegrationTestSuite) TestInspectActivityInfo() {
 }
 
 func (ts *IntegrationTestSuite) TestInspectActivityInfoLocalActivityWorkerOnly() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.LocalActivityWorkerOnly = true
 	})
@@ -2413,6 +2415,7 @@ func (ts *IntegrationTestSuite) TestInspectActivityInfoLocalActivityWorkerOnly()
 }
 
 func (ts *IntegrationTestSuite) TestInspectLocalActivityInfo() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("test-local-activity-info", ts.workflows.InspectLocalActivityInfo, nil)
@@ -2420,6 +2423,7 @@ func (ts *IntegrationTestSuite) TestInspectLocalActivityInfo() {
 }
 
 func (ts *IntegrationTestSuite) TestInspectLocalActivityInfoLocalActivityWorkerOnly() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.LocalActivityWorkerOnly = true
 	})
@@ -6914,6 +6918,7 @@ func (ts *IntegrationTestSuite) testStaleCacheReplayDeterminism(ctx context.Cont
 }
 
 func (ts *IntegrationTestSuite) TestClientGetNotFollowingRuns() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -7023,6 +7028,7 @@ func (ts *IntegrationTestSuite) TestReplayerWithInterceptor() {
 
 // We count on the no-cache test to test replay conditions here
 func (ts *IntegrationTestSuite) TestHistoryLength() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -7055,6 +7061,7 @@ func (ts *IntegrationTestSuite) TestHistoryLength() {
 }
 
 func (ts *IntegrationTestSuite) TestRootWorkflow() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
