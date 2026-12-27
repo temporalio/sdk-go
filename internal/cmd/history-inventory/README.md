@@ -7,6 +7,18 @@ go run ./internal/cmd/history-inventory \
   -output .build/history-corpus/inventory/discovery.json
 ```
 
+For an independent census of an original published source revision, including
+tests without direct starts and helper/table syntax:
+
+```sh
+go run ./internal/cmd/history-inventory -revision v1.53.0 \
+  -output .build/history-corpus/release-audit/v1.53.0-inventory.json
+```
+
+This reads the committed tree and blobs, not a backported checkout, working edits
+or an archive's enclosing Git repository. An explicit `-revision HEAD` also
+means committed bytes. Omitting the flag preserves working-tree discovery.
+
 For the exact maintained export selection, without running tests:
 
 ```sh
