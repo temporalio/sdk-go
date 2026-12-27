@@ -26,6 +26,12 @@ embedded-suite helper traversal, client/workflow starts, schedule trigger/backfi
 configuration, shared-suite bootstrap starts, workflow registrations and
 unresolved dispatch.
 
+`local_environment_bindings` links a direct `ExecuteWorkflow` call to its exact
+lexical `NewTestWorkflowEnvironment` constructor. Shadowed clients, reassigned
+bindings and address-escaped bindings are not linked. These are constructor/use
+witnesses, not automatic exclusions: confirm SDK constructor ownership and the
+mock-service implementation before accounting for a row as in-memory-only.
+
 Shared `SetupSuite`/`TearDownSuite` starts are not attributed as test-body starts.
 For example, namespace-readiness bootstrap does not make a metadata-only schedule
 Create test a workflow-producing test. Trigger, Backfill and creation-time

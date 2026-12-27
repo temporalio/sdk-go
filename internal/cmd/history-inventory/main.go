@@ -45,28 +45,30 @@ type function struct {
 	calls                             []call
 	variants                          []variant
 	literals                          []ref
+	environments                      []environmentStart
 }
 
 type test struct {
 	ref
-	ID                  string    `json:"id"`
-	Module              string    `json:"module"`
-	Package             string    `json:"package"`
-	Receiver            string    `json:"receiver,omitempty"`
-	Symbol              string    `json:"symbol"`
-	Runner              string    `json:"runner,omitempty"`
-	Variants            []variant `json:"variants,omitempty"`
-	StartEvidence       []call    `json:"start_evidence,omitempty"`
-	SharedFixtureStarts []call    `json:"shared_fixture_starts,omitempty"`
-	FixtureEvidence     []call    `json:"fixture_evidence,omitempty"`
-	Registrations       []call    `json:"workflow_registrations,omitempty"`
-	Helpers             []string  `json:"reachable_local_helpers,omitempty"`
-	Unresolved          []call    `json:"unresolved_helper_calls,omitempty"`
-	WorkflowLiterals    []ref     `json:"reachable_function_literals,omitempty"`
-	Disposition         string    `json:"disposition"`
-	Reason              string    `json:"reason"`
-	Factory             string    `json:"factory,omitempty"`
-	DiscoveryLimits     []string  `json:"discovery_limits,omitempty"`
+	ID                  string             `json:"id"`
+	Module              string             `json:"module"`
+	Package             string             `json:"package"`
+	Receiver            string             `json:"receiver,omitempty"`
+	Symbol              string             `json:"symbol"`
+	Runner              string             `json:"runner,omitempty"`
+	Variants            []variant          `json:"variants,omitempty"`
+	StartEvidence       []call             `json:"start_evidence,omitempty"`
+	EnvironmentBindings []environmentStart `json:"local_environment_bindings,omitempty"`
+	SharedFixtureStarts []call             `json:"shared_fixture_starts,omitempty"`
+	FixtureEvidence     []call             `json:"fixture_evidence,omitempty"`
+	Registrations       []call             `json:"workflow_registrations,omitempty"`
+	Helpers             []string           `json:"reachable_local_helpers,omitempty"`
+	Unresolved          []call             `json:"unresolved_helper_calls,omitempty"`
+	WorkflowLiterals    []ref              `json:"reachable_function_literals,omitempty"`
+	Disposition         string             `json:"disposition"`
+	Reason              string             `json:"reason"`
+	Factory             string             `json:"factory,omitempty"`
+	DiscoveryLimits     []string           `json:"discovery_limits,omitempty"`
 }
 
 type inventory struct {
@@ -389,6 +391,7 @@ func run(root, output string) error {
 				}
 			}
 			f.key = pkg + ":" + f.receiver + "." + f.name
+			f.environments = environmentStarts(fset, path, fd)
 			ast.Inspect(fd.Body, func(node ast.Node) bool {
 				if lit, ok := node.(*ast.CompositeLit); ok {
 					f.variants = append(f.variants, tableVariants(fset, path, lit)...)
@@ -502,7 +505,7 @@ func run(root, output string) error {
 				break
 			}
 		}
-		t := test{ref: f.ref, Module: module, Package: f.pkg, Receiver: f.receiver, Symbol: f.name}
+		t := test{ref: f.ref, Module: module, Package: f.pkg, Receiver: f.receiver, Symbol: f.name, EnvironmentBindings: f.environments}
 		t.ID = f.pkg + "::" + f.receiver + "." + f.name
 		if f.receiver == "" {
 			t.Runner = f.name
