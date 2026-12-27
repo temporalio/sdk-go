@@ -3326,6 +3326,7 @@ func (ts *IntegrationTestSuite) TestWorkflowExecutionUpdateCancelled() {
 }
 
 func (ts *IntegrationTestSuite) TestEndToEndLatencyMetrics() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	fetchMetrics := func() (localMetric, nonLocalMetric *metrics.CapturedTimer) {
@@ -3399,6 +3400,7 @@ func (ts *IntegrationTestSuite) TestEndToEndLatencyOnFailureMetrics() {
 }
 
 func (ts *IntegrationTestSuite) TestGracefulActivityCompletion() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.WorkerStopTimeout = 10 * time.Second
 	})
@@ -8838,6 +8840,7 @@ func (ts *IntegrationTestSuite) TestAwaitWithOptionsTimeout() {
 }
 
 func (ts *IntegrationTestSuite) TestClientFromActivity() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	err := ts.executeWorkflow("client-from-activity", ts.workflows.WorkflowClientFromActivity, nil)
