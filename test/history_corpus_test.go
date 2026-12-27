@@ -30,9 +30,13 @@ import (
 )
 
 func newHistoryCorpusReplayer() worker.WorkflowReplayer {
+	return newHistoryCorpusTracingReplayer()
+}
+
+func newHistoryCorpusTracingReplayer(extra ...interceptor.WorkerInterceptor) worker.WorkflowReplayer {
 	aliases := &historyCorpusActivityAliases{Aliases: map[string]string{}}
 	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
-		Interceptors: []interceptor.WorkerInterceptor{newTracingInterceptor(), newSignalInterceptor(), aliases},
+		Interceptors: append(extra, newTracingInterceptor(), newSignalInterceptor(), aliases),
 		ContextPropagators: []workflow.ContextPropagator{
 			NewKeysPropagator([]string{testContextKey1}),
 			NewKeysPropagator([]string{testContextKey2}),

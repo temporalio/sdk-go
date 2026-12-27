@@ -91,7 +91,7 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 240 test-local declarations are the sole maintained selection source.
+The 249 test-local declarations are the sole maintained selection source.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.
@@ -136,6 +136,15 @@ Original session-worker shutdown/failure, child/update reset, sticky-cache,
 resource-slot and metering scenarios remain normal tests with opt-in capture.
 The original initial `shouldEmitCommand=true` setting is reconstructed for its
 determinism diagnostic; no later injected fault state is guessed during replay.
+Root integration telemetry scenarios preserve the original SDK tracing
+interceptors, provider setup and explicit message/baggage options in named
+recipes. Separate contrib test modules remain a different capture-registry
+boundary, not silently replaced by these root workflows.
+The standalone Nexus factory invokes the original registration helper through
+the registration adapter, retaining its original anonymous backing workflows
+without copying their bodies or executing handlers. Heartbeat storage-driver
+metadata uses the original small named workflow; this is not opaque-payload
+sidecar coverage.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

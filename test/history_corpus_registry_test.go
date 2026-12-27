@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/interceptor"
@@ -28,9 +29,10 @@ type historyCorpusActivityRegistration struct {
 // used by the original fixture are represented, never worker execution.
 type historyCorpusRegistrationAdapter struct {
 	worker.Worker
-	Replayer   worker.WorkflowReplayer
-	Activities []historyCorpusActivityRegistration
-	Aliases    map[string]string
+	Replayer      worker.WorkflowReplayer
+	Activities    []historyCorpusActivityRegistration
+	Aliases       map[string]string
+	NexusServices []*nexus.Service
 }
 
 func (r *historyCorpusRegistrationAdapter) RegisterWorkflow(f interface{}) {
@@ -43,6 +45,10 @@ func (r *historyCorpusRegistrationAdapter) RegisterWorkflowWithOptions(f interfa
 
 func (r *historyCorpusRegistrationAdapter) RegisterDynamicWorkflow(f interface{}, options workflow.DynamicRegisterOptions) {
 	r.Replayer.RegisterDynamicWorkflow(f, options)
+}
+
+func (r *historyCorpusRegistrationAdapter) RegisterNexusService(service *nexus.Service) {
+	r.NexusServices = append(r.NexusServices, service)
 }
 
 func (r *historyCorpusRegistrationAdapter) RegisterActivity(f interface{}) {
