@@ -1423,6 +1423,7 @@ func (ts *IntegrationTestSuite) TestSignalWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSignalWorkflowWithInterceptorError() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -2763,6 +2764,7 @@ func (ts *IntegrationTestSuite) TestSessionCreationSignalUsesClientDataConverter
 }
 
 func (ts *IntegrationTestSuite) TestSessionWorkerShutdownWithPollComplete() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 		opts.WorkerStopTimeout = 10 * time.Second
@@ -2790,6 +2792,7 @@ func (ts *IntegrationTestSuite) TestSessionWorkerShutdownWithPollComplete() {
 }
 
 func (ts *IntegrationTestSuite) TestEagerWorkflowDispatchRaceWithWorkerStop() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	// Attempt to stop a worker while trying to schedule an eager workflow task
@@ -2812,6 +2815,7 @@ func (ts *IntegrationTestSuite) TestEagerWorkflowDispatchRaceWithWorkerStop() {
 }
 
 func (ts *IntegrationTestSuite) TestSessionStateFailedWorkerFailed() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 	})
@@ -3094,6 +3098,7 @@ func (ts *IntegrationTestSuite) TestResetWorkflowExecution() {
 // TestResetWorkflowExecutionWithChildren tests the behavior of child workflow ID generation when a workflow with children is reset.
 // It repeatedly resets the workflow at different points in its execution and verifies that the child workflow IDs are generated correctly.
 func (ts *IntegrationTestSuite) TestResetWorkflowExecutionWithChildren() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	wfID := "reset-workflow-with-children"
@@ -3231,6 +3236,7 @@ func (ts *IntegrationTestSuite) getWorkflowTaskFinishEventIdAfterChild(ctx conte
 }
 
 func (ts *IntegrationTestSuite) TestResetWorkflowExecutionWithUpdate() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx := context.Background()
@@ -5122,6 +5128,7 @@ func (ts *IntegrationTestSuite) startResourceBasedWorker() {
 }
 
 func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierWorks() {
+	ts.exportHistory(historyCorpusTunerFactory)
 	ts.startResourceBasedWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -5151,6 +5158,7 @@ func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierWorks() {
 }
 
 func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierManyActs() {
+	ts.exportHistory(historyCorpusTunerFactory)
 	ts.startResourceBasedWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
@@ -5182,6 +5190,7 @@ func (ts *IntegrationTestSuite) TestResourceBasedSlotSupplierManyActs() {
 }
 
 func (ts *IntegrationTestSuite) TestSlotSuppliersWithSessionAndOneConcurrentMax() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.EnableSessionWorker = true
 		opts.MaxConcurrentActivityExecutionSize = 1
@@ -6250,6 +6259,7 @@ func (ts *IntegrationTestSuite) TestUpdateWithStartWorkflow() {
 }
 
 func (ts *IntegrationTestSuite) TestSessionOnWorkerFailure() {
+	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		// Disable sticky execution to avoid the sticky schedule-to-start delay after restart.
 		worker.SetStickyWorkflowCacheSize(0)
@@ -6597,6 +6607,7 @@ func (ts *IntegrationTestSuite) testNonDeterminismFailureCause(historyMismatch b
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseCommandNotFound() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.startNonDeterminismWorker()
 
 	// Create a situation in which, on replay, an event (MARKER_RECORDED) is encountered and yet the
@@ -6807,6 +6818,7 @@ func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseReplay() {
 }
 
 func (ts *IntegrationTestSuite) TestDeterminismUpsertSearchAttributesConditional() {
+	ts.exportHistory()
 	skipOnCloud(ts.T(), cloudNeedsAdaptation, "requires custom namespace search attributes")
 
 	ts.startWorker()
@@ -6912,6 +6924,7 @@ func (ts *IntegrationTestSuite) TestLocalActivityStaleCache() {
 }
 
 func (ts *IntegrationTestSuite) TestDeterminismUpsertMemoConditional() {
+	ts.exportHistory()
 	ts.startWorker()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -8644,6 +8657,7 @@ func (ts *IntegrationTestSuite) TestNoVersioningBehaviorPanics() {
 }
 
 func (ts *IntegrationTestSuite) TestSendsCorrectMeteringData() {
+	ts.exportHistory()
 	nonfirstLAAttemptCounts := make([]uint32, 0)
 	ts.startClient(func(options *client.Options) {
 		options.ConnectionOptions.DialOptions = []grpc.DialOption{
@@ -10032,6 +10046,7 @@ func (ts *IntegrationTestSuite) TestShutdownDuringActiveTimerActivityWorkflows()
 }
 
 func (ts *IntegrationTestSuite) TestStickyCacheSharedWorkerLifecycle() {
+	ts.exportHistory()
 	if os.Getenv("WORKFLOW_CACHE_SIZE") == "0" {
 		ts.T().Skip("sticky cache is disabled")
 	}

@@ -102,6 +102,7 @@ func newLocalInterceptorHistoryReplayer() worker.WorkflowReplayer {
 func newOriginalDeterminismHistoryReplayer() worker.WorkflowReplayer {
 	// Match the original generation tests' initial state, not their injected later query fault.
 	forcedNonDeterminismCounter = 0
+	shouldEmitCommand = true
 	return newHistoryCorpusReplayer()
 }
 
