@@ -133,7 +133,6 @@ def backport_storage_inline_capture(text):
          "\t\ts.historyCorpus = newHistoryCorpusSuiteObserver(options, s.T, func() client.Client { return s.client })\n"),
         ("\ts.worker = worker.New(s.client, s.taskQueueName, worker.Options{\n",
          "\ts.historyCorpus.begin(s.T())\n\ts.worker = worker.New(s.client, s.taskQueueName, worker.Options{\n"),
-        ("\tif s.client != nil {\n", "\ts.historyCorpus.finish(s.T())\n\tif s.client != nil {\n"),
     ]
     # Only the original setup/teardown is adapted, not the workflow/test bodies.
     start = text.find("type ExternalStorageTestSuite struct {")
@@ -141,6 +140,9 @@ def backport_storage_inline_capture(text):
     if start < 0 or end < 0:
         raise ValueError("Unreviewed original storage fixture boundaries")
     body = text[start:end]
+    closing = ("\tif s.client != nil {\n" if "\tif s.client != nil {\n" in body
+               else "\ts.client.Close()\n")
+    edits.append((closing, "\ts.historyCorpus.finish(s.T())\n" + closing))
     for before, after in edits:
         if body.count(before) != 1:
             raise ValueError(f"Unreviewed original storage fixture lifecycle: {before!r}")
