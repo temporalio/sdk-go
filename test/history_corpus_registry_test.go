@@ -68,6 +68,7 @@ const historyCorpusTransferTypesFactory = "go.temporal.io/sdk/test:newTransferTy
 const historyCorpusDynamicFactory = "go.temporal.io/sdk/test:newDynamicHistoryReplayer"
 const historyCorpusBindingsFactory = "go.temporal.io/sdk/test:newBindingsHistoryReplayer"
 const historyCorpusNexusRunFactory = "go.temporal.io/sdk/test:newNexusRunHistoryReplayer"
+const historyCorpusStorageInlineFactory = "go.temporal.io/sdk/test:newStorageInlineHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusIntegrationFactory:       newHistoryCorpusReplayer,
@@ -79,6 +80,13 @@ var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusDynamicFactory:           newDynamicHistoryReplayer,
 	historyCorpusBindingsFactory:          newBindingsHistoryReplayer,
 	historyCorpusNexusRunFactory:          newNexusRunHistoryReplayer,
+	historyCorpusStorageInlineFactory:     newStorageInlineHistoryReplayer,
+}
+
+func newStorageInlineHistoryReplayer() worker.WorkflowReplayer {
+	r := worker.NewWorkflowReplayer()
+	r.RegisterWorkflow(extStoreSmallPayloadWorkflow)
+	return r
 }
 
 func newNexusRunHistoryReplayer() worker.WorkflowReplayer {

@@ -42,3 +42,7 @@ func (ts *DynamicWorkflowTestSuite) exportHistory(recipes ...string) {
 func (ts *AsyncBindingsTestSuite) exportHistory(recipes ...string) {
 	declareSharedHistoryCorpus(ts.T(), ts.historyCorpus, historyCorpusBindingsFactory, recipes...)
 }
+
+func (s *ExternalStorageTestSuite) exportHistory(recipes ...string) {
+	declareSharedHistoryCorpus(s.T(), s.historyCorpus, historyCorpusStorageInlineFactory, recipes...)
+}

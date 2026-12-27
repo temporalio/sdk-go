@@ -122,6 +122,32 @@ def backport_nexus_context_capture(text):
     return text[:opening] + body + text[end:]
 
 
+def backport_storage_inline_capture(text):
+    if "newHistoryCorpusSuiteObserver(options, s.T," in text:
+        return text
+    edits = [
+        ("type ExternalStorageTestSuite struct {\n",
+         "type ExternalStorageTestSuite struct {\n\thistoryCorpus *historyCorpusSuiteObserver\n"),
+        ("\t\t\tPayloadSizeThreshold: extStoreThreshold,\n\t\t}\n",
+         "\t\t\tPayloadSizeThreshold: extStoreThreshold,\n\t\t}\n"
+         "\t\ts.historyCorpus = newHistoryCorpusSuiteObserver(options, s.T, func() client.Client { return s.client })\n"),
+        ("\ts.worker = worker.New(s.client, s.taskQueueName, worker.Options{\n",
+         "\ts.historyCorpus.begin(s.T())\n\ts.worker = worker.New(s.client, s.taskQueueName, worker.Options{\n"),
+        ("\tif s.client != nil {\n", "\ts.historyCorpus.finish(s.T())\n\tif s.client != nil {\n"),
+    ]
+    # Only the original setup/teardown is adapted, not the workflow/test bodies.
+    start = text.find("type ExternalStorageTestSuite struct {")
+    end = text.find("// oversized ", start)
+    if start < 0 or end < 0:
+        raise ValueError("Unreviewed original storage fixture boundaries")
+    body = text[start:end]
+    for before, after in edits:
+        if body.count(before) != 1:
+            raise ValueError(f"Unreviewed original storage fixture lifecycle: {before!r}")
+        body = body.replace(before, after, 1)
+    return text[:start] + body + text[end:]
+
+
 def backport_heartbeat_capture(text):
     if "newHistoryCorpusSuiteObserver" in text:
         return text
@@ -307,6 +333,9 @@ def prepare(revision, factory):
         if any(not d["receiver"] and d["file"] == "test/nexus_test.go" for d in declarations):
             nexus_context = dest / "test/nexus_test.go"
             nexus_context.write_text(backport_nexus_context_capture(nexus_context.read_text()))
+        if any(d["receiver"] == "ExternalStorageTestSuite" for d in declarations):
+            storage_fixture = dest / "test/external_storage_test.go"
+            storage_fixture.write_text(backport_storage_inline_capture(storage_fixture.read_text()))
         shared = {
             "DynamicWorkflowTestSuite": "test/dynamic_workflows_test.go",
             "AsyncBindingsTestSuite": "test/bindings_test.go",

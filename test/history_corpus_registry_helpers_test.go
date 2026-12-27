@@ -89,8 +89,8 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 	root := historyCorpusGit(t, "rev-parse", "--show-toplevel")
 	command := exec.Command("go", "run", "./internal/cmd/history-inventory", "-declarations")
 	command.Dir = root
-	output, err := command.Output()
-	require.NoError(t, err)
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "%s", output)
 	var declarations []struct{ ID string }
 	require.NoError(t, json.Unmarshal(output, &declarations))
 	require.NotEmpty(t, declarations)
@@ -107,6 +107,7 @@ func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
 		"TestWorkerHeartbeatSuite":     &WorkerHeartbeatTestSuite{},
 		"TestDynamicWorkflowTestSuite": &DynamicWorkflowTestSuite{},
 		"TestAsyncBindingsTestSuite":   &AsyncBindingsTestSuite{},
+		"TestExternalStorageSuite":     &ExternalStorageTestSuite{},
 	} {
 		typ := reflect.TypeOf(fixture)
 		for i := 0; i < typ.NumMethod(); i++ {
