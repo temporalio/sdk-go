@@ -310,6 +310,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConverter() {
+	ts.exportHistory(historyCorpusEventGroupCustomFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -324,11 +325,15 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConvert
 		customStringPayloadConverter{},
 		converter.NewJSONPayloadConverter(),
 	)
-	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
+	var c client.Client
+	var err error
+	c, err = ts.newIntegrationTestClient(func(options *client.Options) {
 		options.DataConverter = customDC
+		ts.configureOwnedHistoryClient(options, func() client.Client { return c })
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)
+	ts.T().Cleanup(ts.stageHistoryCorpus)
 
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(c, taskQueue, worker.Options{})
@@ -538,16 +543,21 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadCodec() {
+	ts.exportHistory(historyCorpusEventGroupCodecFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
 	codec := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
 	codecDC := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), codec)
-	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
+	var c client.Client
+	var err error
+	c, err = ts.newIntegrationTestClient(func(options *client.Options) {
 		options.DataConverter = codecDC
+		ts.configureOwnedHistoryClient(options, func() client.Client { return c })
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)
+	ts.T().Cleanup(ts.stageHistoryCorpus)
 
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(c, taskQueue, worker.Options{})
@@ -1288,6 +1298,7 @@ func eventGroupLabelPayload(event *historypb.HistoryEvent, id string) *commonpb.
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_InterceptorCanAdjustGroups() {
+	ts.exportHistory(historyCorpusEventGroupInterceptorFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}

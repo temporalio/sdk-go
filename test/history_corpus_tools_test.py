@@ -233,6 +233,28 @@ type intTestNexusInput struct {}
         self.assertIn("defer c.Close()\n\tdefer ts.stageHistoryCorpus()\n\tdefer w.Stop()", patched)
         self.assertEqual(patched, TOOLS["backport_serialization_context_capture"](patched))
 
+    def test_event_group_client_backport_preserves_original_converter_variants(self):
+        for method, converter_name in [
+            ("TestEventGroups_LabelPayloadCodec", "codecDC"),
+            ("TestEventGroups_LabelPayloadIgnoresCustomConverter", "customDC"),
+        ]:
+            source = f'''func (ts *IntegrationTestSuite) {method}() {{
+\tc, err := ts.newDefaultClient(func(options *client.Options) {{
+\t\toptions.DataConverter = {converter_name}
+\t}})
+\tts.T().Cleanup(c.Close)
+\toriginalBehavior()
+}}
+'''
+            patched = TOOLS["backport_event_group_clients"](source)
+            restored = patched.replace(
+                "\tvar c client.Client\n\tvar err error\n\tc, err = ts.newDefaultClient(",
+                "\tc, err := ts.newDefaultClient(",
+            ).replace("\t\tts.configureOwnedHistoryClient(options, func() client.Client { return c })\n", "").replace(
+                "\tts.T().Cleanup(ts.stageHistoryCorpus)\n", "")
+            self.assertEqual(source, restored)
+            self.assertEqual(patched, TOOLS["backport_event_group_clients"](patched))
+
     def test_integration_codec_client_backport_preserves_converter(self):
         source = '''func (ts *IntegrationTestSuite) TestRawValueQueryMetadata() {
 \tc, err := ts.newDefaultClient(func(options *client.Options) {

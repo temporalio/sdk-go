@@ -11,6 +11,7 @@ import (
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -70,6 +71,7 @@ const historyCorpusBindingsFactory = "go.temporal.io/sdk/test:newBindingsHistory
 const historyCorpusNexusRunFactory = "go.temporal.io/sdk/test:newNexusRunHistoryReplayer"
 const historyCorpusStorageInlineFactory = "go.temporal.io/sdk/test:newStorageInlineHistoryReplayer"
 const historyCorpusOriginalDeterminismFactory = "go.temporal.io/sdk/test:newOriginalDeterminismHistoryReplayer"
+const historyCorpusLocalInterceptorFactory = "go.temporal.io/sdk/test:newLocalInterceptorHistoryReplayer"
 
 var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusIntegrationFactory:         newHistoryCorpusReplayer,
@@ -83,6 +85,18 @@ var historyCorpusFactories = map[string]func() worker.WorkflowReplayer{
 	historyCorpusNexusRunFactory:            newNexusRunHistoryReplayer,
 	historyCorpusStorageInlineFactory:       newStorageInlineHistoryReplayer,
 	historyCorpusOriginalDeterminismFactory: newOriginalDeterminismHistoryReplayer,
+	historyCorpusLocalInterceptorFactory:    newLocalInterceptorHistoryReplayer,
+}
+
+func newLocalInterceptorHistoryReplayer() worker.WorkflowReplayer {
+	r, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{
+		Interceptors: []interceptor.WorkerInterceptor{&localActivityInterceptor{}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	r.RegisterWorkflow((&Workflows{}).Basic)
+	return r
 }
 
 func newOriginalDeterminismHistoryReplayer() worker.WorkflowReplayer {
