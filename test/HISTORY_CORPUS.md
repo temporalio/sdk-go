@@ -81,8 +81,10 @@ There is no maintained method-name selection list. The helper uses the current
 the standard fixture's named `newHistoryCorpusReplayer` recipe. A nonstandard
 fixture declares an explicit named recipe, for example
 `ts.exportHistory(historyCorpusHeartbeatFactory)`. The recipe identifier is
-stored unchanged in each manifest. Add only tests whose workflows can all replay
-with that recipe, including child and successor runs.
+stored unchanged in each manifest. The recipe must reconstruct the original
+workflows and required configuration, including child and successor runs.
+If strict producing replay rejects an original recording, retain its exact
+error and raw case; do not add a runtime exception or claim a green cohort.
 Standalone Nexus tests using the original `newTestContext` helper can declare
 `exportHistory(t, historyCorpusNexusRunFactory)` first. The same observer/recipe
 registry stages at `testing.T.Cleanup`, after original worker cleanups. The
@@ -92,10 +94,14 @@ otherwise narrow them; those require a separately reviewed command group.
 Configure converters, workflow aliases, interceptors and context propagators in
 the factory when the workflow requires them. Tests changing implementations or
 depending on mutable process globals need a separate reproducible factory before
-opting in. The current selection uses default payload conversion and no external
-storage. The original `Workflows.register` and `Activities.register` routines
+opting in. Named recipes cover default and explicitly configured custom
+conversion; opaque external-storage references remain unsupported and are
+rejected. Inline/below-threshold storage scenarios do not establish payload
+restoration support. The original `Workflows.register` and `Activities.register` routines
 populate a replay registration adapter, preserving workflow registration options
-and deriving local-activity aliases from the original activity registrations.
+and deriving activity aliases from the original activity registrations.
+Remote-alias restoration is explicit for audited function-based workflows,
+not a blanket rewrite of string activity names.
 Activity implementations/options are retained, but never executed during replay;
 struct prefixes are not mistaken for function aliases.
 The factory preserves the suite's original two context propagators. Explicit
