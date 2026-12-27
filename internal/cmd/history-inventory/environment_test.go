@@ -32,7 +32,7 @@ func TestBindings() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := environmentStarts(fset, "fixture.go", file.Decls[0].(*ast.FuncDecl), nil)
+	result := environmentStarts(fset, "fixture.go", file.Decls[0].(*ast.FuncDecl), bindEnvironments(fset, file))
 	if len(result) != 2 || result[0].Start.Line != 4 || result[1].Start.Line != 9 {
 		t.Fatalf("expected only the original binding and its closure use, got %+v", result)
 	}
@@ -65,8 +65,7 @@ func TestOwner() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := environmentStarts(fset, "fixture.go", file.Decls[1].(*ast.FuncDecl),
-		map[string]string{"wf": "go.temporal.io/sdk/testsuite"})
+	rows := environmentStarts(fset, "fixture.go", file.Decls[1].(*ast.FuncDecl), bindEnvironments(fset, file))
 	if len(rows) != 3 || rows[0].OwnerType != "wf.WorkflowTestSuite" ||
 		rows[0].OwnerImport != "go.temporal.io/sdk/testsuite" {
 		t.Fatalf("SDK type ownership missing: %+v", rows)
