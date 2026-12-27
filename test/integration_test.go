@@ -897,6 +897,7 @@ func (ts *IntegrationTestSuite) TestLongRunningActivityWithHB() {
 }
 
 func (ts *IntegrationTestSuite) TestLongRunningActivityWithHBAndGrpcRetries() {
+	ts.exportHistory()
 	const (
 		heartbeatOperation = "RecordActivityTaskHeartbeat"
 		heartbeatMethod    = "/temporal.api.workflowservice.v1.WorkflowService/" + heartbeatOperation
@@ -6116,10 +6117,12 @@ func (ts *IntegrationTestSuite) testWorkerFatalError(useWorkerRun bool) {
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseBadStateMachine() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.testNonDeterminismFailureCause(false)
 }
 
 func (ts *IntegrationTestSuite) TestNonDeterminismFailureCauseHistoryMismatch() {
+	ts.exportHistory(historyCorpusOriginalDeterminismFactory)
 	ts.testNonDeterminismFailureCause(true)
 }
 
