@@ -152,9 +152,10 @@ type ExternalStorageTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	driver *memStorageDriver
-	client client.Client
-	worker worker.Worker
+	driver        *memStorageDriver
+	client        client.Client
+	worker        worker.Worker
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestExternalStorageSuite(t *testing.T) {
@@ -177,8 +178,10 @@ func (s *ExternalStorageTestSuite) SetupTest() {
 			Drivers:              []converter.StorageDriver{s.driver},
 			PayloadSizeThreshold: extStoreThreshold,
 		}
+		s.historyCorpus = newHistoryCorpusSuiteObserver(options, s.T, func() client.Client { return s.client })
 	})
 	s.NoError(err)
+	s.historyCorpus.begin(s.T())
 	s.worker = worker.New(s.client, s.taskQueueName, worker.Options{
 		WorkflowPanicPolicy: worker.FailWorkflow,
 	})
@@ -186,6 +189,7 @@ func (s *ExternalStorageTestSuite) SetupTest() {
 
 func (s *ExternalStorageTestSuite) TearDownTest() {
 	s.worker.Stop()
+	s.historyCorpus.finish(s.T())
 	s.client.Close()
 }
 
@@ -698,6 +702,7 @@ func extStoreSmallPayloadWorkflow(ctx workflow.Context, input string) (string, e
 }
 
 func (s *ExternalStorageTestSuite) TestNoStorageWhenBelowThreshold() {
+	s.exportHistory()
 	s.worker.RegisterWorkflow(extStoreSmallPayloadWorkflow)
 	s.NoError(s.worker.Start())
 

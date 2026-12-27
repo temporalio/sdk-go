@@ -134,6 +134,43 @@ func nextOriginalHelper() {}
         with self.assertRaisesRegex(ValueError, "unavailable"):
             TOOLS["backport_nexus_context_capture"]("unknown")
 
+    def test_owned_storage_fixture_backport_preserves_original_lifecycle(self):
+        original = '''type ExternalStorageTestSuite struct {
+\tworker worker.Worker
+}
+func (s *ExternalStorageTestSuite) SetupTest() {
+\ts.client, err = s.newDefaultClient(func(options *client.Options) {
+\t\toptions.ExternalStorage = converter.ExternalStorage{
+\t\t\tDrivers: []converter.StorageDriver{s.driver},
+\t\t\tPayloadSizeThreshold: extStoreThreshold,
+\t\t}
+\t})
+\ts.worker = worker.New(s.client, s.taskQueueName, worker.Options{
+\t})
+}
+func (s *ExternalStorageTestSuite) TearDownTest() {
+\ts.worker.Stop()
+\tif s.client != nil {
+\t\ts.client.Close()
+\t}
+}
+// oversized returns original test data.
+func originalWorkflow() {}
+'''
+        patched = TOOLS["backport_storage_inline_capture"](original)
+        self.assertLess(patched.index("s.worker.Stop()"), patched.index("s.historyCorpus.finish"))
+        self.assertLess(patched.index("s.historyCorpus.finish"), patched.index("s.client.Close()"))
+        restored = patched
+        for line in [
+            "\thistoryCorpus *historyCorpusSuiteObserver\n",
+            "\t\ts.historyCorpus = newHistoryCorpusSuiteObserver(options, s.T, func() client.Client { return s.client })\n",
+            "\ts.historyCorpus.begin(s.T())\n",
+            "\ts.historyCorpus.finish(s.T())\n",
+        ]:
+            restored = restored.replace(line, "")
+        self.assertEqual(original, restored)
+        self.assertEqual(patched, TOOLS["backport_storage_inline_capture"](patched))
+
     def test_transfer_client_backport_stages_before_original_close(self):
         source = '''func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
 \tc, err := ts.newIntegrationTestClient()

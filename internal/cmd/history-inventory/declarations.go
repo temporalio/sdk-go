@@ -78,8 +78,17 @@ func discoverDeclarations(root, revision string) ([]exportDeclaration, error) {
 					return true
 				}
 				name, recv := called(call.Fun)
-				if fn.Recv != nil && fn.Name.Name == "exportHistory" && name == "declareHistoryCorpus" && len(call.Args) >= 2 {
-					defaults[pkg+":"+receiverName(fn.Recv.List[0].Type)] = text(fset, call.Args[1])
+				if fn.Recv != nil && fn.Name.Name == "exportHistory" {
+					recipeIndex := -1
+					switch name {
+					case "declareHistoryCorpus":
+						recipeIndex = 1
+					case "declareSharedHistoryCorpus":
+						recipeIndex = 2
+					}
+					if recipeIndex >= 0 && len(call.Args) > recipeIndex {
+						defaults[pkg+":"+receiverName(fn.Recv.List[0].Type)] = text(fset, call.Args[recipeIndex])
+					}
 				}
 				if fn.Recv == nil && strings.HasPrefix(fn.Name.Name, "Test") && recv == "suite" && name == "Run" && len(call.Args) >= 2 {
 					var receiver string

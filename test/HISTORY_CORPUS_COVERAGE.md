@@ -91,10 +91,14 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 177 test-local declarations are the sole maintained selection source.
+The 178 test-local declarations are the sole maintained selection source.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.
+`ExternalStorageTestSuite.TestNoStorageWhenBelowThreshold` is independently
+declared with its original named small-payload workflow and a plain factory.
+The original test asserts that no storage operations occurred; this does not
+claim opaque-reference or sidecar coverage for the other storage scenarios.
 `history-inventory -declarations` parses their actual suite runners, method names,
 and default/explicit recipe identifiers. Factories register named original
 implementations, including helpers used by children/successors; opting in never

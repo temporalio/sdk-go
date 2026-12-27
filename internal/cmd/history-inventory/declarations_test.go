@@ -69,6 +69,13 @@ func TestDeclarationDiscoveryUsesActualMethodsAndRecipes(t *testing.T) {
 		standalone[2].Receiver != "" || standalone[2].Recipe != "example:custom" {
 		t.Fatalf("original standalone declaration not reconstructed: %+v %v", standalone, err)
 	}
+	sharedSource := strings.Replace(declarationFixtureSource,
+		"declareHistoryCorpus(s.T(), defaultRecipe, recipes...)",
+		"declareSharedHistoryCorpus(s.T(), s.observer, defaultRecipe, recipes...)", 1)
+	shared, err := discoverDeclarations(declarationFixture(t, sharedSource), "")
+	if err != nil || len(shared) != 2 || shared[1].Recipe != "example:default" {
+		t.Fatalf("shared declaration helper lost the original default recipe: %+v %v", shared, err)
+	}
 }
 
 func TestDeclarationDiscoveryRejectsLateOrUnresolvedRecipes(t *testing.T) {
