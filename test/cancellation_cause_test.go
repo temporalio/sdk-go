@@ -87,6 +87,7 @@ func cancellationCauseParentWorkflow(ctx workflow.Context, childID string) (stri
 }
 
 func (ts *IntegrationTestSuite) TestClientCancellationCause() {
+	ts.exportHistory(historyCorpusCancellationCauseFactory)
 	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
 	for _, legacy := range []bool{false, true} {
 		ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
@@ -115,6 +116,7 @@ func (ts *IntegrationTestSuite) TestClientCancellationCause() {
 }
 
 func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCause() {
+	ts.exportHistory(historyCorpusCancellationCauseFactory)
 	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
 	ts.worker.RegisterWorkflow(requestCancellationCauseWorkflow)
 	for _, legacy := range []bool{false, true} {
@@ -143,6 +145,7 @@ func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCause() {
 }
 
 func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCauseInheritance() {
+	ts.exportHistory(historyCorpusCancellationCauseFactory)
 	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
 	ts.worker.RegisterWorkflow(forwardCancellationCauseWorkflow)
 	for _, testCase := range []struct {
@@ -183,6 +186,7 @@ func (ts *IntegrationTestSuite) TestExternalWorkflowCancellationCauseInheritance
 }
 
 func (ts *IntegrationTestSuite) TestCancellationCauseForwardedToChild() {
+	ts.exportHistory(historyCorpusCancellationCauseFactory)
 	ts.worker.RegisterWorkflow(cancellationCauseWorkflow)
 	ts.worker.RegisterWorkflow(cancellationCauseParentWorkflow)
 	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)

@@ -129,6 +129,10 @@ func historyCorpusGit(t *testing.T, args ...string) string {
 }
 
 func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) {
+	ts.configureOwnedHistoryClient(options, func() client.Client { return ts.client })
+}
+
+func (ts *IntegrationTestSuite) configureOwnedHistoryClient(options *client.Options, getClient func() client.Client) {
 	if os.Getenv("TEMPORAL_TEST_HISTORY_DIR") == "" {
 		return
 	}
@@ -140,7 +144,7 @@ func (ts *IntegrationTestSuite) configureHistoryCorpus(options *client.Options) 
 		ts.historyCorpus.activate(ts.T())
 		return
 	}
-	ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })
+	ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, getClient)
 	ts.historyCorpus.begin(ts.T())
 	ts.historyCorpus.activate(ts.T())
 }
