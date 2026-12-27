@@ -112,6 +112,7 @@ func (ts *IntegrationTestSuite) newSerCtxClientAndWorker(taskQueue string) (clie
 
 	c, err := ts.newDefaultClient(func(options *client.Options) {
 		options.DataConverter = codecDC
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 
@@ -120,9 +121,11 @@ func (ts *IntegrationTestSuite) newSerCtxClientAndWorker(taskQueue string) (clie
 }
 
 func (ts *IntegrationTestSuite) TestSerializationContext_EndToEnd() {
+	ts.exportHistory(historyCorpusSerializationFactory)
 	taskQueue := "test-ser-ctx-combined-" + ts.T().Name()
 	c, w := ts.newSerCtxClientAndWorker(taskQueue)
 	defer c.Close()
+	defer ts.stageHistoryCorpus()
 
 	w.RegisterWorkflow(intTestCombinedWorkflow)
 	w.RegisterWorkflow(intTestChildWorkflow)
