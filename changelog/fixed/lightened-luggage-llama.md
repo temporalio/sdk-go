@@ -1,1 +1,1 @@
-Workers no longer fail a workflow task over an oversized field the server accepts, such as continue-as-new failure or cancellation details.
+Workers no longer fail a workflow task over oversized cancellation details, which the server accepts.
