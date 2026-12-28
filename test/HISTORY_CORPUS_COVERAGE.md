@@ -91,7 +91,11 @@ default fixture with a 10-second deadlock timeout and a roughly 5 MiB completion
 and conditionally skips on the server capability. It remains a separate bounded
 large-payload validation candidate, not an architectural exclusion.
 
-The 249 test-local declarations are the sole maintained selection source.
+The 247 test-local declarations are the sole maintained selection source.
+Prospective export is suspended for `TestWorkflowTypedSearchAttributes` and
+`TestSignalWithStartWorkflowTypedSearchAttributes`, including all sleep/no-sleep
+inputs. Their original live tests, assertions and historical replay registration
+remain intact; prior recordings and strict failures are not reclassified.
 The additional standalone `TestNexusWorkflowRunOperation` uses its original
 `newTestContext` client/worker lifecycle and named `waitForCancelWorkflow`,
 with a separate no-interceptor replay factory. It is not a method on a suite.

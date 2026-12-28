@@ -1,5 +1,15 @@
 # Bounded replay-corpus fixture audit
 
+## Prospective export suspension
+
+`TestWorkflowTypedSearchAttributes` and
+`TestSignalWithStartWorkflowTypedSearchAttributes` no longer declare history
+export, for either sleep input. The maintained release backport preserves their
+ordinary live tests and assertions verbatim, apart from removing those export
+statements. Original histories and strict receipts remain historical evidence;
+the original workflow and factory remain available for recorded-source replay.
+This suspension adds no runtime skip or replay whitelist.
+
 This is source-accounting evidence, not a test selector or a failure allowlist.
 Selection is maintained only by first-statement declarations in original tests.
 An eligible/declarative row needs concrete capture and strict replay receipts
