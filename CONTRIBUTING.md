@@ -119,6 +119,16 @@ CI is the final validation gate. If CI fails, update the pull request or ask for
 if the failure appears unrelated to your change. Some CI gates may wait for a
 maintainer to approve or run them.
 
+The CI check rejects new `time.Sleep` calls and standalone `<-time.After(...)`
+waits in Go tests. Wait for a channel, callback, workflow signal, or history
+event. Use bounded polling when there is no direct notification.
+
+When elapsed time is part of the behavior under test, prefer virtual time
+with `testing/synctest` or the workflow test environment. If a fixed delay is
+needed, add the entry printed by CI under `[exceptions]` in
+`internal/cmd/build/test-sleep-baseline.txt`. Follow it with a tab and a reason
+the test needs real elapsed time.
+
 ## Inactive Pull Requests
 
 Maintainers may close inactive pull requests after follow-up if they are no longer
