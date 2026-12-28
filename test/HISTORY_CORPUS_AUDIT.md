@@ -90,6 +90,20 @@ When workflow/configuration dependency equivalence is unresolved, retain the
 original execution and explain the unresolved dependency. Do not add a
 collection-time baseline, defer knob or runtime replay whitelist.
 
+### Approved case-scoped publication exclusion
+
+The user approved excluding only recorded case
+`ea3a44a35433267877c1070feb7680c5bf7fcf8099c1018a2d1638c6db34086b`
+from `TestIntegrationSuite/TestCancelTimerViaDeferAfterWFTFailure`,
+history SHA-256
+`0eb7196ca23225a22b6b1cf928bd9da91bf8577ae2a224035c807cb656c04c83`.
+Its original v1.53.0 workflow increments process-global `cancelTimerDeferCount`
+and intentionally panics on the first value; live retry depends on the advanced
+process state. This approval is not a test-wide exclusion or permission to seed
+that counter, change the live test, modify history, or suppress strict replay.
+Preserve the raw case, both failure receipts and nonzero aggregate results.
+The search-attribute replay mismatches have no exclusion approval.
+
 See [operations](HISTORY_CORPUS.md) and
 [coverage boundaries](HISTORY_CORPUS_COVERAGE.md) for supported hooks and
 configuration-specific constraints. Generated experiment receipts and accounting
