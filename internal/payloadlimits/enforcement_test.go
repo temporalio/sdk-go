@@ -98,11 +98,11 @@ func TestValidateErrorsChecksOnlyErrorLimits(t *testing.T) {
 
 func TestLogTags(t *testing.T) {
 	require.Equal(t,
-		[]any{"PayloadSize", int64(100), "PayloadSizeLimit", int64(50), "PayloadPath", "result"},
-		LogTags(NewError(&Violation{Path: "result", Class: LimitClassBlob, Size: 100, Limit: 50})))
+		[]any{"PayloadSize", int64(100), "PayloadSizeLimit", int64(50)},
+		LogTags(NewError(&Violation{Class: LimitClassBlob, Size: 100, Limit: 50})))
 	require.Equal(t,
-		[]any{"MemoSize", int64(100), "MemoSizeLimit", int64(50), "PayloadPath", "memo"},
-		LogTags(NewError(&Violation{Path: "memo", Class: LimitClassMemo, Size: 100, Limit: 50})))
+		[]any{"MemoSize", int64(100), "MemoSizeLimit", int64(50)},
+		LogTags(NewError(&Violation{Class: LimitClassMemo, Size: 100, Limit: 50})))
 	require.Nil(t, LogTags(errors.New("other")))
 }
 

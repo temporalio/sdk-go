@@ -206,9 +206,9 @@ func Validate(req proto.Message, limits Limits, logger log.Logger) error {
 
 func logTags(v *Violation) []any {
 	if v.Class == LimitClassMemo {
-		return []any{"MemoSize", v.Size, "MemoSizeLimit", v.Limit, "PayloadPath", v.Path}
+		return []any{"MemoSize", v.Size, "MemoSizeLimit", v.Limit}
 	}
-	return []any{"PayloadSize", v.Size, "PayloadSizeLimit", v.Limit, "PayloadPath", v.Path}
+	return []any{"PayloadSize", v.Size, "PayloadSizeLimit", v.Limit}
 }
 
 func messageSize(m proto.Message) int64 {

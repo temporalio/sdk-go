@@ -161,9 +161,9 @@ func TestValidateLogsWarningsWhenNoErrors(t *testing.T) {
 	lines := logger.Lines()
 	require.Len(t, lines, 2)
 	require.Contains(t, lines[0], "WARN  [TMPRL1103] Attempted to upload payloads with size that exceeded the warning limit.")
-	require.Contains(t, lines[0], "PayloadSizeLimit 10 PayloadPath input")
+	require.Contains(t, lines[0], "PayloadSizeLimit 10")
 	require.Contains(t, lines[1], "WARN  [TMPRL1103] Attempted to upload memo with size that exceeded the warning limit.")
-	require.Contains(t, lines[1], "MemoSizeLimit 10 PayloadPath memo")
+	require.Contains(t, lines[1], "MemoSizeLimit 10")
 }
 
 func TestValidateReturnsErrorsWithoutLogging(t *testing.T) {
