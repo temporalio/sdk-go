@@ -40,6 +40,7 @@ type memStorageDriver struct {
 	storeCount    int
 	retrieveCount int
 	retrieveErr   error
+	retrieveDelay time.Duration
 	storeContexts []converter.StorageDriverStoreContext
 }
 
@@ -65,6 +66,11 @@ func (d *memStorageDriver) Store(ctx converter.StorageDriverStoreContext, payloa
 }
 
 func (d *memStorageDriver) Retrieve(_ converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	d.mu.Lock()
+	delay := d.retrieveDelay
+	d.mu.Unlock()
+	time.Sleep(delay)
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.retrieveCount++
@@ -100,6 +106,12 @@ func (d *memStorageDriver) setRetrieveErr(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.retrieveErr = err
+}
+
+func (d *memStorageDriver) setRetrieveDelay(delay time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.retrieveDelay = delay
 }
 
 func (d *memStorageDriver) resetStoreContexts() {
@@ -574,6 +586,57 @@ func (s *ExternalStorageTestSuite) TestRetrieveFailure() {
 
 	storeCount, _ := s.driver.getStoreCounts()
 	s.Greater(storeCount, 0, "client should have stored the input")
+}
+
+func (s *ExternalStorageTestSuite) TestLocalActivityHeartbeatAfterSlowRetrieve() {
+	// The heartbeat is due at 80% of the 10s task timeout, which leaves 2s for a slow machine.
+	// Measured from the end of the download it would be sent at 11s, after the task had timed out.
+	s.driver.setRetrieveDelay(3 * time.Second)
+
+	// Runs until the first task ends, which it can only do by heartbeating or timing out.
+	localActivity := func(ctx context.Context) error {
+		s.driver.setRetrieveDelay(0)
+		execution := activity.GetInfo(ctx).WorkflowExecution
+		history := s.client.GetWorkflowHistory(ctx, execution.ID, execution.RunID, true, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		for history.HasNext() {
+			event, err := history.Next()
+			if err != nil {
+				return err
+			}
+			switch event.GetEventType() {
+			case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, enumspb.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT:
+				return nil
+			}
+		}
+		return errors.New("workflow closed before its first task ended")
+	}
+	slowRetrieveWorkflow := func(ctx workflow.Context, _ string) error {
+		ctx = workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{StartToCloseTimeout: 30 * time.Second})
+		return workflow.ExecuteLocalActivity(ctx, localActivity).Get(ctx, nil)
+	}
+	s.worker.RegisterWorkflowWithOptions(slowRetrieveWorkflow, workflow.RegisterOptions{Name: "slow-retrieve"})
+	s.NoError(s.worker.Start())
+
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	opts := s.startOpts("ext-slow-retrieve-heartbeat-" + uuid.NewString())
+	opts.WorkflowTaskTimeout = 10 * time.Second
+	run, err := s.client.ExecuteWorkflow(ctx, opts, "slow-retrieve", oversized(72))
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+
+	var completed int
+	history := s.client.GetWorkflowHistory(ctx, run.GetID(), run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for history.HasNext() {
+		event, err := history.Next()
+		s.NoError(err)
+		s.NotEqual(enumspb.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT, event.GetEventType())
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			completed++
+		}
+	}
+	s.GreaterOrEqual(completed, 2, "expected at least one heartbeat before the final completion")
 }
 
 func (s *ExternalStorageTestSuite) TestWorkerWithoutExternalStorageFails() {

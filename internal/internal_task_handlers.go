@@ -78,6 +78,10 @@ type (
 	workflowTask struct {
 		task            *workflowservice.PollWorkflowTaskQueueResponse
 		historyIterator HistoryIterator
+		// startTime and downloadMetrics are set by begin. They are unset for tasks handled outside
+		// a worker, such as by the replayer.
+		startTime       time.Time
+		downloadMetrics *workflowTaskStorageMetrics
 		// doneCh is created by workflowTaskProcessor.processWorkflowTask and closed
 		// when that workflow task processing returns. Local activity result and retry
 		// delivery wait on it to avoid blocking forever if nobody is receiving on
@@ -1004,7 +1008,12 @@ func (wth *workflowTaskHandlerImpl) ProcessWorkflowTask(
 
 processWorkflowLoop:
 	for {
-		startTime := time.Now()
+		// The server's timeout has been running since before payloads were downloaded, so the
+		// heartbeat deadline is measured from the start of the task.
+		startTime := workflowTask.startTime
+		if startTime.IsZero() {
+			startTime = time.Now()
+		}
 		response, err = workflowContext.ProcessWorkflowTask(workflowTask)
 		if err == nil && response == nil {
 		waitLocalActivityLoop:
