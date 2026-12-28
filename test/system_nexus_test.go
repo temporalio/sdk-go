@@ -571,7 +571,7 @@ func (ts *SystemNexusTestSuite) TestWorkflowSignalWithStartTracing() {
 		Tracer: provider.Tracer("system-nexus"),
 	})
 	ts.NoError(err)
-	c, err := ts.newDefaultClient(func(options *client.Options) {
+	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
 		options.Interceptors = []interceptor.ClientInterceptor{tracingInterceptor}
 	})
 	ts.NoError(err)

@@ -711,7 +711,7 @@ func (wc *workflowEnvironmentImpl) RequestCancelNexusOperation(seq int64) {
 	data := command.getData().(*scheduledNexusOperation)
 
 	// Make sure to unblock the futures.
-	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent {
+	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent || command.getState() == commandStateCanceledBeforeSent {
 		if data.startedCallback != nil {
 			data.startedCallback("", ErrCanceled)
 			data.startedCallback = nil
@@ -1378,8 +1378,8 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 	case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
 		// No Operation
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
-		weh.commandsHelper.handleActivityTaskScheduled(
-			event.GetActivityTaskScheduledEventAttributes().GetActivityId(), event.GetEventId())
+		attrs := event.GetActivityTaskScheduledEventAttributes()
+		weh.commandsHelper.handleActivityTaskScheduled(attrs.GetActivityId(), event.GetEventId(), attrs.GetActivityType().GetName())
 
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
 		// No Operation
@@ -1762,8 +1762,19 @@ func (weh *workflowExecutionEventHandlerImpl) handleMarkerRecorded(
 					_ = weh.dataConverter.FromPayloads(changeIDPayload, &changeID)
 					var version Version
 					_ = weh.dataConverter.FromPayloads(versionPayload, &version)
+					logicalEventID := eventID
+					if payload := attributes.GetDetails()[versionMarkerLogicalEventIDName]; payload != nil {
+						if decodeErr := converter.GetDefaultDataConverter().FromPayloads(payload, &logicalEventID); decodeErr != nil {
+							err = fmt.Errorf("decode command position for Version marker %q at event %d: %w", changeID, eventID, decodeErr)
+							break
+						}
+						if logicalEventID <= 0 {
+							err = fmt.Errorf("invalid command position %d for Version marker %q at event %d", logicalEventID, changeID, eventID)
+							break
+						}
+					}
 					weh.changeVersions[changeID] = version
-					weh.commandsHelper.handleVersionMarker(eventID, changeID, searchAttrUpdated)
+					weh.commandsHelper.handleVersionMarker(logicalEventID, changeID, searchAttrUpdated)
 				}
 			}
 		case localActivityMarkerName:

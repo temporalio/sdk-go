@@ -54,7 +54,15 @@ type payloadHTTPHandler struct {
 var _ http.Handler = (*payloadHTTPHandler)(nil)
 
 // NewPayloadHTTPHandler creates an [http.Handler] that serves /encode, /decode,
-// and /download routes for remote payload transformations.
+// and /download routes for remote payload transformations, such as those of the
+// Temporal Web UI and CLI.
+//
+// Don't serve the remote codec of a client or worker ([NewRemoteDataConverter],
+// or [NewRemotePayloadCodec] in its data converter) with this handler; use
+// [NewPayloadCodecHTTPHandler]. By default /decode retrieves the payloads that
+// external storage references point to, while the client or worker expects the
+// references back to retrieve them itself. With external storage configured,
+// /encode also stores payloads on the client's or worker's behalf.
 //
 // NOTE: Experimental
 func NewPayloadHTTPHandler(options PayloadHTTPHandlerOptions) (http.Handler, error) {

@@ -783,6 +783,27 @@ func TestTemporalHeaderInterceptor(t *testing.T) {
 		[]string{"workflow:test-workflow-id"},
 		metadata.ValueFromIncomingContext(srv.lastSignalWorkflowExecutionContext, "temporal-resource-id"),
 	)
+
+	for _, tc := range []struct {
+		name       string
+		workflowID string
+	}{
+		{name: "Unicode", workflowID: "order-Bestätigung"},
+		{name: "ASCII control character", workflowID: "order-\t1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.WorkflowService().SignalWorkflowExecution(t.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace:         "test-namespace",
+				WorkflowExecution: &common.WorkflowExecution{WorkflowId: tc.workflowID},
+				SignalName:        "signalname",
+			})
+			require.NoError(t, err)
+			md, ok := metadata.FromIncomingContext(srv.lastSignalWorkflowExecutionContext)
+			require.True(t, ok)
+			require.Equal(t, []string{"test-namespace"}, md.Get(temporalNamespaceHeaderKey))
+			require.Empty(t, md.Get("temporal-resource-id"))
+		})
+	}
 }
 
 func TestCredentialsMTLS(t *testing.T) {

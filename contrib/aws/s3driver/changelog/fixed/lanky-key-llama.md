@@ -1,0 +1,1 @@
+**Experimental**: Payloads whose S3 key would exceed 1,024 bytes are now stored under `v0/ns/{namespace}/d/sha256/{hash}`, or `v0/ep/{endpoint}/d/sha256/{hash}` for a Nexus operation, instead of failing to store.

@@ -184,11 +184,12 @@ type (
 		stackTrace string
 	}
 
-	// workflowPanicError contains information about panicked workflow.
+	// workflowPanicError contains information about panicked and deadlocked workflows.
 	// Used to distinguish go panic in the workflow code from a PanicError returned from a workflow function.
 	workflowPanicError struct {
 		value      any
 		stackTrace string
+		deadlock   bool // if true, this error was caused by a deadlock timeout (TMPRL1101)
 	}
 
 	// ContinueAsNewError contains information about how to continue the workflow as new.

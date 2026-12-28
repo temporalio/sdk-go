@@ -171,8 +171,7 @@ func (s *ExternalStorageTestSuite) SetupTest() {
 	s.taskQueueName = taskQueuePrefix + "-ext-" + s.T().Name()
 	s.driver = newMemDriver("test")
 	var err error
-	s.client, err = s.newDefaultClient(func(options *client.Options) {
-		options.WorkerHeartbeatInterval = -1
+	s.client, err = s.newIntegrationTestClient(func(options *client.Options) {
 		options.ExternalStorage = converter.ExternalStorage{
 			Drivers:              []converter.StorageDriver{s.driver},
 			PayloadSizeThreshold: extStoreThreshold,
@@ -185,8 +184,14 @@ func (s *ExternalStorageTestSuite) SetupTest() {
 }
 
 func (s *ExternalStorageTestSuite) TearDownTest() {
-	s.worker.Stop()
-	s.client.Close()
+	if s.worker != nil {
+		s.worker.Stop()
+		s.worker = nil
+	}
+	if s.client != nil {
+		s.client.Close()
+		s.client = nil
+	}
 }
 
 // oversized returns a string that exceeds extStoreThreshold by extra bytes.
@@ -391,6 +396,11 @@ func extStoreQueryAndUpdateWorkflow(ctx workflow.Context) error {
 }
 
 func (s *ExternalStorageTestSuite) TestUpdateAndQueryOverErrorLimit() {
+	s.worker = worker.New(s.client, s.taskQueueName, worker.Options{
+		WorkflowPanicPolicy: worker.FailWorkflow,
+		// JSON encoding the multi-MiB update result can exceed the default window on slow runners.
+		DeadlockDetectionTimeout: 10 * time.Second,
+	})
 	s.worker.RegisterWorkflow(extStoreQueryAndUpdateWorkflow)
 	s.NoError(s.worker.Start())
 
@@ -483,8 +493,7 @@ func (s *ExternalStorageTestSuite) TestDriverSelector() {
 
 	var err error
 	s.client.Close()
-	s.client, err = s.newDefaultClient(func(options *client.Options) {
-		options.WorkerHeartbeatInterval = -1
+	s.client, err = s.newIntegrationTestClient(func(options *client.Options) {
 		options.ExternalStorage = converter.ExternalStorage{
 			Drivers:              []converter.StorageDriver{d1, d2},
 			DriverSelector:       selector,

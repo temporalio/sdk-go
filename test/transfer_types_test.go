@@ -52,7 +52,7 @@ func intTestTransferActivityWorkflow(ctx workflow.Context, input intTestTransfer
 }
 
 func (ts *IntegrationTestSuite) newTransferTypesClientAndWorker(taskQueue string) (client.Client, worker.Worker) {
-	c, err := ts.newDefaultClient()
+	c, err := ts.newIntegrationTestClient()
 	ts.NoError(err)
 	return c, worker.New(c, taskQueue, worker.Options{})
 }

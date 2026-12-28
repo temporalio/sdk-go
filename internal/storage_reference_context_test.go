@@ -7,6 +7,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/proxy"
 	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -135,6 +136,37 @@ func TestWorkflowReferenceContexts_EventContexts(t *testing.T) {
 	require.Equal(t, workflowContext, contexts.eventContext(&historypb.HistoryEvent{
 		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
 	}))
+}
+
+func TestWorkflowReferenceContexts_CloseEventsOfNexusStartedRun(t *testing.T) {
+	started := func(propagated *nexuspb.PropagatedSerializationContext) *historypb.HistoryEvent {
+		return &historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+				WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+					PropagatedNexusSerializationContext: propagated,
+				},
+			},
+		}
+	}
+	nexusStarted := newTestReferenceContexts()
+	nexusStarted.eventContext(started(&nexuspb.PropagatedSerializationContext{
+		Endpoint: "endpoint", Service: "service", Operation: "operation",
+	}))
+	clientStarted := newTestReferenceContexts()
+	clientStarted.eventContext(started(nil))
+
+	for _, eventType := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+	} {
+		event := &historypb.HistoryEvent{EventType: eventType}
+		require.Equal(t, converter.NexusSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"},
+			nexusStarted.eventContext(event), eventType)
+		require.Equal(t, converter.WorkflowSerializationContext{Namespace: "ns", WorkflowID: "wf"},
+			clientStarted.eventContext(event), eventType)
+	}
 }
 
 func TestWorkflowTaskInboundVisitor_ActivityResultInLaterTask(t *testing.T) {

@@ -217,10 +217,22 @@ func temporalHeaderInterceptor() grpc.UnaryClientInterceptor {
 		extractOpts.Request, _ = req.(proto.Message)
 		extractOpts.ExistingMetadata, _ = metadata.FromOutgoingContext(ctx)
 		if extractOpts.Request != nil {
-			if headers, err := proxy.ExtractTemporalRequestHeaders(ctx, extractOpts); err != nil {
+			headers, err := proxy.ExtractTemporalRequestHeaders(ctx, extractOpts)
+			if err != nil {
 				return err
-			} else if len(headers) > 0 {
-				ctx = metadata.AppendToOutgoingContext(ctx, headers...)
+			}
+
+			// gRPC rejects non-printable ASCII in text metadata before sending the request.
+			validHeaders := headers[:0]
+			for i := 0; i < len(headers); i += 2 {
+				value := headers[i+1]
+				if strings.ContainsFunc(value, func(r rune) bool { return r < ' ' || r > '~' }) {
+					continue
+				}
+				validHeaders = append(validHeaders, headers[i], value)
+			}
+			if len(validHeaders) > 0 {
+				ctx = metadata.AppendToOutgoingContext(ctx, validHeaders...)
 			}
 		}
 		return invoker(ctx, method, req, reply, cc, opts...)

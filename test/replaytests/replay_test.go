@@ -217,15 +217,13 @@ func (s *replayTestSuite) TestReplayBadWorkflowHistoryFromFile() {
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflow(Workflow1)
 
-	// Test bad history that calls the no activities
+	// Test bad history with an activity ID that does not match the replayed command.
 	err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "bad-history.json")
-	require.Error(s.T(), err)
-	require.Contains(s.T(), err.Error(), "nondeterministic workflow definition")
+	require.ErrorContains(s.T(), err, `[TMPRL1100] activity ID mismatch at scheduled event 7: history recorded "0", workflow scheduled "7"`)
 
 	// Test bad history that calls the wrong activity
 	err = replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "bad-history-2.json")
-	require.Error(s.T(), err)
-	require.Contains(s.T(), err.Error(), "nondeterministic workflow: history event is ActivityTaskScheduled: (ActivityId:19, ActivityType:(Name:BAD ACTIVITY)")
+	require.ErrorContains(s.T(), err, `[TMPRL1100] activity type mismatch at scheduled event 19 (activity ID "19"): history recorded "BAD ACTIVITY", workflow scheduled "helloworldActivity"`)
 }
 
 func (s *replayTestSuite) TestReplayUnhandledTimerFiredWithCancel() {
@@ -672,6 +670,15 @@ func (s *replayTestSuite) TestCancelNexusOperation() {
 	replayer.RegisterWorkflow(CancelNexusOperationAfterCompleteWorkflow)
 	err = replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), "nexus-cancel-after-complete.json")
 	s.NoErrorf(err, "Encountered error replaying cancel after Nexus operation is completed")
+}
+
+func (s *replayTestSuite) TestCancelUnsentNexusThenTimerLegacyHistory() {
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(CancelUnsentNexusThenTimerWorkflow)
+	// The old SDK counted both unsent Nexus commands when assigning timer ID 7 at history event 5.
+	s.Require().NoError(replayer.ReplayWorkflowHistoryFromJSONFile(
+		ilog.NewDefaultLogger(), "nexus-cancel-before-sent-then-timer-legacy.json",
+	))
 }
 
 func (s *replayTestSuite) TestNexusSerializationContextReplayWithLegacyFallback() {

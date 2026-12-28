@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,9 @@ type HandlerContextKey struct{}
 // LongPollContextKey is the context key for a boolean stating whether the gRPC
 // call is a long poll.
 type LongPollContextKey struct{}
+
+// WorkerCommandContextKey marks RPCs made by the internal worker-command poller.
+type WorkerCommandContextKey struct{}
 
 // NewGRPCInterceptor creates a new gRPC unary interceptor to record metrics.
 func NewGRPCInterceptor(defaultHandler Handler, suffix string, disableRequestFailCodes bool) grpc.UnaryClientInterceptor {
@@ -53,8 +57,15 @@ func NewGRPCInterceptor(defaultHandler Handler, suffix string, disableRequestFai
 			namespace = nsReq.GetNamespace()
 		}
 
-		// Capture time, record start, run, and record end
-		tags := map[string]string{OperationTagName: operation, NamespaceTagName: namespace}
+		// Ordinary and worker-command RPCs share metric families. Tally's Prometheus
+		// reporter requires the same label keys within each family, so ordinary RPCs
+		// must also emit worker_commands=false.
+		workerCommand, _ := ctx.Value(WorkerCommandContextKey{}).(bool)
+		tags := map[string]string{
+			OperationTagName:      operation,
+			NamespaceTagName:      namespace,
+			WorkerCommandsTagName: strconv.FormatBool(workerCommand),
+		}
 		handler = handler.WithTags(tags)
 		start := time.Now()
 		recordRequestStart(handler, longPoll, suffix)

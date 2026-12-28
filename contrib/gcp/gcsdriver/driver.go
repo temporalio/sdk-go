@@ -212,10 +212,10 @@ func (d *gcsStorageDriver) Retrieve(
 				if !ok {
 					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
 				}
-				if actualHash := sha256Hex(data); actualHash != expectedHash {
+				if sha256Hex(data) != expectedHash {
 					return fmt.Errorf(
-						"integrity check failed [bucket=%s, object_name=%s]: expected hash %s, got %s",
-						bucket, name, expectedHash, actualHash,
+						"integrity check failed [bucket=%s, object_name=%s]: retrieved object does not match the hash in its claim",
+						bucket, name,
 					)
 				}
 
@@ -263,7 +263,8 @@ func objectName(target converter.StorageDriverTargetInfo, namespace, hexDigest s
 	if name := prefix + contextSegments + digestSegment; len(name) <= maxGCSObjectNameBytes {
 		return name
 	}
-	// Keep the namespace or endpoint scope for authorization policies.
+	// Keep the namespace or endpoint scope for authorization policies. A name
+	// that is still too long is left for GCS to reject.
 	return prefix + digestSegment
 }
 
