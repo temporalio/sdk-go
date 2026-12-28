@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
@@ -3155,6 +3156,353 @@ func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy() {
 	var actualResult string
 	s.NoError(env.GetWorkflowResult(&actualResult))
 	s.Equal("hello_world", actualResult)
+}
+
+//lint:ignore SA1019 child workflows have no conflict policy, so this is their only way to replace a running workflow
+const terminateIfRunning = enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING
+
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_RunningChildOfAnotherParent() {
+	const sharedChildID = "shared-child-id"
+	for _, tc := range []struct {
+		name          string
+		policy        enumspb.WorkflowIdReusePolicy
+		cron          string
+		wantReplaced  bool
+		wantCompleted []string
+	}{
+		{
+			name:          "AllowDuplicate",
+			policy:        enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			wantCompleted: []string{"first"},
+		},
+		{
+			name:          "TerminateIfRunning",
+			policy:        terminateIfRunning,
+			wantReplaced:  true,
+			wantCompleted: []string{"second"},
+		},
+		{
+			name:          "TerminateIfRunning stops cron",
+			policy:        terminateIfRunning,
+			cron:          "0 * * * *",
+			wantReplaced:  true,
+			wantCompleted: []string{"second"},
+		},
+	} {
+		s.Run(tc.name, func() {
+			var completed []string
+			childFn := func(ctx Context, name string) error {
+				if err := Sleep(ctx, time.Minute); err != nil {
+					return err
+				}
+				completed = append(completed, name)
+				return nil
+			}
+			parentFn := func(ctx Context, name, cron string) error {
+				ctx = WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+					WorkflowID:            sharedChildID,
+					ParentClosePolicy:     enumspb.PARENT_CLOSE_POLICY_ABANDON,
+					WorkflowIDReusePolicy: tc.policy,
+					CronSchedule:          cron,
+				})
+				return ExecuteChildWorkflow(ctx, childFn, name).GetChildWorkflowExecution().Get(ctx, nil)
+			}
+			var firstErr, secondErr error
+			rootFn := func(ctx Context) error {
+				firstErr = ExecuteChildWorkflow(ctx, parentFn, "first", tc.cron).Get(ctx, nil)
+				secondErr = ExecuteChildWorkflow(ctx, parentFn, "second", "").Get(ctx, nil)
+				return nil
+			}
+
+			env := s.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(childFn)
+			env.RegisterWorkflow(parentFn)
+			env.RegisterWorkflow(rootFn)
+			var childErrs []error
+			env.SetOnChildWorkflowCompletedListener(func(info *WorkflowInfo, _ converter.EncodedValue, err error) {
+				if info.WorkflowExecution.ID == sharedChildID {
+					childErrs = append(childErrs, err)
+				}
+			})
+			env.ExecuteWorkflow(rootFn)
+
+			s.True(env.IsWorkflowCompleted())
+			s.NoError(env.GetWorkflowError())
+			s.NoError(firstErr)
+			s.Equal(tc.wantCompleted, completed)
+			if !tc.wantReplaced {
+				s.ErrorContains(secondErr, "already started")
+				return
+			}
+			s.NoError(secondErr)
+			// The run loop may stop before reporting the completion of the last detached child.
+			s.NotEmpty(childErrs)
+			var terminatedErr *TerminatedError
+			s.ErrorAs(childErrs[0], &terminatedErr)
+			s.NoError(env.GetWorkflowErrorByID(sharedChildID))
+		})
+	}
+}
+
+// The SDK rejects a duplicate child of the same parent before the server can apply the reuse policy, see
+// https://github.com/temporalio/sdk-go/issues/1536. The test environment must not be more permissive.
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_SameParent() {
+	childFn := func(ctx Context) error { return Sleep(ctx, time.Minute) }
+	workflowFn := func(ctx Context) error {
+		ctx = WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+			WorkflowID:            "shared-child-id",
+			WorkflowIDReusePolicy: terminateIfRunning,
+		})
+		first := ExecuteChildWorkflow(ctx, childFn)
+		s.NoError(first.GetChildWorkflowExecution().Get(ctx, nil))
+		s.ErrorContains(ExecuteChildWorkflow(ctx, childFn).Get(ctx, nil), "already started")
+		return first.Get(ctx, nil)
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(childFn)
+	env.ExecuteWorkflow(workflowFn)
+	s.True(env.IsWorkflowCompleted())
+	s.NoError(env.GetWorkflowError())
+}
+
+// A child cannot take over the workflow ID of its own running ancestor.
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_Ancestor() {
+	const middleID = "middle-id"
+	options := ChildWorkflowOptions{
+		WorkflowID:            middleID,
+		WorkflowIDReusePolicy: terminateIfRunning,
+	}
+	noopFn := func(ctx Context) error { return nil }
+	leafFn := func(ctx Context) error {
+		return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, options), noopFn).Get(ctx, nil)
+	}
+	middleFn := func(ctx Context) error {
+		return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{WorkflowID: "leaf-id"}), leafFn).Get(ctx, nil)
+	}
+	rootFn := func(ctx Context) error {
+		return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, options), middleFn).Get(ctx, nil)
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.RegisterWorkflowWithOptions(noopFn, RegisterWorkflowOptions{Name: "noop"})
+	env.RegisterWorkflowWithOptions(leafFn, RegisterWorkflowOptions{Name: "leaf"})
+	env.RegisterWorkflowWithOptions(middleFn, RegisterWorkflowOptions{Name: "middle"})
+	env.ExecuteWorkflow(rootFn)
+	s.True(env.IsWorkflowCompleted())
+	s.ErrorContains(env.GetWorkflowError(), "already started")
+}
+
+// A workflow ID stays taken while its workflow waits to start, retry, or run again on its cron schedule.
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_NotExecuting() {
+	const sharedChildID = "shared-child-id"
+	for _, tc := range []struct {
+		name          string
+		cron          string
+		mockDelay     time.Duration
+		concurrent    bool
+		wantCompleted []string
+	}{
+		{name: "between cron runs", cron: "0 * * * *", wantCompleted: []string{"first", "second"}},
+		{name: "delayed mock", mockDelay: time.Hour, wantCompleted: []string{"second"}},
+		{name: "concurrent start", concurrent: true},
+	} {
+		s.Run(tc.name, func() {
+			var completed []string
+			childFn := func(ctx Context, name string) error {
+				if err := Sleep(ctx, time.Minute); err != nil {
+					return err
+				}
+				completed = append(completed, name)
+				return nil
+			}
+			parentFn := func(ctx Context, name, cron string) error {
+				return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+					WorkflowID:            sharedChildID,
+					ParentClosePolicy:     enumspb.PARENT_CLOSE_POLICY_ABANDON,
+					WorkflowIDReusePolicy: terminateIfRunning,
+					CronSchedule:          cron,
+				}), childFn, name).GetChildWorkflowExecution().Get(ctx, nil)
+			}
+			var firstErr, secondErr error
+			rootFn := func(ctx Context) error {
+				first := ExecuteChildWorkflow(ctx, parentFn, "first", tc.cron)
+				if !tc.concurrent {
+					if err := Sleep(ctx, 10*time.Minute); err != nil {
+						return err
+					}
+				}
+				secondErr = ExecuteChildWorkflow(ctx, parentFn, "second", "").Get(ctx, nil)
+				firstErr = first.Get(ctx, nil)
+				return nil
+			}
+
+			env := s.NewTestWorkflowEnvironment()
+			env.SetStartTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			env.RegisterWorkflowWithOptions(childFn, RegisterWorkflowOptions{Name: "child"})
+			env.RegisterWorkflowWithOptions(parentFn, RegisterWorkflowOptions{Name: "parent"})
+			if tc.mockDelay > 0 {
+				env.OnWorkflow("child", mock.Anything, "first").After(tc.mockDelay).Return(childFn)
+				env.OnWorkflow("child", mock.Anything, "second").Return(childFn)
+			}
+			env.ExecuteWorkflow(rootFn)
+
+			s.True(env.IsWorkflowCompleted())
+			s.NoError(env.GetWorkflowError())
+			s.NoError(firstErr)
+			s.NoError(secondErr)
+			if tc.concurrent {
+				// Either parent may start its child first, but only the later child survives.
+				s.Len(completed, 1)
+				return
+			}
+			s.Equal(tc.wantCompleted, completed)
+		})
+	}
+}
+
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_FirstParentWaiting() {
+	childFn := func(ctx Context, d time.Duration) error { return Sleep(ctx, d) }
+	parentFn := func(ctx Context, d time.Duration) error {
+		return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+			WorkflowID:            "shared-child-id",
+			WorkflowIDReusePolicy: terminateIfRunning,
+		}), childFn, d).Get(ctx, nil)
+	}
+	var firstErr, secondErr error
+	rootFn := func(ctx Context) error {
+		first := ExecuteChildWorkflow(ctx, parentFn, time.Hour)
+		if err := Sleep(ctx, time.Minute); err != nil {
+			return err
+		}
+		secondErr = ExecuteChildWorkflow(ctx, parentFn, time.Minute).Get(ctx, nil)
+		firstErr = first.Get(ctx, nil)
+		return nil
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.RegisterWorkflowWithOptions(childFn, RegisterWorkflowOptions{Name: "child"})
+	env.RegisterWorkflowWithOptions(parentFn, RegisterWorkflowOptions{Name: "parent"})
+	env.ExecuteWorkflow(rootFn)
+	s.True(env.IsWorkflowCompleted())
+	s.NoError(env.GetWorkflowError())
+	var terminatedErr *TerminatedError
+	s.ErrorAs(firstErr, &terminatedErr)
+	s.NoError(secondErr)
+}
+
+// opaqueFailureConverter loses the type of every error, as a custom failure converter may do.
+type opaqueFailureConverter struct{ converter.FailureConverter }
+
+func (c opaqueFailureConverter) FailureToError(failure *failurepb.Failure) error {
+	return errors.New(failure.GetMessage())
+}
+
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_CustomFailureConverter() {
+	var completed []string
+	childFn := func(ctx Context, name string, d time.Duration) error {
+		if err := Sleep(ctx, d); err != nil {
+			return err
+		}
+		completed = append(completed, name)
+		return nil
+	}
+	parentFn := func(ctx Context, name, cron string, d time.Duration) error {
+		child := ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+			WorkflowID:            "shared-child-id",
+			ParentClosePolicy:     enumspb.PARENT_CLOSE_POLICY_ABANDON,
+			WorkflowIDReusePolicy: terminateIfRunning,
+			CronSchedule:          cron,
+		}), childFn, name, d)
+		if cron != "" {
+			return child.GetChildWorkflowExecution().Get(ctx, nil)
+		}
+		return child.Get(ctx, nil)
+	}
+	rootFn := func(ctx Context) error {
+		if err := ExecuteChildWorkflow(ctx, parentFn, "first", "0 * * * *", time.Minute).Get(ctx, nil); err != nil {
+			return err
+		}
+		// The second child outlasts the first child's next cron run, which must not happen.
+		return ExecuteChildWorkflow(ctx, parentFn, "second", "", 3*time.Hour).Get(ctx, nil)
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.SetStartTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.SetFailureConverter(opaqueFailureConverter{GetDefaultFailureConverter()})
+	env.RegisterWorkflowWithOptions(childFn, RegisterWorkflowOptions{Name: "child"})
+	env.RegisterWorkflowWithOptions(parentFn, RegisterWorkflowOptions{Name: "parent"})
+	env.ExecuteWorkflow(rootFn)
+	s.True(env.IsWorkflowCompleted())
+	s.NoError(env.GetWorkflowError())
+	s.Equal([]string{"second"}, completed)
+}
+
+// Terminating a workflow that waits for its next run must not stop the mock clock from skipping time.
+func (s *WorkflowTestSuiteUnitTest) Test_ParentClosePolicyTerminate_ChildBetweenCronRuns() {
+	runs := 0
+	cronFn := func(ctx Context) error { runs++; return nil }
+	parentFn := func(ctx Context) error {
+		child := ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+			ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
+			CronSchedule:      "0 * * * *",
+		}), cronFn)
+		if err := child.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+			return err
+		}
+		return Sleep(ctx, 10*time.Minute)
+	}
+	rootFn := func(ctx Context) error {
+		if err := ExecuteChildWorkflow(ctx, parentFn).Get(ctx, nil); err != nil {
+			return err
+		}
+		return Sleep(ctx, 24*time.Hour)
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.SetStartTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	env.RegisterWorkflowWithOptions(cronFn, RegisterWorkflowOptions{Name: "cron"})
+	env.RegisterWorkflowWithOptions(parentFn, RegisterWorkflowOptions{Name: "parent"})
+	env.ExecuteWorkflow(rootFn)
+	s.True(env.IsWorkflowCompleted())
+	s.NoError(env.GetWorkflowError())
+	s.Equal(1, runs)
+}
+
+func (s *WorkflowTestSuiteUnitTest) Test_WorkflowIDReusePolicy_TerminateIfRunning_ContinuedAsNewAncestor() {
+	options := ChildWorkflowOptions{WorkflowID: "middle-id", WorkflowIDReusePolicy: terminateIfRunning}
+	var leafErr error
+	leafFn := func(ctx Context) error {
+		if err := Sleep(ctx, time.Minute); err != nil {
+			return err
+		}
+		leafErr = ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, options), "middle", false).Get(ctx, nil)
+		return nil
+	}
+	middleFn := func(ctx Context, first bool) error {
+		if !first {
+			return Sleep(ctx, time.Hour)
+		}
+		leaf := ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{
+			WorkflowID:        "leaf-id",
+			ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_TERMINATE,
+		}), leafFn)
+		if err := leaf.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+			return err
+		}
+		return NewContinueAsNewError(ctx, "middle", false)
+	}
+	rootFn := func(ctx Context) error {
+		return ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, options), "middle", true).Get(ctx, nil)
+	}
+
+	env := s.NewTestWorkflowEnvironment()
+	env.RegisterWorkflowWithOptions(leafFn, RegisterWorkflowOptions{Name: "leaf"})
+	env.RegisterWorkflowWithOptions(middleFn, RegisterWorkflowOptions{Name: "middle"})
+	env.ExecuteWorkflow(rootFn)
+	s.True(env.IsWorkflowCompleted())
+	s.NoError(env.GetWorkflowError())
+	s.ErrorContains(leafErr, "already started")
 }
 
 func (s *WorkflowTestSuiteUnitTest) Test_Channel() {
