@@ -35,7 +35,7 @@ func payloadSizeErrorForTest() error {
 // can match in retry policies.
 func TestPayloadSizeErrorFailureType(t *testing.T) {
 	failure := GetDefaultFailureConverter().ErrorToFailure(payloadSizeErrorForTest())
-	require.Equal(t, "payloadSizeError", failure.GetApplicationFailureInfo().GetType())
+	require.Equal(t, "PayloadsTooLarge", failure.GetApplicationFailureInfo().GetType())
 }
 
 func TestActivityFailureForPayloadLimit(t *testing.T) {
@@ -101,7 +101,7 @@ func TestWorkflowTaskCompletionOverPayloadErrorLimitFailsTask(t *testing.T) {
 	service.EXPECT().RespondWorkflowTaskFailed(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *workflowservice.RespondWorkflowTaskFailedRequest, _ ...grpc.CallOption) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
 			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE, req.GetCause())
-			require.Equal(t, "payloadSizeError", req.GetFailure().GetApplicationFailureInfo().GetType())
+			require.Equal(t, "PayloadsTooLarge", req.GetFailure().GetApplicationFailureInfo().GetType())
 			return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
 		})
 	processor := newPayloadSizeTestProcessor(t, service, 1000)

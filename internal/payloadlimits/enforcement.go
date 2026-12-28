@@ -12,30 +12,30 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// payloadSizeError is how a worker sees a request rejected for exceeding the payload error limits.
+// PayloadsTooLarge is how a worker sees a request rejected for exceeding the payload error limits.
 // Its type name becomes the type of the task failure that replaces the request, so it is kept stable.
-type payloadSizeError struct {
+type PayloadsTooLarge struct {
 	violation *Violation
 }
 
-func (e payloadSizeError) Error() string {
+func (e PayloadsTooLarge) Error() string {
 	return e.violation.Error()
 }
 
 // NewError returns the error a request rejected for violation v fails with.
 func NewError(v *Violation) error {
-	return payloadSizeError{violation: v}
+	return PayloadsTooLarge{violation: v}
 }
 
 // IsError reports whether err is a request rejected for exceeding the payload error limits.
 func IsError(err error) bool {
-	return errors.As(err, new(payloadSizeError))
+	return errors.As(err, new(PayloadsTooLarge))
 }
 
 // LogTags returns the log tags describing err when it is a request rejected for exceeding the
 // payload error limits.
 func LogTags(err error) []any {
-	var e payloadSizeError
+	var e PayloadsTooLarge
 	if !errors.As(err, &e) {
 		return nil
 	}
@@ -47,7 +47,7 @@ func LogTags(err error) []any {
 func ValidateErrors(req proto.Message, limits Limits) error {
 	var violation *Violation
 	if err := Validate(req, Limits{BlobError: limits.BlobError, MemoError: limits.MemoError}, nil); errors.As(err, &violation) {
-		return payloadSizeError{violation: violation}
+		return PayloadsTooLarge{violation: violation}
 	}
 	return nil
 }
@@ -95,7 +95,7 @@ func (c *conn) Invoke(ctx context.Context, method string, args, reply any, opts 
 		}
 		var violation *Violation
 		if err := Validate(msg, limits, c.logger); errors.As(err, &violation) {
-			return payloadSizeError{violation: violation}
+			return PayloadsTooLarge{violation: violation}
 		}
 	}
 	return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)

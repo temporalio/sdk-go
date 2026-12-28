@@ -62,7 +62,7 @@ func TestConnRejectsRequestOverErrorLimit(t *testing.T) {
 
 	_, err := service.RespondActivityTaskCompleted(t.Context(), &workflowservice.RespondActivityTaskCompletedRequest{Result: payloads(10_000)})
 
-	var sizeErr payloadSizeError
+	var sizeErr PayloadsTooLarge
 	require.ErrorAs(t, err, &sizeErr)
 	require.True(t, IsError(err))
 	require.Equal(t, "result", sizeErr.violation.Path)
