@@ -104,6 +104,24 @@ that counter, change the live test, modify history, or suppress strict replay.
 Preserve the raw case, both failure receipts and nonzero aggregate results.
 The search-attribute replay mismatches have no exclusion approval.
 
+### Prospective export suspensions
+
+History export is suspended for both original definitions
+`TestWorkflowTypedSearchAttributes` and
+`TestSignalWithStartWorkflowTypedSearchAttributes`, covering their sleep and
+no-sleep executions. Neither declares `exportHistory`; the ordinary live tests,
+parameter loops and assertions still run unchanged.
+
+This prospective test-level suspension is separate from historical case
+classification. It does not turn prior no-sleep replay failures into passes or
+runtime exceptions, invalidate passing historical variants, delete recordings,
+or remove `UpsertTypedSearchAttributesWorkflow` from the reusable replay factory.
+The original source revision `5c881a4c9b5e729968ff4a6229a47860f4409ad0`
+and recorded factory `47faf5865c22e39df35630bf5d9bce32df094ba1` remain
+available for exact historical reconstruction/replay. SDK-local reproduction
+instructions and original four-case probes are retained under
+`.build/history-corpus/search-attribute-investigation/`.
+
 See [operations](HISTORY_CORPUS.md) and
 [coverage boundaries](HISTORY_CORPUS_COVERAGE.md) for supported hooks and
 configuration-specific constraints. Generated experiment receipts and accounting

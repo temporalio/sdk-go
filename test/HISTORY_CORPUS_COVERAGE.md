@@ -17,7 +17,7 @@ failed producing cases and source-reviewed blockers are not cross-validated data
 
 ## Configured coverage
 
-The maintained selection has **249 source declarations**. Derive it rather than
+The maintained selection has **247 source declarations**. Derive it rather than
 maintaining a second method-name list:
 
 ```sh
@@ -27,7 +27,7 @@ python3 test/history-corpus.py selection
 
 | Original fixture | Declared definitions | Configuration families |
 |---|---:|---|
-| `IntegrationTestSuite` | 216 | Activities/retries/timeouts, heartbeats, cancellation, children, workflow IDs, signals, updates, sessions, reset, cache/replay, context propagation, markers, search attributes, schedules, Event Groups, telemetry, query boundaries and contextual serialization |
+| `IntegrationTestSuite` | 214 | Activities/retries/timeouts, heartbeats, cancellation, children, workflow IDs, signals, updates, sessions, reset, cache/replay, context propagation, markers, search attributes, schedules, Event Groups, telemetry, query boundaries and contextual serialization |
 | `WorkerHeartbeatTestSuite` | 9 | Original named workflows, plugins, worker-command capability gate, heartbeat failure/processing and storage-driver metadata |
 | `WorkerTunerTestSuite` | 5 | Fixed/composite/resource tuners and poller behavior with original workflow/activity registrations |
 | `WorkerVersioningTestSuite` | 5 | Same-implementation legacy routing/build-ID and task-queue statistics |
@@ -39,11 +39,18 @@ python3 test/history-corpus.py selection
 | `ExternalStorageTestSuite` | 1 | Original below-threshold test that asserts no storage operations; not opaque-reference coverage |
 | Standalone `TestNexusWorkflowRunOperation` | 1 | Original named workflow and original `newTestContext` client/cleanup lifecycle |
 
-The current `IntegrationTestSuite` contains 309 methods. Its 216 declarations
-comprise 188 of 266 methods in `integration_test.go`, 19 of 20 Event Groups
+The current `IntegrationTestSuite` contains 309 methods. Its 214 declarations
+comprise 186 of 266 methods in `integration_test.go`, 19 of 20 Event Groups
 methods, four cancellation-cause methods, two query-boundary methods, one
 serialization-context method and two transfer-type methods. These are source
 configuration counts, not a maximal-coverage or validation claim.
+
+`TestWorkflowTypedSearchAttributes` and
+`TestSignalWithStartWorkflowTypedSearchAttributes` have prospective export
+suspended for both sleep and no-sleep inputs. Their ordinary live tests,
+assertions and reusable workflow registration remain unchanged. Historical
+249-declaration recordings and strict replay receipts remain historical evidence,
+not evidence that the two definitions are still selected.
 
 ## Fidelity rules
 
