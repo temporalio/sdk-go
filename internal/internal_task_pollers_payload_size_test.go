@@ -115,7 +115,7 @@ func TestWorkflowTaskCompletionOverPayloadErrorLimitFailsTask(t *testing.T) {
 		&WorkflowInfo{},
 	)
 
-	require.NoError(t, err)
+	require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 	require.Nil(t, response)
 }
 

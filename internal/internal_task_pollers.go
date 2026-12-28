@@ -635,6 +635,10 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		return nil
 	}
 
+	// heartbeatFailure is set when a heartbeat fails the task and has already reported it. The heartbeat
+	// callback returns no error then, so that the failure isn't reported twice, and this makes sure the
+	// run is still evicted.
+	var heartbeatFailure error
 	for {
 		startTime := time.Now()
 		task.doneCh = doneCh
@@ -653,6 +657,10 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 					startTime,
 					downloadPayloadMetrics,
 					wfctx.workflowInfo)
+				if errors.As(err, new(*reportedWorkflowTaskFailure)) {
+					heartbeatFailure = err
+					return nil, nil
+				}
 				if err != nil {
 					return nil, err
 				}
@@ -662,6 +670,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 				task := wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
 				if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 					wtp.handleInboundVisitorError(task.task, err)
+					heartbeatFailure = err
 					return nil, nil
 				}
 				task.doneCh = doneCh
@@ -671,6 +680,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			},
 		)
 		if taskCompletion == nil && taskErr == nil {
+			taskErr = heartbeatFailure
 			return nil
 		}
 		if _, ok := taskErr.(workflowTaskHeartbeatError); ok {
@@ -686,6 +696,9 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		if err != nil {
 			// If we get an error responding to the workflow task we need to evict the execution from the cache.
 			taskErr = err
+			if errors.As(err, new(*reportedWorkflowTaskFailure)) {
+				return nil
+			}
 			return err
 		}
 
@@ -699,12 +712,22 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
-		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
-			wtp.handleInboundVisitorError(task.task, err)
+		if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
+			wtp.handleInboundVisitorError(task.task, taskErr)
 			return nil
 		}
 	}
 }
+
+// reportedWorkflowTaskFailure is returned when a workflow task's completion could not be sent and the
+// task was failed in its place. The run must be evicted, since its state is ahead of its history, but
+// the failure must not be reported again.
+type reportedWorkflowTaskFailure struct {
+	cause error
+}
+
+func (e *reportedWorkflowTaskFailure) Error() string { return e.cause.Error() }
+func (e *reportedWorkflowTaskFailure) Unwrap() error { return e.cause }
 
 func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 	taskCompletion *workflowTaskCompletion,
@@ -729,6 +752,10 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
+
+	// Only a completion leaves the run ahead of its history when it isn't sent; a query answer doesn't.
+	_, isCompletion := taskCompletion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	var replacedErr error
 
 	uploadPayloadMetrics := &workflowTaskStorageMetrics{}
 	ctx := extstore.WithStorageOperationCallback(context.Background(), uploadPayloadMetrics)
@@ -770,6 +797,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		wtp.logger.Warn("Workflow task postprocess error: "+taskErr.Error(), keyvals...)
 		emitFailMetric = true
 		failureReason = workflowTaskFailureReason(taskErr)
+		replacedErr = taskErr
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	} else if wtp.payloadErrorLimits != nil {
 		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
@@ -802,6 +830,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 					tagError, taskErr)
 				emitFailMetric = true
 				failureReason = metrics.FailureReasonRequestTooLarge
+				replacedErr = taskErr
 				taskCompletion = &workflowTaskCompletion{
 					rawRequest: wtp.errorToFailWorkflowTaskWithCause(
 						task.TaskToken,
@@ -862,6 +891,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		}, payloadlimits.LogTags(err)...)...)
 		emitFailMetric = true
 		failureReason = metrics.FailureReasonPayloadsTooLarge
+		replacedErr = err
 		response, err = wtp.sendTaskCompletedRequest(wtp.taskFailureCompletion(task, err), task)
 	}
 
@@ -884,6 +914,9 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		incrementWorkflowTaskFailureCounter(metricsHandler, failureReason)
 	}
 
+	if err == nil && isCompletion && replacedErr != nil {
+		err = &reportedWorkflowTaskFailure{cause: replacedErr}
+	}
 	return
 }
 

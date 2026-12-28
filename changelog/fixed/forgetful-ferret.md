@@ -1,0 +1,1 @@
+Workers now evict a workflow from the cache when they fail its task because the completion is too large or a payload can't be stored in or retrieved from external storage. Previously, the workflow stayed cached with state that was ahead of its history.
