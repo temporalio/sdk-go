@@ -2049,7 +2049,7 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 	result, err := atp.taskHandler.Execute(atp.taskQueueName, activityTask.task)
 	request := result.response
 
-	// err is returned in case of internal failure, such as unable to propagate context or context timeout.
+	// err is returned in case of internal failure, such as context timeout.
 	if err != nil {
 		activityMetricsHandler.
 			WithTags(metrics.ActivityTaskFailedTags(metrics.FailureReasonActivityError)).

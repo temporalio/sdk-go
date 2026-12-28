@@ -2587,8 +2587,22 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 		failureConverter, ath.client.rpcTimeout)
 	ctx, err := WithActivityTask(canCtx, t, taskQueue, invoker, ath.logger, metricsHandler,
 		ath.dataConverter, ath.workerStopCh, ath.contextPropagators, ath.registry.interceptors, ath.client)
+	// Report setup errors to the server so the activity can be retried right away. Without a response
+	// the attempt stays open until it times out.
+	setupFailure := func(err error) activityTaskResult {
+		ath.logger.Error("Activity setup error.",
+			tagWorkflowID, t.WorkflowExecution.GetWorkflowId(),
+			tagRunID, t.WorkflowExecution.GetRunId(),
+			tagActivityType, t.ActivityType.GetName(),
+			tagAttempt, t.Attempt,
+			tagError, err,
+		)
+		return activityTaskResult{response: convertActivityResultToRespondRequest(ath.identity, t.TaskToken, nil, err,
+			dataConverter, failureConverter, ath.namespace, false, ath.versionStamp, ath.deployment, ath.workerDeploymentOptions,
+			t.WorkflowExecution.GetWorkflowId(), t.ActivityId)}
+	}
 	if err != nil {
-		return activityTaskResult{}, err
+		return setupFailure(err), nil
 	}
 
 	// We must capture the context here because it is changed later to one that is
@@ -2635,7 +2649,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	headerCodec := bindHeaderCodec(headerCodecFromDataConverter(ath.dataConverter), activityContext)
 	ctx, err = contextWithHeaderPropagated(ctx, t.Header, ath.contextPropagators, headerCodec)
 	if err != nil {
-		return activityTaskResult{}, err
+		return setupFailure(err), nil
 	}
 
 	info := getActivityEnv(ctx)
