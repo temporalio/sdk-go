@@ -38,21 +38,18 @@ func counterWorkflow(ctx workflow.Context) (int, error) {
 	updateHandler := func(
 		ctx workflow.Context,
 		amount int,
-		sleepDuration time.Duration,
-		waitForSignal string,
+		waitForRelease bool,
 	) (updateAddOutput, error) {
 		counter += amount
 		newCounterVal := counter
-		if waitForSignal != "" {
-			workflow.GetSignalChannel(ctx, waitForSignal).Receive(ctx, nil)
-		} else if sleepDuration != 0 {
-			_ = workflow.Sleep(ctx, sleepDuration)
+		if waitForRelease {
+			workflow.GetSignalChannel(ctx, releaseUpdateSignal).Receive(ctx, nil)
 		}
 		return updateAddOutput{Count: newCounterVal}, nil
 	}
 
 	// used for testing invalid updates
-	updateValidator := func(ctx workflow.Context, amount int, sleepDuration time.Duration, waitForSignal string) error {
+	updateValidator := func(ctx workflow.Context, amount int, _ bool) error {
 		if amount%5 != 0 {
 			return invalidIncrementError
 		}

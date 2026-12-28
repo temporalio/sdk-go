@@ -19,6 +19,7 @@ import (
 	"github.com/robfig/cron"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -27,6 +28,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	sdk "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -39,12 +41,11 @@ import (
 )
 
 const (
-	defaultTestNamespace        = "default-test-namespace"
-	defaultTestTaskQueue        = "default-test-taskqueue"
-	defaultTestWorkflowID       = "default-test-workflow-id"
-	defaultTestRunID            = "default-test-run-id"
-	defaultTestWorkflowTypeName = "default-test-workflow-type-name"
-	workflowTypeNotSpecified    = "workflow-type-not-specified"
+	defaultTestNamespace     = "default-test-namespace"
+	defaultTestTaskQueue     = "default-test-taskqueue"
+	defaultTestWorkflowID    = "default-test-workflow-id"
+	defaultTestRunID         = "default-test-run-id"
+	workflowTypeNotSpecified = "workflow-type-not-specified"
 
 	// These are copied from service implementation
 	reservedTaskQueuePrefix = "/__temporal_sys/"
@@ -242,6 +243,8 @@ type (
 		// same way the real worker does (only update when the value changed).
 		mutableSideEffect map[string]*commonpb.Payloads
 
+		cancellationRequested bool
+		cancellationReason    string
 		workflowCancelHandler func()
 		signalHandler         func(name string, input *commonpb.Payloads, header *commonpb.Header) error
 		queryHandler          func(string, *commonpb.Payloads, *commonpb.Header) (*commonpb.Payloads, error)
@@ -842,7 +845,9 @@ func (env *testWorkflowEnvironmentImpl) getWorkflowDefinition(wt WorkflowType) (
 	}
 	var dynamic bool
 	if d, ok := wf.(string); ok && d == "dynamic" {
+		env.registry.Lock()
 		wf = env.registry.dynamicWorkflow
+		env.registry.Unlock()
 		dynamic = true
 	}
 	// A dynamic workflow may itself be a WorkflowDefinitionFactory (e.g. the
@@ -1291,6 +1296,11 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelTimer(timerID TimerID) {
 	}, true)
 }
 
+func (env *testWorkflowEnvironmentImpl) roundTripFailure(err error) (converted error) {
+	defer recoverCodecWorkflowTaskFailure(&converted)
+	return env.failureConverter.FailureToError(env.failureConverter.ErrorToFailure(err))
+}
+
 func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err error) {
 	if env.isWorkflowCompleted {
 		env.logger.Debug("Workflow already completed.")
@@ -1308,13 +1318,14 @@ func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err 
 		var workflowPanicErr *workflowPanicError
 		var workflowExecutionAlreadyStartedErr *serviceerror.WorkflowExecutionAlreadyStarted
 		var childWorkflowExecutionAlreadyStartedErr *ChildWorkflowExecutionAlreadyStartedError
-		if errors.As(err, &canceledErr) || errors.As(err, &continueAsNewErr) || errors.As(err, &timeoutErr) || errors.As(err, &workflowExecutionAlreadyStartedErr) || errors.As(err, &childWorkflowExecutionAlreadyStartedErr) {
+		if codecErr, ok := codecWorkflowTaskFailureFrom(err); ok {
+			env.testError = codecErr
+		} else if errors.As(err, &canceledErr) || errors.As(err, &continueAsNewErr) || errors.As(err, &timeoutErr) || errors.As(err, &workflowExecutionAlreadyStartedErr) || errors.As(err, &childWorkflowExecutionAlreadyStartedErr) {
 			env.testError = err
 		} else if errors.As(err, &workflowPanicErr) {
 			env.testError = newPanicError(workflowPanicErr.value, workflowPanicErr.stackTrace)
 		} else {
-			failure := env.failureConverter.ErrorToFailure(err)
-			env.testError = env.failureConverter.FailureToError(failure)
+			env.testError = env.roundTripFailure(err)
 		}
 
 		if !env.isChildWorkflow() {
@@ -2568,15 +2579,18 @@ func (m *mockWrapper) executeMock(ctx any, input *commonpb.Payloads, mockRet moc
 func (env *testWorkflowEnvironmentImpl) newTestActivityTaskHandler(taskQueue string, dataConverter converter.DataConverter) ActivityTaskHandler {
 	setWorkerOptionsDefaults(&env.workerOptions)
 	params := workerExecutionParameters{
-		TaskQueue:          taskQueue,
-		Identity:           env.identity,
-		MetricsHandler:     env.metricsHandler,
-		Logger:             env.logger,
-		BackgroundContext:  env.workerOptions.BackgroundActivityContext,
-		FailureConverter:   env.failureConverter,
-		DataConverter:      dataConverter,
-		WorkerStopChannel:  env.workerStopChannel,
-		ContextPropagators: env.contextPropagators,
+		TaskQueue:               taskQueue,
+		Identity:                env.identity,
+		MetricsHandler:          env.metricsHandler,
+		Logger:                  env.logger,
+		BackgroundContext:       env.workerOptions.BackgroundActivityContext,
+		activityResponseContext: env.workerOptions.BackgroundActivityContext,
+		FailureConverter:        env.failureConverter,
+		DataConverter:           dataConverter,
+		WorkerStopChannel:       env.workerStopChannel,
+		ContextPropagators:      env.contextPropagators,
+		// Simulated activity responses don't need a real build ID. Avoid hashing the executable on the workflow goroutine.
+		WorkerBuildID: "test-activity-worker",
 	}
 	ensureRequiredParams(&params)
 	if params.BackgroundContext == nil {
@@ -2680,6 +2694,7 @@ func (env *testWorkflowEnvironmentImpl) newTimer(
 func (env *testWorkflowEnvironmentImpl) NewTimer(
 	d time.Duration,
 	options TimerOptions,
+	_ []*sdk.EventGroupMarker,
 	callback ResultHandler,
 ) *TimerID {
 	return env.newTimer(d, options, callback, true)
@@ -2744,6 +2759,10 @@ func (env *testWorkflowEnvironmentImpl) RegisterNexusService(s *nexus.Service) {
 	env.registry.RegisterNexusService(s)
 }
 
+func (env *testWorkflowEnvironmentImpl) GetCancellationReason() string {
+	return env.cancellationReason
+}
+
 func (env *testWorkflowEnvironmentImpl) RegisterCancelHandler(handler func()) {
 	env.workflowCancelHandler = handler
 }
@@ -2766,18 +2785,22 @@ func (env *testWorkflowEnvironmentImpl) RegisterQueryHandler(
 	env.queryHandler = handler
 }
 
-func (env *testWorkflowEnvironmentImpl) RequestCancelChildWorkflow(_, workflowID string) {
+func (env *testWorkflowEnvironmentImpl) RequestCancelChildWorkflow(_, workflowID, reason string) {
 	if childHandle, ok := env.runningWorkflows[workflowID]; ok && !childHandle.handled {
 		// current workflow is a parent workflow, and we are canceling a child workflow
 		childEnv := childHandle.env
-		childEnv.cancelWorkflow(func(result *commonpb.Payloads, err error) {})
+		childEnv.cancelWorkflowByIDWithReason(workflowID, "", reason, func(result *commonpb.Payloads, err error) {})
 		return
 	}
 }
 
-func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace, workflowID, runID string, callback ResultHandler) {
+func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace, workflowID, runID, reason string, _ []*sdk.EventGroupMarker, callback ResultHandler) {
 	if env.workflowInfo.WorkflowExecution.ID == workflowID {
 		cancelFunc := func() {
+			if !env.cancellationRequested {
+				env.cancellationRequested = true
+				env.cancellationReason = reason
+			}
 			env.workflowCancelHandler()
 
 			if env.isChildWorkflow() && env.onChildWorkflowCanceledListener != nil {
@@ -2808,7 +2831,7 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace,
 		env.postCallback(func() {
 			callback(nil, nil)
 		}, true)
-		childEnv.cancelWorkflow(callback)
+		childEnv.cancelWorkflowByIDWithReason(workflowID, runID, reason, callback)
 		return
 	}
 
@@ -2818,9 +2841,21 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace,
 	env.runningCount++
 	go func() {
 		args := []any{namespace, workflowID, runID}
+		mockFn := any(mockFnRequestCancelExternalWorkflow)
+		// Preserve existing three-argument expectations and callback signatures.
+		for _, call := range env.workflowMock.ExpectedCalls {
+			if call.Method == mockMethodForRequestCancelExternalWorkflow && len(call.Arguments) == 4 {
+				options := CancelExternalWorkflowOptions{Reason: reason}
+				if _, differences := call.Arguments.Diff(append(args, options)); differences == 0 {
+					args = append(args, options)
+					mockFn = mockFnRequestCancelExternalWorkflowWithOptions
+					break
+				}
+			}
+		}
 		// below call will panic if mock is not properly setup.
 		mockRet := env.workflowMock.MethodCalled(mockMethodForRequestCancelExternalWorkflow, args...)
-		m := &mockWrapper{name: mockMethodForRequestCancelExternalWorkflow, fn: mockFnRequestCancelExternalWorkflow}
+		m := &mockWrapper{name: mockMethodForRequestCancelExternalWorkflow, fn: mockFn}
 		var err error
 		if mockFn := m.getMockFn(mockRet); mockFn != nil {
 			_, err = executeFunctionWithContext(context.TODO(), mockFn, args)
@@ -2845,9 +2880,11 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	runID string,
 	signalName string,
 	input *commonpb.Payloads,
-	arg any,
+	argType reflect.Type,
+	argConverter converter.DataConverter,
 	header *commonpb.Header,
 	childWorkflowOnly bool,
+	_ []*sdk.EventGroupMarker,
 	callback ResultHandler,
 ) {
 	// check if target workflow is a known workflow
@@ -2876,9 +2913,10 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	// target workflow is not child workflow, we need the mock. The mock needs to be called in a separate goroutinue
 	// so it can block and wait on the requested delay time (if configured). If we run it in main thread, and the mock
 	// configured to delay, it will block the main loop which stops the world.
+	sent := decodeSignalArg(argConverter, input, argType, signalName)
 	env.runningCount++
 	go func() {
-		args := []any{namespace, workflowID, runID, signalName, arg}
+		args := []any{namespace, workflowID, runID, signalName, sent}
 		// below call will panic if mock is not properly setup.
 		mockRet := env.workflowMock.MethodCalled(mockMethodForSignalExternalWorkflow, args...)
 		m := &mockWrapper{name: mockMethodForSignalExternalWorkflow, fn: mockFnSignalExternalWorkflow}
@@ -2893,6 +2931,24 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 			env.runningCount--
 		}, true)
 	}()
+}
+
+// decodeSignalArg returns the signal argument decoded from a copy of its
+// payload with dc, the converter that encoded it, so the mock sees the data as
+// it was sent and shares no memory with the workflow. It returns nil when
+// argType is nil. It panics when the payload does not decode, as activity
+// mocks do, so the workflow fails and the mock is not called.
+func decodeSignalArg(dc converter.DataConverter, input *commonpb.Payloads, argType reflect.Type, signalName string) any {
+	if argType == nil {
+		return nil
+	}
+	// The byte slice converter puts the caller's slice in the payload as is.
+	input = proto.Clone(input).(*commonpb.Payloads)
+	valuePtr := reflect.New(argType)
+	if err := decodeArg(dc, input, valuePtr.Interface()); err != nil {
+		panic(fmt.Sprintf("Decode error: %v in signal %q with arg of type %v", err, signalName, argType))
+	}
+	return valuePtr.Elem().Interface()
 }
 
 func (env *testWorkflowEnvironmentImpl) ExecuteChildWorkflow(params ExecuteWorkflowParams, callback ResultHandler, startedHandler func(r WorkflowExecution, e error)) {
@@ -2978,6 +3034,7 @@ func (env *testWorkflowEnvironmentImpl) ExecuteNexusOperation(
 		env.NewTimer(
 			params.options.ScheduleToCloseTimeout,
 			TimerOptions{},
+			nil,
 			func(result *commonpb.Payloads, err error) {
 				timeoutErr := failureConverter.FailureToError(nexusOperationFailure(
 					params,
@@ -3008,6 +3065,7 @@ func (env *testWorkflowEnvironmentImpl) ExecuteNexusOperation(
 		env.NewTimer(
 			params.options.ScheduleToStartTimeout,
 			TimerOptions{},
+			nil,
 			func(result *commonpb.Payloads, err error) {
 				env.postCallback(func() {
 					// Only timeout if operation hasn't started yet
@@ -3318,7 +3376,7 @@ func (env *testWorkflowEnvironmentImpl) makeUniqueNexusOperationToken(
 	return fmt.Sprintf("%s_%s_%s", service, operation, token)
 }
 
-func (env *testWorkflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, error), callback ResultHandler, _ string) {
+func (env *testWorkflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, error), callback ResultHandler, _ string, _ []*sdk.EventGroupMarker) {
 	mockMethod := mockMethodForSideEffect
 	if _, ok := env.expectedWorkflowMockCalls[mockMethod]; !ok {
 		callback(f())
@@ -3349,16 +3407,16 @@ func (env *testWorkflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads,
 	callback(encoded, nil)
 }
 
-func (env *testWorkflowEnvironmentImpl) GetVersion(changeID string, minSupported, maxSupported Version) (retVersion Version) {
+func (env *testWorkflowEnvironmentImpl) GetVersion(changeID string, minSupported, maxSupported Version, _ []*sdk.EventGroupMarker) (retVersion Version) {
 	if mockVersion, ok := env.getMockedVersion(changeID, changeID, minSupported, maxSupported); ok {
 		// GetVersion for changeID is mocked
-		_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, mockVersion, env.changeVersions))
+		_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, mockVersion, env.changeVersions), nil)
 		env.changeVersions[changeID] = mockVersion
 		return mockVersion
 	}
 	if mockVersion, ok := env.getMockedVersion(mock.Anything, changeID, minSupported, maxSupported); ok {
 		// GetVersion is mocked with any changeID.
-		_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, mockVersion, env.changeVersions))
+		_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, mockVersion, env.changeVersions), nil)
 		env.changeVersions[changeID] = mockVersion
 		return mockVersion
 	}
@@ -3377,7 +3435,7 @@ func (env *testWorkflowEnvironmentImpl) GetVersion(changeID string, minSupported
 			MaxSupported: maxSupported,
 		},
 	)
-	_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, version, env.changeVersions))
+	_ = env.UpsertSearchAttributes(createSearchAttributesForChangeVersion(changeID, version, env.changeVersions), nil)
 	env.changeVersions[changeID] = version
 	return version
 }
@@ -3421,7 +3479,7 @@ func getMockMethodForGetVersion(changeID string) string {
 	return fmt.Sprintf("%v_%v", mockMethodForGetVersion, changeID)
 }
 
-func (env *testWorkflowEnvironmentImpl) UpsertSearchAttributes(attributes map[string]any) error {
+func (env *testWorkflowEnvironmentImpl) UpsertSearchAttributes(attributes map[string]any, _ []*sdk.EventGroupMarker) error {
 	attr, err := validateAndSerializeSearchAttributes(attributes)
 
 	env.workflowInfo.SearchAttributes = mergeSearchAttributes(env.workflowInfo.SearchAttributes, attr)
@@ -3451,7 +3509,7 @@ func validateAndSerializeTypedSearchAttributes(searchAttributes map[SearchAttrib
 	return rawSearchAttributes, nil
 }
 
-func (env *testWorkflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes SearchAttributes) error {
+func (env *testWorkflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes SearchAttributes, _ []*sdk.EventGroupMarker) error {
 	// Don't immediately return the error from validateAndSerializeTypedSearchAttributes, as we may need to call the mock
 	rawSearchAttributes, err := validateAndSerializeTypedSearchAttributes(attributes.untypedValue)
 
@@ -3469,7 +3527,7 @@ func (env *testWorkflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes S
 	return err
 }
 
-func (env *testWorkflowEnvironmentImpl) UpsertMemo(memoMap map[string]any) error {
+func (env *testWorkflowEnvironmentImpl) UpsertMemo(memoMap map[string]any, _ []*sdk.EventGroupMarker) error {
 	memo, err := validateAndSerializeMemo(memoMap, env.dataConverter, env.TryUse(SDKFlagMemoUserDCEncode))
 
 	env.workflowInfo.Memo = mergeMemo(env.workflowInfo.Memo, memo)
@@ -3486,7 +3544,7 @@ func (env *testWorkflowEnvironmentImpl) UpsertMemo(memoMap map[string]any) error
 	return err
 }
 
-func (env *testWorkflowEnvironmentImpl) MutableSideEffect(id string, f func() any, equals func(a, b any) bool, _ string) converter.EncodedValue {
+func (env *testWorkflowEnvironmentImpl) MutableSideEffect(id string, f func() any, equals func(a, b any) bool, _ string, _ []*sdk.EventGroupMarker) converter.EncodedValue {
 	mockMethod := mockMethodForMutableSideEffect
 	if _, ok := env.expectedWorkflowMockCalls[mockMethod]; !ok {
 		// Mirror the real worker's semantics: only record a new value when the
@@ -3570,12 +3628,18 @@ func (env *testWorkflowEnvironmentImpl) cancelWorkflow(callback ResultHandler) {
 }
 
 func (env *testWorkflowEnvironmentImpl) cancelWorkflowByID(workflowID string, runID string, callback ResultHandler) {
+	env.cancelWorkflowByIDWithReason(workflowID, runID, "", callback)
+}
+
+func (env *testWorkflowEnvironmentImpl) cancelWorkflowByIDWithReason(workflowID, runID, reason string, callback ResultHandler) {
 	env.postCallback(func() {
 		// RequestCancelWorkflow needs to be run in main thread
 		env.RequestCancelExternalWorkflow(
 			env.workflowInfo.Namespace,
 			workflowID,
 			runID,
+			reason,
+			nil,
 			callback,
 		)
 	}, true)
@@ -3827,6 +3891,10 @@ func mockFnRequestCancelExternalWorkflow(string, string, string) error {
 	return nil
 }
 
+func mockFnRequestCancelExternalWorkflowWithOptions(string, string, string, CancelExternalWorkflowOptions) error {
+	return nil
+}
+
 // function signature for mock GetVersion
 func mockFnGetVersion(string, Version, Version) Version {
 	return DefaultVersion
@@ -3962,6 +4030,7 @@ func (h *testNexusOperationHandle) startedCallback(token string, e error) {
 		h.env.NewTimer(
 			h.params.options.StartToCloseTimeout,
 			TimerOptions{},
+			nil,
 			func(result *commonpb.Payloads, err error) {
 				h.env.postCallback(func() {
 					// Only timeout if operation hasn't completed yet
@@ -4048,7 +4117,7 @@ func newTestNexusHandler(
 			return nil, fmt.Errorf("failed to register nexus service '%v': %w", service, err)
 		}
 	}
-	reg.Use(nexusMiddleware(env.registry.interceptors))
+	reg.Use(nexusMiddleware(env.registry.interceptors, nexusServices))
 	handler, err := reg.NewHandler()
 	if err != nil {
 		return nil, fmt.Errorf("failed to create nexus handler: %w", err)
@@ -4076,16 +4145,24 @@ func (r *testNexusHandler) StartOperation(
 	}
 
 	opRef := r.env.nexusOperationRefs[service][operation]
-	op := s.Operation(operation)
 	if opRef == nil {
-		if op == nil {
+		if s.Operation(operation) == nil {
 			panic(fmt.Sprintf(
 				"nexus service %q operation %q not registered and not mocked",
 				service,
 				operation,
 			))
 		}
-		opRef = op.(testNexusOperationReference)
+		// opRef == nil means the operation is not mocked.
+		// However, if s.Operation(operation) != nil, then we can assume that
+		// there is a handler that can handle this operation -- most likely a dynamic
+		// handler registered to the service.
+		//
+		// Since the dynamic handler consumes the entire input value, we do not need to
+		// decode the input, we should just passthrough the operation and input as-is.
+		dataConverter := cmp.Or(r.opHandle.params.dataConverter, r.env.dataConverter)
+		r.notifyStarted(service, operation, r.opHandle.params.input, dataConverter)
+		return r.handler.StartOperation(ctx, service, operation, input, options)
 	}
 
 	inputPtr := reflect.New(opRef.InputType())
@@ -4095,13 +4172,19 @@ func (r *testNexusHandler) StartOperation(
 	}
 
 	// rebuild the input as *nexus.LazyValue
-	payload, err := r.env.dataConverter.ToPayload(inputPtr.Elem().Interface())
+	var dataConverter converter.DataConverter
+	if r.opHandle.params.client.Endpoint() == systemNexusEndpoint {
+		dataConverter = converter.NewCompositeDataConverter(converter.NewProtoPayloadConverter())
+	} else {
+		dataConverter = r.env.dataConverter
+	}
+	payload, err := dataConverter.ToPayload(inputPtr.Elem().Interface())
 	if err != nil {
 		// this should not be possible
 		panic("mock of ExecuteNexusOperation failed to convert input to payload")
 	}
 	serializer := &payloadSerializer{
-		converter: r.env.dataConverter,
+		converter: dataConverter,
 		payload:   payload,
 	}
 	input = nexus.NewLazyValue(
@@ -4111,21 +4194,7 @@ func (r *testNexusHandler) StartOperation(
 		},
 	)
 
-	if r.env.onNexusOperationStartedListener != nil {
-		waitCh := make(chan struct{})
-		r.env.postCallback(func() {
-			r.env.onNexusOperationStartedListener(
-				service,
-				operation,
-				newEncodedValue(
-					&commonpb.Payloads{Payloads: []*commonpb.Payload{payload}},
-					r.env.GetDataConverter(),
-				),
-			)
-			close(waitCh)
-		}, false)
-		<-waitCh // wait until listener returns
-	}
+	r.notifyStarted(service, operation, payload, dataConverter)
 
 	m := &mockWrapper{
 		env:           r.env,
@@ -4188,6 +4257,26 @@ func (r *testNexusHandler) StartOperation(
 	}
 
 	return r.handler.StartOperation(ctx, service, operation, input, options)
+}
+
+// Run the test's operation-started listener and wait for it to finish.
+// Shared by mocked operations and operations dispatched to the Nexus registry.
+func (r *testNexusHandler) notifyStarted(service, operation string, payload *commonpb.Payload, dataConverter converter.DataConverter) {
+	if r.env.onNexusOperationStartedListener != nil {
+		waitCh := make(chan struct{})
+		r.env.postCallback(func() {
+			r.env.onNexusOperationStartedListener(
+				service,
+				operation,
+				newEncodedValue(
+					&commonpb.Payloads{Payloads: []*commonpb.Payload{payload}},
+					dataConverter,
+				),
+			)
+			close(waitCh)
+		}, false)
+		<-waitCh // wait until listener returns
+	}
 }
 
 func (r *testNexusHandler) CancelOperation(

@@ -158,3 +158,56 @@ func (d *deploymentClientTestSuite) TestIteratorError() {
 	d.Nil(event)
 	d.NotNil(err)
 }
+
+func (d *deploymentClientTestSuite) TestIteratorEmptyPages() {
+	request1 := getListDeploymentsRequest()
+	response1 := &workflowservice.ListDeploymentsResponse{
+		Deployments:   nil,
+		NextPageToken: []byte{1},
+	}
+	request2 := getListDeploymentsRequest()
+	request2.NextPageToken = response1.NextPageToken
+	response2 := &workflowservice.ListDeploymentsResponse{
+		Deployments: []*deploymentpb.DeploymentListInfo{
+			{
+				Deployment: &deploymentpb.Deployment{SeriesName: "s1", BuildId: "b1"},
+				IsCurrent:  false,
+			},
+		},
+		NextPageToken: []byte{2},
+	}
+	request3 := getListDeploymentsRequest()
+	request3.NextPageToken = response2.NextPageToken
+	response3 := &workflowservice.ListDeploymentsResponse{
+		Deployments:   nil,
+		NextPageToken: []byte{3},
+	}
+	request4 := getListDeploymentsRequest()
+	request4.NextPageToken = response3.NextPageToken
+	response4 := &workflowservice.ListDeploymentsResponse{
+		Deployments: []*deploymentpb.DeploymentListInfo{
+			{
+				Deployment: &deploymentpb.Deployment{SeriesName: "s2", BuildId: "b2"},
+				IsCurrent:  false,
+			},
+		},
+		NextPageToken: nil,
+	}
+
+	d.service.EXPECT().ListDeployments(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)
+	d.service.EXPECT().ListDeployments(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)
+	d.service.EXPECT().ListDeployments(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)
+	d.service.EXPECT().ListDeployments(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)
+
+	var entries []*DeploymentListEntry
+	iter, err := d.client.DeploymentClient().List(context.Background(), DeploymentListOptions{})
+	d.NoError(err)
+	for iter.HasNext() {
+		entry, err := iter.Next()
+		d.NoError(err)
+		entries = append(entries, entry)
+	}
+	d.Equal(2, len(entries))
+	d.Equal("s1", entries[0].Deployment.SeriesName)
+	d.Equal("s2", entries[1].Deployment.SeriesName)
+}

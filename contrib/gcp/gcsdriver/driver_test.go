@@ -175,7 +175,7 @@ func TestStore_SinglePayload(t *testing.T) {
 	data, _ := proto.Marshal(p)
 	h := sha256.Sum256(data)
 	expectedDigest := hex.EncodeToString(h[:])
-	assert.Equal(t, "v0/d/sha256/"+expectedDigest, claims[0].ClaimData["object_name"])
+	assert.Equal(t, "v0/ns/null/d/sha256/"+expectedDigest, claims[0].ClaimData["object_name"])
 	assert.Equal(t, expectedDigest, claims[0].ClaimData["hash_value"])
 }
 
@@ -384,7 +384,8 @@ func TestRetrieve_HashVerificationFailure(t *testing.T) {
 	}
 
 	_, err = d.Retrieve(retrieveCtx(), claims)
-	assert.ErrorContains(t, err, "integrity check failed [bucket=test-bucket, object_name=")
+	require.ErrorContains(t, err, "integrity check failed [bucket=test-bucket, object_name=")
+	assert.NotContains(t, err.Error(), sha256Hex([]byte("corrupted")))
 }
 
 func TestRetrieve_UnsupportedHashAlgorithm(t *testing.T) {
@@ -507,7 +508,56 @@ func TestRetrieve_ClaimMissingHashValue(t *testing.T) {
 // --- Object name generation tests ---
 
 func TestObjectName_NoTarget(t *testing.T) {
-	assert.Equal(t, "v0/d/sha256/abc123", objectName(nil, "abc123"))
+	assert.Equal(t, "v0/ns/null/d/sha256/abc123", objectName(nil, "", "abc123"))
+}
+
+func TestObjectName_NoTargetWithNamespace(t *testing.T) {
+	assert.Equal(t, "v0/ns/my%2Fns/d/sha256/abc123", objectName(nil, "my/ns", "abc123"))
+}
+
+func TestObjectName_NexusInfo(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Endpoint: "my/endpoint", Service: "my-service", Operation: "my-op"}
+	assert.Equal(t,
+		"v0/ep/my%2Fendpoint/sv/my-service/op/my-op/d/sha256/abc123",
+		objectName(target, "ambient-ns", "abc123"),
+	)
+}
+
+func TestObjectName_NexusInfo_EmptyFields(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Endpoint: "my-endpoint"}
+	assert.Equal(t, "v0/ep/my-endpoint/sv/null/op/null/d/sha256/abc123", objectName(target, "ambient-ns", "abc123"))
+}
+
+func TestObjectName_NexusInfoWithoutEndpointUsesAmbientNamespace(t *testing.T) {
+	target := converter.StorageDriverNexusInfo{Service: "my-service", Operation: "my-op"}
+	assert.Equal(t, "v0/ns/my%2Fns/d/sha256/abc123", objectName(target, "my/ns", "abc123"))
+}
+
+func TestObjectName_TargetNamespaceOverridesAmbient(t *testing.T) {
+	workflowTarget := converter.StorageDriverWorkflowInfo{
+		Namespace:    "target-ns",
+		WorkflowType: "MyWorkflow",
+		WorkflowID:   "wf-123",
+		RunID:        "run-456",
+	}
+	assert.Equal(t,
+		"v0/ns/target-ns/wt/MyWorkflow/wi/wf-123/ri/run-456/d/sha256/abc123",
+		objectName(workflowTarget, "ambient-ns", "abc123"),
+	)
+	activityTarget := converter.StorageDriverActivityInfo{
+		Namespace:    "target-ns",
+		ActivityType: "MyActivity",
+		ActivityID:   "act-789",
+		RunID:        "run-abc",
+	}
+	assert.Equal(t,
+		"v0/ns/target-ns/at/MyActivity/ai/act-789/ri/run-abc/d/sha256/abc123",
+		objectName(activityTarget, "ambient-ns", "abc123"),
+	)
+	assert.Equal(t,
+		"v0/ns/null/wt/null/wi/null/ri/null/d/sha256/abc123",
+		objectName(converter.StorageDriverWorkflowInfo{}, "ambient-ns", "abc123"),
+	)
 }
 
 func TestObjectName_WorkflowInfo(t *testing.T) {
@@ -519,7 +569,7 @@ func TestObjectName_WorkflowInfo(t *testing.T) {
 	}
 	assert.Equal(t,
 		"v0/ns/default/wt/MyWorkflow/wi/wf-123/ri/run-456/d/sha256/abc123",
-		objectName(target, "abc123"),
+		objectName(target, "", "abc123"),
 	)
 }
 
@@ -532,7 +582,7 @@ func TestObjectName_ActivityInfo(t *testing.T) {
 	}
 	assert.Equal(t,
 		"v0/ns/default/at/MyActivity/ai/act-789/ri/run-abc/d/sha256/abc123",
-		objectName(target, "abc123"),
+		objectName(target, "", "abc123"),
 	)
 }
 
@@ -544,7 +594,7 @@ func TestObjectName_WorkflowInfo_EmptyFields(t *testing.T) {
 	}
 	assert.Equal(t,
 		"v0/ns/my-ns/wt/null/wi/null/ri/null/d/sha256/abc123",
-		objectName(target, "abc123"),
+		objectName(target, "", "abc123"),
 	)
 }
 
@@ -555,7 +605,7 @@ func TestObjectName_ActivityInfo_EmptyFields(t *testing.T) {
 	}
 	assert.Equal(t,
 		"v0/ns/my-ns/at/null/ai/null/ri/null/d/sha256/abc123",
-		objectName(target, "abc123"),
+		objectName(target, "", "abc123"),
 	)
 }
 
@@ -567,7 +617,7 @@ func TestObjectName_WorkflowInfo_SpecialChars(t *testing.T) {
 		WorkflowID:   "wf id+1",
 		RunID:        "run=abc",
 	}
-	name := objectName(target, "abc123")
+	name := objectName(target, "", "abc123")
 	assert.Equal(t,
 		"v0/ns/my namespace/wt/my%2Fworkflow/wi/wf id+1/ri/run=abc/d/sha256/abc123",
 		name,
@@ -584,8 +634,49 @@ func TestObjectName_LongNameFallback(t *testing.T) {
 		WorkflowID:   longID,
 		RunID:        longID,
 	}
-	name := objectName(target, "abc123")
+	name := objectName(target, "", "abc123")
 	assert.Equal(t, "v0/ns/"+longID+"/d/sha256/abc123", name)
+	assert.Equal(t, name, objectName(target, "ambient-ns", "abc123"))
+
+	activityTarget := converter.StorageDriverActivityInfo{
+		Namespace:    longID,
+		ActivityType: longID,
+		ActivityID:   longID,
+		RunID:        longID,
+	}
+	assert.Equal(t, name, objectName(activityTarget, "ambient-ns", "abc123"))
+}
+
+func TestObjectName_NexusInfoLongNameFallback(t *testing.T) {
+	longName := strings.Repeat("x", 600)
+	target := converter.StorageDriverNexusInfo{Endpoint: "my-endpoint", Service: longName, Operation: longName}
+	assert.Equal(t, "v0/ep/my-endpoint/d/sha256/abc123", objectName(target, "ambient-ns", "abc123"))
+}
+
+func TestObjectName_NameAtLimitIsKept(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	prefix := "v0/ns/my-ns/wt/MyWorkflow/wi/"
+	suffix := "/ri/run-456/d/sha256/" + digest
+	target := converter.StorageDriverWorkflowInfo{
+		Namespace:    "my-ns",
+		WorkflowType: "MyWorkflow",
+		WorkflowID:   strings.Repeat("x", maxGCSObjectNameBytes-len(prefix)-len(suffix)),
+		RunID:        "run-456",
+	}
+	name := objectName(target, "", digest)
+	assert.Equal(t, prefix+target.WorkflowID+suffix, name)
+	assert.Len(t, name, maxGCSObjectNameBytes)
+
+	target.WorkflowID += "x"
+	assert.Equal(t, "v0/ns/my-ns/d/sha256/"+digest, objectName(target, "", digest))
+}
+
+func TestObjectName_LongNamespaceIsKept(t *testing.T) {
+	// The fallback keeps the namespace even when it alone is over the limit.
+	longNamespace := strings.Repeat("x", maxGCSObjectNameBytes)
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectName(nil, longNamespace, "abc123"))
+	target := converter.StorageDriverWorkflowInfo{Namespace: longNamespace, WorkflowType: "MyWorkflow"}
+	assert.Equal(t, "v0/ns/"+longNamespace+"/d/sha256/abc123", objectName(target, "", "abc123"))
 }
 
 func TestEncodeObjectNameSegment_Empty(t *testing.T) {

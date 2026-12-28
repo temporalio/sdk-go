@@ -18,7 +18,7 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	"go.temporal.io/api/sdk/v1"
+	sdk "go.temporal.io/api/sdk/v1"
 
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
@@ -42,7 +42,7 @@ type (
 	syncWorkflowDefinition struct {
 		workflow   workflow
 		dispatcher dispatcher
-		cancel     CancelFunc
+		cancel     CancelCauseFunc
 		rootCtx    Context
 	}
 
@@ -166,8 +166,9 @@ type (
 		selectorSequence int // used to name channels
 		coroutines       []*coroutineState
 		executing        bool       // currently running ExecuteUntilAllBlocked. Used to avoid recursive calls to it.
-		mutex            sync.Mutex // used to synchronize executing
+		mutex            sync.Mutex // protects these fields: executing, closed, deadlocked, readOnly
 		closed           bool
+		deadlocked       bool // registration is sealed, but Close still needs to clean up
 		interceptor      WorkflowOutboundInterceptor
 		logger           log.Logger
 		deadlockDetector *deadlockDetector
@@ -196,6 +197,7 @@ type (
 		OnConflictOptions        *OnConflictOptions
 		DataConverter            converter.DataConverter
 		RootDataConverter        converter.DataConverter
+		headerCodec              converter.PayloadCodec
 		RetryPolicy              *commonpb.RetryPolicy
 		Priority                 *commonpb.Priority
 		CronSchedule             string
@@ -206,6 +208,7 @@ type (
 		ParentClosePolicy        enumspb.ParentClosePolicy
 		StaticSummary            string
 		StaticDetails            string
+		eventGroups              []EventGroup
 		signalChannels           map[string]Channel
 		requestedSignalChannels  map[string]*requestedSignalChannel
 		queryHandlers            map[string]*queryHandler
@@ -231,6 +234,7 @@ type (
 		attempt              int32                      // used by test framework to support child workflow retry
 		scheduledTime        time.Time                  // used by test framework to support child workflow retry
 		lastCompletionResult *commonpb.Payloads         // used by test framework to support cron
+		EventGroupMarkers    []*sdk.EventGroupMarker
 	}
 
 	// decodeFutureImpl
@@ -490,6 +494,19 @@ func (f *childWorkflowFutureImpl) SignalChildWorkflow(ctx Context, signalName st
 	return i.SignalChildWorkflow(ctx, childExec.ID, signalName, data)
 }
 
+func (f *childWorkflowFutureImpl) SignalChildWorkflowWithOptions(ctx Context, signalName string, data any, options SignalChildWorkflowOptions) Future {
+	assertNotInReadOnlyState(ctx)
+	var childExec WorkflowExecution
+	if err := f.GetChildWorkflowExecution().Get(ctx, &childExec); err != nil {
+		return f.GetChildWorkflowExecution()
+	}
+
+	i := getWorkflowOutboundInterceptor(ctx)
+	// Put header on context before executing
+	ctx = workflowContextWithNewHeader(ctx)
+	return i.SignalChildWorkflowWithOptions(ctx, childExec.ID, signalName, data, options)
+}
+
 func (f *nexusOperationFutureImpl) GetNexusOperationExecution() Future {
 	return f.executionFuture
 }
@@ -512,6 +529,7 @@ func newWorkflowContext(
 	ctx = WithTaskQueue(ctx, info.TaskQueueName)
 	ctx = WithDataConverter(ctx, env.GetDataConverter())
 	getWorkflowEnvOptions(ctx).RootDataConverter = rootDataConverterFromEnvironment(env)
+	getWorkflowEnvOptions(ctx).headerCodec = headerCodecFromDataConverter(getWorkflowEnvOptions(ctx).RootDataConverter)
 	ctx = withContextPropagators(ctx, env.GetContextPropagators())
 	getActivityOptions(ctx).OriginalTaskQueueName = info.TaskQueueName
 
@@ -565,14 +583,16 @@ func (d *syncWorkflowDefinition) Execute(env WorkflowEnvironment, header *common
 		panic(err)
 	}
 
-	d.rootCtx, d.cancel = WithCancel(rootCtx)
+	d.rootCtx, d.cancel = WithCancelCause(rootCtx)
 	d.dispatcher = dispatcher
 	envInterceptor.dispatcher = dispatcher
 
 	GetWorkflowEnvironment(d.rootCtx).RegisterCancelHandler(func() {
-		// It is ok to call this method multiple times.
-		// it doesn't do anything new, the context remains canceled.
-		d.cancel()
+		cause := ErrCanceled
+		if reason := env.GetCancellationReason(); reason != "" {
+			cause = NewCanceledErrorWithOptions(CanceledErrorOptions{Message: reason})
+		}
+		d.cancel(cause)
 	})
 
 	GetWorkflowEnvironment(d.rootCtx).RegisterSignalHandler(
@@ -1155,7 +1175,7 @@ func (s *coroutineState) unblocked() {
 	s.keptBlocked = false
 }
 
-func (s *coroutineState) call(timeout time.Duration) {
+func (s *coroutineState) call(timeout time.Duration) error {
 	s.unblock <- func(status string, stackDepth int) bool {
 		return false // unblock
 	}
@@ -1174,7 +1194,14 @@ func (s *coroutineState) call(timeout time.Duration) {
 
 	select {
 	case <-s.aboutToBlock:
+		return s.panicError
 	case <-deadlockTicker.reached():
+		// The timed-out goroutine could still be executing, so we set dispatcher.deadlocked.
+		// Workflow goroutines must obtain the mutex and check deadlocked != true before
+		// touching dispatcher's coroutines or else we have a data race.
+		s.dispatcher.mutex.Lock()
+		s.dispatcher.deadlocked = true
+		s.dispatcher.mutex.Unlock()
 		// Use workflowPanicError since this used to call panic(msg)
 		st, err := getCoroStackTrace(s, "running", 0)
 		if err != nil {
@@ -1183,7 +1210,7 @@ func (s *coroutineState) call(timeout time.Duration) {
 		msg := fmt.Sprintf("[TMPRL1101] Potential deadlock detected: "+
 			"workflow goroutine %q didn't yield for over %s", s.name, timeout)
 		s.closed.Store(true)
-		s.panicError = newWorkflowPanicError(msg, st)
+		return &workflowPanicError{value: msg, stackTrace: st, deadlock: true}
 	}
 }
 
@@ -1247,6 +1274,11 @@ func (s *coroutineState) run(ctx Context, f func(ctx Context)) {
 }
 
 func (d *dispatcherImpl) NewCoroutine(ctx Context, name string, highPriority bool, f func(ctx Context)) Context {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.deadlocked {
+		return ctx
+	}
 	if name == "" {
 		name = fmt.Sprintf("%v", d.sequence+1)
 	}
@@ -1310,7 +1342,7 @@ func (d *dispatcherImpl) ExecuteUntilAllBlocked(deadlockDetectionTimeout time.Du
 			if !c.closed.Load() {
 				// TODO: Support handling of panic in a coroutine by dispatcher.
 				// TODO: Dump all outstanding coroutines if one of them panics
-				c.call(deadlockDetectionTimeout)
+				err = c.call(deadlockDetectionTimeout)
 			}
 			// c.call() can close the context so check again
 			if c.closed.Load() {
@@ -1318,8 +1350,8 @@ func (d *dispatcherImpl) ExecuteUntilAllBlocked(deadlockDetectionTimeout time.Du
 				d.coroutines = append(d.coroutines[:i],
 					d.coroutines[i+1:]...)
 				i--
-				if c.panicError != nil {
-					return c.panicError
+				if err != nil {
+					return err
 				}
 				allBlocked = false
 
@@ -1639,16 +1671,43 @@ func GetDataConverterFromWorkflowContext(ctx Context) converter.DataConverter {
 	return WithWorkflowContext(ctx, dataConverter)
 }
 
-// withRootDataConverterSerializationContext applies sc to the worker-configured
-// data converter, before any other serialization context, and only then binds it
-// to the workflow context. Binding first would hand sc to a converter that is no
-// longer serialization context aware, silently dropping it.
+// withRootDataConverterSerializationContext applies sc to the effective root
+// data converter and then binds it to the workflow context.
 func withRootDataConverterSerializationContext(ctx Context, sc converter.SerializationContext) converter.DataConverter {
 	options := getWorkflowEnvOptions(ctx)
-	if options == nil || options.RootDataConverter == nil {
-		return converter.WithDataConverterSerializationContext(GetDataConverterFromWorkflowContext(ctx), sc)
+	var dc converter.DataConverter
+
+	if options != nil && options.RootDataConverter != nil {
+		dc = options.RootDataConverter
+	} else if options != nil && options.DataConverter != nil {
+		dc = options.DataConverter
+	} else {
+		dc = converter.GetDefaultDataConverter()
 	}
-	return WithWorkflowContext(ctx, converter.WithDataConverterSerializationContext(options.RootDataConverter, sc))
+
+	if sc != nil {
+		dc = converter.WithDataConverterSerializationContext(dc, sc)
+	}
+	return WithWorkflowContext(ctx, dc)
+}
+
+func withRootFailureConverterSerializationContext(ctx Context, sc converter.SerializationContext) converter.FailureConverter {
+	env := GetWorkflowEnvironment(ctx)
+	fc := rootFailureConverterFromEnvironment(env)
+	if sc != nil {
+		fc = converter.WithFailureConverterSerializationContext(fc, sc)
+	}
+	return fc
+}
+
+// resultDataConverter returns the data converter for the workflow's result, which is forwarded to
+// the Nexus caller when the workflow was started by a Nexus handler. See serializationContextFor.
+func resultDataConverter(ctx Context) converter.DataConverter {
+	propagated := GetWorkflowEnvironment(ctx).WorkflowInfo().propagatedNexusSerializationContext
+	if propagated == nil {
+		return GetDataConverterFromWorkflowContext(ctx)
+	}
+	return withRootDataConverterSerializationContext(ctx, nexusSerializationContextFromProto(propagated))
 }
 
 func rootDataConverterFromEnvironment(env WorkflowEnvironment) converter.DataConverter {
@@ -1660,8 +1719,7 @@ func rootDataConverterFromEnvironment(env WorkflowEnvironment) converter.DataCon
 	return env.GetDataConverter()
 }
 
-func getRootFailureConverterFromWorkflowContext(ctx Context) converter.FailureConverter {
-	env := GetWorkflowEnvironment(ctx)
+func rootFailureConverterFromEnvironment(env WorkflowEnvironment) converter.FailureConverter {
 	if root, ok := env.(interface {
 		GetRootFailureConverter() converter.FailureConverter
 	}); ok {
@@ -1798,6 +1856,7 @@ func (d *decodeFutureImpl) Get(ctx Context, valuePtr any) error {
 	}
 	err := dataConverter.FromPayloads(d.futureImpl.value.(*commonpb.Payloads), valuePtr)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		return err
 	}
 	return d.futureImpl.err
@@ -1837,9 +1896,8 @@ func setUpdateHandler(ctx Context, updateName string, handler any, opts UpdateHa
 		return err
 	}
 	eo := getWorkflowEnvOptions(ctx)
-	// Data and Failure converter wrapped with WorkflowSerializationContext in newWorkflowExecutionEventHandler.
+	// Data converter wrapped with WorkflowSerializationContext in newWorkflowExecutionEventHandler.
 	uh.dataConverter = GetWorkflowEnvironment(ctx).GetDataConverter()
-	uh.failureConverter = GetWorkflowEnvironment(ctx).GetFailureConverter()
 	eo.updateHandlers[updateName] = uh
 	if GetWorkflowEnvironment(ctx).TryUse(SDKPriorityUpdateHandling) {
 		GetWorkflowEnvironment(ctx).HandleQueuedUpdates(updateName)

@@ -2,9 +2,11 @@ package converter
 
 import "go.temporal.io/sdk/internal/extstore"
 
-// StorageDriverTargetInfo identifies the workflow or activity on whose behalf
-// a payload is being stored. Use a type switch on [StorageDriverWorkflowInfo]
-// and [StorageDriverActivityInfo] to access the concrete values.
+// StorageDriverTargetInfo identifies the workflow, activity or Nexus operation
+// on whose behalf a payload is being stored. Use a type switch on
+// [StorageDriverWorkflowInfo], [StorageDriverActivityInfo] and
+// [StorageDriverNexusInfo] to access the concrete values. More kinds may be
+// added, so a type switch should handle unknown kinds.
 //
 // NOTE: Experimental
 type StorageDriverTargetInfo = extstore.StorageDriverTargetInfo
@@ -20,6 +22,12 @@ type StorageDriverWorkflowInfo = extstore.StorageDriverWorkflowInfo
 //
 // NOTE: Experimental
 type StorageDriverActivityInfo = extstore.StorageDriverActivityInfo
+
+// StorageDriverNexusInfo carries Nexus operation identity for a storage
+// operation.
+//
+// NOTE: Experimental
+type StorageDriverNexusInfo = extstore.StorageDriverNexusInfo
 
 // StorageDriverStoreContext carries context passed to StorageDriver.Store
 // operations.
@@ -86,6 +94,10 @@ type StorageDriverSelector = extstore.StorageDriverSelector
 // an external store by the configured driver(s), and storage references are
 // substituted in the history event. The references are resolved back to the
 // original payloads before they reach the data converter or application code.
+//
+// Those references are encoded with the payload codecs, like any other payload.
+// A custom DataConverter must implement [PayloadCodecProvider] for its codecs to
+// apply to references.
 //
 // NOTE: Experimental
 type ExternalStorage = extstore.ExternalStorage

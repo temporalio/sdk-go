@@ -1,6 +1,9 @@
 package metrics
 
-import "time"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // Handler is a handler for metrics emitted by the SDK. This interface is
 // intentionally limited to only what the SDK needs to emit metrics and is not
@@ -75,13 +78,13 @@ func (nopHandler) Update(float64)                     {}
 func (nopHandler) Record(time.Duration)               {}
 
 type replayAwareHandler struct {
-	replay     *bool
+	replay     *atomic.Bool
 	underlying Handler
 }
 
 // NewReplayAwareHandler is a handler that will not record any metrics if the
 // boolean pointed to by "replay" is true.
-func NewReplayAwareHandler(replay *bool, underlying Handler) Handler {
+func NewReplayAwareHandler(replay *atomic.Bool, underlying Handler) Handler {
 	return &replayAwareHandler{replay, underlying}
 }
 
@@ -92,7 +95,7 @@ func (r *replayAwareHandler) WithTags(tags map[string]string) Handler {
 func (r *replayAwareHandler) Counter(name string) Counter {
 	underlying := r.underlying.Counter(name)
 	return CounterFunc(func(d int64) {
-		if !*r.replay {
+		if !r.replay.Load() {
 			underlying.Inc(d)
 		}
 	})
@@ -101,7 +104,7 @@ func (r *replayAwareHandler) Counter(name string) Counter {
 func (r *replayAwareHandler) Gauge(name string) Gauge {
 	underlying := r.underlying.Gauge(name)
 	return GaugeFunc(func(d float64) {
-		if !*r.replay {
+		if !r.replay.Load() {
 			underlying.Update(d)
 		}
 	})
@@ -110,7 +113,7 @@ func (r *replayAwareHandler) Gauge(name string) Gauge {
 func (r *replayAwareHandler) Timer(name string) Timer {
 	underlying := r.underlying.Timer(name)
 	return TimerFunc(func(d time.Duration) {
-		if !*r.replay {
+		if !r.replay.Load() {
 			underlying.Record(d)
 		}
 	})

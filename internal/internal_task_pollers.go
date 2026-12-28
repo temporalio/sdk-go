@@ -25,7 +25,9 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/proxy"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 
 	"go.temporal.io/sdk/converter"
@@ -85,6 +87,7 @@ type (
 	// basePoller is the base class for all poller implementations
 	basePoller struct {
 		metricsHandler metrics.Handler // base metric handler used for rpc calls
+		rpcTimeout     time.Duration
 		stopC          <-chan struct{}
 		// The worker's build ID, either as defined by the user or automatically set
 		workerBuildID string
@@ -98,12 +101,18 @@ type (
 		pollTimeTracker *pollTimeTracker
 		// Unique identifier for worker
 		workerInstanceKey string
-		// Per-client queue used by the server to send worker commands.
-		workerControlTaskQueue string
+		// Shared worker receiving commands from the server.
+		namespaceWorker *sharedNamespaceWorker
 		// Shared snapshot for this worker's task queue.
 		pollerGroupSnapshotStore *pollerGroupSnapshotStore
 		// Server cancels polls on shutdown
 		workerPollCompleteOnShutdown *atomic.Bool
+		// Pool state attached to each poll request. Set by newScalablePollerWithTarget.
+		pollerPoolInfo func() *taskqueuepb.PollerPoolInfo
+	}
+
+	pollerPoolInfoReporter interface {
+		setPollerPoolInfo(func() *taskqueuepb.PollerPoolInfo)
 	}
 
 	// numPollerMetric tracks the number of active pollers and publishes a metric on it.
@@ -206,15 +215,18 @@ type (
 		maxEventID     int64
 		metricsHandler metrics.Handler
 		taskQueue      string
+		rpcTimeout     time.Duration
 	}
 
 	// retrievingHistoryIterator wraps a HistoryIterator and applies the inbound
 	// payload visitor to each page fetched, resolving external storage references
 	// in paginated history events that were not part of the initial poll response.
 	retrievingHistoryIterator struct {
-		inner          HistoryIterator
-		inboundVisitor PayloadVisitor
-		storageParams  extstore.StorageParameters
+		inner             HistoryIterator
+		inboundVisitor    PayloadVisitor
+		storageParams     extstore.StorageParameters
+		dataConverter     converter.DataConverter
+		referenceContexts *workflowReferenceContexts
 	}
 
 	localActivityTaskPoller struct {
@@ -257,6 +269,17 @@ type (
 		stopCh <-chan struct{}
 	}
 )
+
+func (bp *basePoller) setPollerPoolInfo(f func() *taskqueuepb.PollerPoolInfo) {
+	bp.pollerPoolInfo = f
+}
+
+func (bp *basePoller) getPollerPoolInfo() *taskqueuepb.PollerPoolInfo {
+	if bp.pollerPoolInfo == nil {
+		return nil
+	}
+	return bp.pollerPoolInfo()
+}
 
 func newNumPollerMetric(metricsHandler metrics.Handler, pollerType string) *numPollerMetric {
 	if heartbeatHandler, isHeartbeat := metricsHandler.(*heartbeatMetricsHandler); isHeartbeat {
@@ -400,7 +423,7 @@ func (bp *basePoller) doPoll(pollFunc func(ctx context.Context) (taskForWorker, 
 	var result taskForWorker
 
 	doneC := make(chan struct{})
-	ctx, cancel := newGRPCContext(context.Background(), grpcTimeout(pollTaskServiceTimeOut), grpcLongPoll(true))
+	ctx, cancel := newGRPCContext(context.Background(), bp.rpcTimeout, grpcTimeout(pollTaskServiceTimeOut), grpcLongPoll(true))
 
 	go func() {
 		result, err = pollFunc(ctx)
@@ -460,6 +483,7 @@ func newWorkflowTaskProcessor(
 	return &workflowTaskProcessor{
 		basePoller: basePoller{
 			metricsHandler:               params.MetricsHandler,
+			rpcTimeout:                   params.RPCTimeout,
 			stopC:                        params.WorkerStopChannel,
 			workerBuildID:                params.getBuildID(),
 			useBuildIDVersioning:         params.UseBuildIDForVersioning,
@@ -467,7 +491,7 @@ func newWorkflowTaskProcessor(
 			capabilities:                 params.capabilities,
 			pollTimeTracker:              params.pollTimeTracker,
 			workerInstanceKey:            params.workerInstanceKey,
-			workerControlTaskQueue:       params.workerControlTaskQueue,
+			namespaceWorker:              params.namespaceWorker,
 			pollerGroupSnapshotStore:     params.pollerGroupSnapshotStore,
 			workerPollCompleteOnShutdown: params.workerPollCompleteOnShutdown,
 		},
@@ -573,13 +597,15 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	ctx := extstore.WithStorageOperationCallback(context.Background(), downloadPayloadMetrics)
 
 	var taskErr error
-	if taskErr = visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
-		wtp.handleInboundVisitorError(task.task, taskErr)
-		return nil
-	}
-
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
+		// A sticky cache miss, or a cached context that was destroyed, fetches the
+		// first history page here.
+		var payloadErr *historyPayloadError
+		if errors.As(err, &payloadErr) {
+			wtp.handleInboundVisitorError(task.task, payloadErr.err)
+			return nil
+		}
 		return err
 	}
 	defer func() {
@@ -599,6 +625,15 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		}
 		wfctx.Unlock(taskErr)
 	}()
+
+	// Payloads are resolved once the run's context is held, so storage references
+	// can be decoded with contexts recorded from earlier workflow tasks. A failure
+	// sets taskErr so the deferred Unlock evicts the run's context, like any other task failure.
+	if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx,
+		wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
+		wtp.handleInboundVisitorError(task.task, taskErr)
+		return nil
+	}
 
 	for {
 		startTime := time.Now()
@@ -625,7 +660,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 					return nil, nil
 				}
 				task := wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
-				if err := visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
+				if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 					wtp.handleInboundVisitorError(task.task, err)
 					return nil, nil
 				}
@@ -664,7 +699,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
-		if err := visitProtoPayloads(ctx, wtp.inboundPayloadVisitor, task.task, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
+		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
 			wtp.handleInboundVisitorError(task.task, err)
 			return nil
 		}
@@ -691,24 +726,36 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 			tagAttempt, task.Attempt,
 			tagError, taskErr)
 		emitFailMetric = true
-		failureReason = metrics.FailureReasonWorkflowError
-		if workflowTaskFailureCause(taskErr) == enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR {
-			failureReason = metrics.FailureReasonNonDeterminismError
-		}
+		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
 
 	uploadPayloadMetrics := &workflowTaskStorageMetrics{}
 	ctx := extstore.WithStorageOperationCallback(context.Background(), uploadPayloadMetrics)
-	ctx = extstore.WithStorageTarget(ctx, extstore.StorageDriverWorkflowInfo{
+	// References use the workflow's serialization context unless a command or message sets its own.
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
+	workflowTarget := extstore.StorageDriverWorkflowInfo{
 		Namespace:    wtp.namespace,
 		WorkflowID:   task.WorkflowExecution.GetWorkflowId(),
 		RunID:        task.WorkflowExecution.GetRunId(),
 		WorkflowType: task.WorkflowType.GetName(),
-	})
+	}
+	ctx = extstore.WithStorageTarget(ctx, workflowTarget)
 	outboundPayloadVisitor := &commandAwarePayloadVisitor{
-		innerVisitor: wtp.outboundPayloadVisitor,
-		workflowInfo: workflowInfo,
+		innerVisitor:        wtp.outboundPayloadVisitor,
+		workflowInfo:        workflowInfo,
+		workflowTarget:      workflowTarget,
+		nexusStorageTargets: taskCompletion.nexusStorageTargets,
+	}
+	if workflowInfo != nil {
+		outboundPayloadVisitor.references = &workflowTaskOutboundReferenceContexts{
+			workflowInfo:   workflowInfo,
+			dataConverter:  wtp.dataConverter,
+			updateContexts: taskCompletion.updateReferenceContexts,
+		}
 	}
 	if taskErr = visitProtoPayloads(ctx, outboundPayloadVisitor, taskCompletion.rawRequest, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
 		// The outbound visitor failed (e.g. storage driver error or panic). We
@@ -722,7 +769,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		}
 		wtp.logger.Warn("Workflow task postprocess error: "+taskErr.Error(), keyvals...)
 		emitFailMetric = true
-		failureReason = metrics.FailureReasonWorkflowError
+		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	} else if wtp.payloadErrorLimits != nil {
 		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
@@ -997,7 +1044,7 @@ func (wtp *workflowTaskProcessor) newWorkflowTaskReportGRPCContext(
 	ctx context.Context,
 	task *workflowservice.PollWorkflowTaskQueueResponse,
 ) (context.Context, context.CancelFunc) {
-	return newGRPCContext(ctx, grpcMetricsHandler(
+	return newGRPCContext(ctx, wtp.rpcTimeout, grpcMetricsHandler(
 		wtp.metricsHandler.WithTags(metrics.RPCTags(task.GetWorkflowType().GetName(),
 			metrics.NoneTagValue, metrics.NoneTagValue))),
 		defaultGrpcRetryParameters(ctx))
@@ -1013,6 +1060,10 @@ func (wtp *workflowTaskProcessor) reportGrpcMessageTooLarge(
 		// should not happen
 		panic("unknown request type from ProcessWorkflowTask()")
 	}
+	ctx = withReferenceSerializationContext(ctx, converter.WorkflowSerializationContext{
+		Namespace:  wtp.namespace,
+		WorkflowID: task.WorkflowExecution.GetWorkflowId(),
+	})
 	switch taskCompletion.rawRequest.(type) {
 	case *workflowservice.RespondWorkflowTaskCompletedRequest, *workflowservice.RespondWorkflowTaskFailedRequest:
 		emitFailMetric = true
@@ -1045,6 +1096,21 @@ func (wtp *workflowTaskProcessor) reportGrpcMessageTooLarge(
 	return
 }
 
+// resolveWorkflowTaskPayloads requires the caller to hold wfctx's lock.
+func resolveWorkflowTaskPayloads(
+	ctx context.Context,
+	inboundPayloadVisitor PayloadVisitor,
+	dataConverter converter.DataConverter,
+	task *workflowTask,
+	wfctx *workflowExecutionContextImpl,
+	concurrencyLimit int,
+) error {
+	wfctx.referenceContexts.deleteFinished(wfctx.previousStartedEventID)
+	useReferenceContexts(task.historyIterator, wfctx.referenceContexts)
+	visitor := newWorkflowTaskInboundVisitor(inboundPayloadVisitor, dataConverter, wfctx.referenceContexts)
+	return visitProtoPayloads(ctx, visitor, task.task, concurrencyLimit)
+}
+
 func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservice.PollWorkflowTaskQueueResponse, visitErr error) {
 	keyvals := []any{
 		tagWorkflowType, task.WorkflowType.GetName(),
@@ -1053,6 +1119,9 @@ func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservic
 		tagAttempt, task.Attempt,
 	}
 	wtp.logger.Warn("Workflow task preprocess error: "+visitErr.Error(), keyvals...)
+	incrementWorkflowTaskFailureCounter(
+		wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName())),
+		workflowTaskFailureReason(visitErr))
 	// Submit an explicit failure so the server records the error immediately
 	// rather than waiting for the task to time out.
 	failCompletion := wtp.taskFailureCompletion(task, visitErr)
@@ -1103,6 +1172,9 @@ func workflowQueryFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 	if payloadlimits.IsError(err) {
 		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
 	}
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+	}
 	if panicErr, _ := err.(*workflowPanicError); panicErr != nil {
 		if _, badStateMachine := panicErr.value.(stateMachineIllegalStatePanic); badStateMachine {
 			return enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
@@ -1132,8 +1204,45 @@ func workflowTaskFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
 	} else if payloadlimits.IsError(err) {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	} else if errors.As(err, new(*extstore.ExternalStorageError)) {
+		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
 	}
 	return cause
+}
+
+// workflowTaskFailureReason is the failure_reason a failed workflow task is counted with.
+func workflowTaskFailureReason(err error) string {
+	switch workflowTaskFailureCause(err) {
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR:
+		return metrics.FailureReasonNonDeterminismError
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE:
+		return metrics.FailureReasonPayloadsTooLarge
+	case enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE:
+		return metrics.FailureReasonExternalStorageError
+	default:
+		return metrics.FailureReasonWorkflowError
+	}
+}
+
+func activityTaskFailureCause(err error) enumspb.ActivityTaskFailedCause {
+	if payloadlimits.IsError(err) {
+		return enumspb.ACTIVITY_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	}
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
+	}
+	return enumspb.ACTIVITY_TASK_FAILED_CAUSE_UNSPECIFIED
+}
+
+// activityTaskFailureReason is the failure_reason a failed activity task is counted with.
+func activityTaskFailureReason(err error) string {
+	if payloadlimits.IsError(err) {
+		return metrics.FailureReasonPayloadsTooLarge
+	}
+	if errors.As(err, new(*extstore.ExternalStorageError)) {
+		return metrics.FailureReasonExternalStorageError
+	}
+	return metrics.FailureReasonActivityError
 }
 
 func (wtp *workflowTaskProcessor) errorToFailWorkflowTaskWithCause(taskToken []byte, workflowId string, err error, cause enumspb.WorkflowTaskFailedCause) *workflowservice.RespondWorkflowTaskFailedRequest {
@@ -1331,7 +1440,13 @@ func (lath *localActivityTaskHandler) executeLocalActivityTask(task *localActivi
 	}
 
 	// propagate context information into the local activity context from the headers
-	ctx, err = contextWithHeaderPropagated(ctx, task.header, lath.contextPropagators)
+	workflowInfo := task.params.WorkflowInfo
+	headerCodec := bindHeaderCodec(headerCodecFromDataConverter(lath.dataConverter), converter.ActivitySerializationContext{
+		Namespace: workflowInfo.Namespace, WorkflowID: workflowInfo.WorkflowExecution.ID,
+		WorkflowType: workflowInfo.WorkflowType.Name, ActivityType: task.params.ActivityType,
+		TaskQueue: workflowInfo.TaskQueueName, IsLocal: true,
+	})
+	ctx, err = contextWithHeaderPropagated(ctx, task.header, lath.contextPropagators, headerCodec)
 	if err != nil {
 		return &localActivityResult{task: task, err: err}
 	}
@@ -1534,7 +1649,8 @@ func (wtp *workflowTaskPoller) getPollRequestForKind(queueKind enumspb.TaskQueue
 			wtp.workerDeploymentVersion,
 		),
 		WorkerInstanceKey:      wtp.workerInstanceKey,
-		WorkerControlTaskQueue: wtp.workerControlTaskQueue,
+		WorkerControlTaskQueue: wtp.namespaceWorker.controlTaskQueue(),
+		PollerPoolInfo:         wtp.getPollerPoolInfo(),
 	}
 	if wtp.getCapabilities().BuildIdBasedVersioning {
 		//lint:ignore SA1019 ignore deprecated versioning APIs
@@ -1660,9 +1776,11 @@ func (wtp *workflowTaskPoller) toWorkflowTask(response *workflowservice.PollWork
 				maxEventID:     response.GetStartedEventId(),
 				metricsHandler: wtp.metricsHandler,
 				taskQueue:      wtp.taskQueueName,
+				rpcTimeout:     wtp.rpcTimeout,
 			},
 			inboundVisitor: wtp.inboundPayloadVisitor,
 			storageParams:  wtp.storageParams,
+			dataConverter:  wtp.dataConverter,
 		},
 	}
 }
@@ -1679,9 +1797,11 @@ func (wtp *workflowTaskProcessor) toWorkflowTask(response *workflowservice.PollW
 				maxEventID:     response.GetStartedEventId(),
 				metricsHandler: wtp.metricsHandler,
 				taskQueue:      wtp.taskQueueName,
+				rpcTimeout:     wtp.rpcTimeout,
 			},
 			inboundVisitor: wtp.inboundPayloadVisitor,
 			storageParams:  wtp.storageParams,
+			dataConverter:  wtp.dataConverter,
 		},
 	}
 }
@@ -1696,6 +1816,7 @@ func (h *historyIteratorImpl) GetNextPage() (*historypb.History, error) {
 			h.maxEventID,
 			h.metricsHandler,
 			h.taskQueue,
+			h.rpcTimeout,
 		)
 	}
 
@@ -1720,10 +1841,39 @@ func (r *retrievingHistoryIterator) GetNextPage() (*historypb.History, error) {
 	if err != nil || history == nil {
 		return history, err
 	}
-	if err := visitProtoPayloads(context.Background(), r.inboundVisitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
-		return nil, err
+	visitor := r.inboundVisitor
+	if r.referenceContexts != nil {
+		visitor = newWorkflowTaskInboundVisitor(r.inboundVisitor, r.dataConverter, r.referenceContexts)
+	}
+	if err := visitProtoPayloads(context.Background(), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
+		return nil, &historyPayloadError{err: err}
 	}
 	return history, nil
+}
+
+// historyPayloadError is returned by retrievingHistoryIterator when visiting the
+// payloads of a fetched page fails, so the poller can fail the task right away.
+// Callers that report the error unwrap it first, because the failure converter
+// names a failure after the outermost error type.
+type historyPayloadError struct{ err error }
+
+func (e *historyPayloadError) Error() string { return e.err.Error() }
+
+func (e *historyPayloadError) Unwrap() error { return e.err }
+
+// unwrapHistoryPayloadError returns the error a historyPayloadError wraps, or err
+// itself.
+func unwrapHistoryPayloadError(err error) error {
+	if e, ok := err.(*historyPayloadError); ok {
+		return e.err
+	}
+	return err
+}
+
+func useReferenceContexts(historyIterator HistoryIterator, contexts *workflowReferenceContexts) {
+	if r, ok := historyIterator.(*retrievingHistoryIterator); ok {
+		r.referenceContexts = contexts
+	}
 }
 
 func (r *retrievingHistoryIterator) HasNextPage() bool { return r.inner.HasNextPage() }
@@ -1737,10 +1887,11 @@ func newGetHistoryPageFunc(
 	lastEventID int64,
 	metricsHandler metrics.Handler,
 	taskQueue string,
+	rpcTimeout time.Duration,
 ) func(nextPageToken []byte) (*historypb.History, []byte, error) {
 	return func(nextPageToken []byte) (*historypb.History, []byte, error) {
 		var resp *workflowservice.GetWorkflowExecutionHistoryResponse
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(
 			metricsHandler.WithTags(metrics.RPCTags(metrics.NoneTagValue, metrics.NoneTagValue, taskQueue))),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
@@ -1790,6 +1941,7 @@ func newActivityTaskPoller(
 	return &activityTaskPoller{
 		basePoller: basePoller{
 			metricsHandler:               params.MetricsHandler,
+			rpcTimeout:                   params.RPCTimeout,
 			stopC:                        params.WorkerStopChannel,
 			workerBuildID:                params.getBuildID(),
 			useBuildIDVersioning:         params.UseBuildIDForVersioning,
@@ -1797,7 +1949,7 @@ func newActivityTaskPoller(
 			capabilities:                 params.capabilities,
 			pollTimeTracker:              params.pollTimeTracker,
 			workerInstanceKey:            params.workerInstanceKey,
-			workerControlTaskQueue:       params.workerControlTaskQueue,
+			namespaceWorker:              params.namespaceWorker,
 			pollerGroupSnapshotStore:     params.pollerGroupSnapshotStore,
 			workerPollCompleteOnShutdown: params.workerPollCompleteOnShutdown,
 		},
@@ -1851,7 +2003,8 @@ func (atp *activityTaskPoller) poll(
 			atp.workerDeploymentVersion,
 		),
 		WorkerInstanceKey:      atp.workerInstanceKey,
-		WorkerControlTaskQueue: atp.workerControlTaskQueue,
+		WorkerControlTaskQueue: atp.namespaceWorker.controlTaskQueue(),
+		PollerPoolInfo:         atp.getPollerPoolInfo(),
 	}
 
 	request.PollerGroupId = lease.groupIDOrEmpty()
@@ -1930,7 +2083,7 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 	if req, ok := request.(*workflowservice.RespondActivityTaskFailedRequest); ok {
 		if !isBenignProtoApplicationFailure(req.Failure) {
 			activityMetricsHandler.
-				WithTags(metrics.ActivityTaskFailedTags(metrics.FailureReasonActivityError)).
+				WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(result.failureErr))).
 				Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		}
 	}
@@ -1941,7 +2094,7 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 	}
 
 	rpcMetricsHandler := atp.metricsHandler.WithTags(metrics.RPCTags(workflowType, activityType, metrics.NoneTagValue))
-	reportErr := reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler)
+	reportErr := reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler, atp.rpcTimeout)
 	if failed := activityFailureForPayloadLimit(request, reportErr, atp.failureConverter); failed != nil {
 		// The completion or cancellation was rejected before it was sent, so fail the activity in its place.
 		atp.logger.Error("Activity task postprocess error: "+reportErr.Error(), append([]any{
@@ -1954,7 +2107,7 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 			WithTags(metrics.ActivityTaskFailedTags(metrics.FailureReasonPayloadsTooLarge)).
 			Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		request = failed
-		reportErr = reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler)
+		reportErr = reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler, atp.rpcTimeout)
 	}
 	if reportErr != nil {
 		traceLog(func() {
@@ -2016,6 +2169,7 @@ func reportActivityComplete(
 	service workflowservice.WorkflowServiceClient,
 	request any,
 	rpcMetricsHandler metrics.Handler,
+	rpcTimeout time.Duration,
 ) error {
 	if request == nil {
 		// nothing to report
@@ -2025,18 +2179,18 @@ func reportActivityComplete(
 	var reportErr error
 	switch rqst := request.(type) {
 	case *workflowservice.RespondActivityTaskCanceledRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler),
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskCanceled(grpcCtx, rqst)
 		reportErr = err
 	case *workflowservice.RespondActivityTaskFailedRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler), defaultGrpcRetryParameters(ctx))
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler), defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskFailed(grpcCtx, rqst)
 		reportErr = err
 	case *workflowservice.RespondActivityTaskCompletedRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler),
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskCompleted(grpcCtx, rqst)
@@ -2050,6 +2204,7 @@ func reportActivityCompleteByID(
 	service workflowservice.WorkflowServiceClient,
 	request any,
 	rpcMetricsHandler metrics.Handler,
+	rpcTimeout time.Duration,
 ) error {
 	if request == nil {
 		// nothing to report
@@ -2059,19 +2214,19 @@ func reportActivityCompleteByID(
 	var reportErr error
 	switch request := request.(type) {
 	case *workflowservice.RespondActivityTaskCanceledByIdRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler),
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskCanceledById(grpcCtx, request)
 		reportErr = err
 	case *workflowservice.RespondActivityTaskFailedByIdRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler),
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskFailedById(grpcCtx, request)
 		reportErr = err
 	case *workflowservice.RespondActivityTaskCompletedByIdRequest:
-		grpcCtx, cancel := newGRPCContext(ctx, grpcMetricsHandler(rpcMetricsHandler),
+		grpcCtx, cancel := newGRPCContext(ctx, rpcTimeout, grpcMetricsHandler(rpcMetricsHandler),
 			defaultGrpcRetryParameters(ctx))
 		defer cancel()
 		_, err := service.RespondActivityTaskCompletedById(grpcCtx, request)
@@ -2315,8 +2470,11 @@ func (nt *nexusTask) scaleDecision() (pollerScaleDecision, bool) {
 
 // commandAwarePayloadVisitor is a wrapper around a PayloadVisitor that adds command-specific context information
 type commandAwarePayloadVisitor struct {
-	innerVisitor PayloadVisitor
-	workflowInfo *WorkflowInfo
+	innerVisitor        PayloadVisitor
+	workflowInfo        *WorkflowInfo
+	workflowTarget      converter.StorageDriverTargetInfo
+	references          *workflowTaskOutboundReferenceContexts
+	nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 }
 
 var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
@@ -2325,49 +2483,18 @@ func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payl
 	if v.innerVisitor == nil {
 		return payload, nil
 	}
+	if v.references != nil {
+		ctx = v.references.visitContext(ctx, payload)
+	}
 	return v.innerVisitor.Visit(ctx, payload)
 }
 
 func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.Message) (context.Context, error) {
-	switch attrs := msg.(type) {
-	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:    v.workflowInfo.Namespace,
-			WorkflowType: attrs.WorkflowType.GetName(),
-			WorkflowID:   attrs.WorkflowId,
-		})
-	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:  v.workflowInfo.Namespace,
-			WorkflowID: attrs.Execution.GetWorkflowId(),
-			RunID:      attrs.Execution.GetRunId(),
-		})
-	case *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes:
-		// The new run keeps the same workflow ID. WorkflowType comes from the
-		// command if specified (type change), otherwise falls back to the current
-		// type already in context. RunID is omitted — the new run hasn't started.
-		wfType := attrs.WorkflowType.GetName()
-		if wfType == "" {
-			wfType = v.workflowInfo.WorkflowType.Name
-		}
-		ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-			Namespace:    v.workflowInfo.Namespace,
-			WorkflowID:   v.workflowInfo.WorkflowExecution.ID,
-			WorkflowType: wfType,
-		})
-	case *commandpb.CompleteWorkflowExecutionCommandAttributes:
-		// Set target to parent context if not a continue-as-new workflow
-		if v.workflowInfo.ParentWorkflowExecution != nil && v.workflowInfo.ContinuedExecutionRunID == "" {
-			ns := v.workflowInfo.ParentWorkflowNamespace
-			if ns == "" {
-				ns = v.workflowInfo.Namespace
-			}
-			ctx = extstore.WithStorageTarget(ctx, converter.StorageDriverWorkflowInfo{
-				Namespace:  ns,
-				WorkflowID: v.workflowInfo.ParentWorkflowExecution.ID,
-				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
-			})
-		}
+	if v.references != nil {
+		ctx = v.references.contextHook(ctx, msg)
+	}
+	if target := v.storageTarget(ctx, msg); target != nil {
+		ctx = extstore.WithStorageTarget(ctx, target)
 	}
 
 	if innerVisitorWithHook, ok := v.innerVisitor.(PayloadVisitorWithContextHook); ok {
@@ -2375,4 +2502,125 @@ func (v *commandAwarePayloadVisitor) ContextHook(ctx context.Context, msg proto.
 	}
 
 	return ctx, nil
+}
+
+// storageTarget returns the storage target for the payloads in msg, or nil when
+// they keep the target already in the context.
+func (v *commandAwarePayloadVisitor) storageTarget(ctx context.Context, msg proto.Message) converter.StorageDriverTargetInfo {
+	switch m := msg.(type) {
+	case *commandpb.Command:
+		return v.commandStorageTarget(extstore.StorageTargetFromContext(ctx), m)
+	case *sdkpb.EventGroupMarker:
+		// The server keeps a command's event group markers only on this workflow's event.
+		return v.workflowTarget
+	case *commandpb.SignalExternalWorkflowExecutionCommandAttributes:
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:  v.workflowInfo.Namespace,
+			WorkflowID: m.GetExecution().GetWorkflowId(),
+			RunID:      m.GetExecution().GetRunId(),
+		}
+	case *commandpb.ContinueAsNewWorkflowExecutionCommandAttributes:
+		// The new run keeps the same workflow ID. WorkflowType comes from the
+		// command if specified (type change), otherwise falls back to the current
+		// type already in context. RunID is omitted — the new run hasn't started.
+		wfType := m.GetWorkflowType().GetName()
+		if wfType == "" {
+			wfType = v.workflowInfo.WorkflowType.Name
+		}
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    v.workflowInfo.Namespace,
+			WorkflowID:   v.workflowInfo.WorkflowExecution.ID,
+			WorkflowType: wfType,
+		}
+	case *commandpb.CompleteWorkflowExecutionCommandAttributes:
+		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
+			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
+		}
+		// Set target to parent context if not a continue-as-new workflow
+		if v.workflowInfo.ParentWorkflowExecution != nil && v.workflowInfo.ContinuedExecutionRunID == "" {
+			ns := v.workflowInfo.ParentWorkflowNamespace
+			if ns == "" {
+				ns = v.workflowInfo.Namespace
+			}
+			return converter.StorageDriverWorkflowInfo{
+				Namespace:  ns,
+				WorkflowID: v.workflowInfo.ParentWorkflowExecution.ID,
+				RunID:      v.workflowInfo.ParentWorkflowExecution.RunID,
+			}
+		}
+	case *commandpb.FailWorkflowExecutionCommandAttributes:
+		if propagated := v.workflowInfo.propagatedNexusSerializationContext; propagated != nil {
+			return nexusStorageTarget(nexusSerializationContextFromProto(propagated))
+		}
+	case *commandpb.ScheduleNexusOperationCommandAttributes:
+		if target, ok := v.nexusStorageTargets[m]; ok {
+			return target
+		}
+		// No registered endpoint stands behind a System Nexus operation, and one
+		// without a declared target acts on no execution that could hold its payloads.
+		if m.GetEndpoint() == systemNexusEndpoint {
+			return nil
+		}
+		return converter.StorageDriverNexusInfo{
+			Endpoint:  m.GetEndpoint(),
+			Service:   m.GetService(),
+			Operation: m.GetOperation(),
+		}
+	case *updatepb.Response:
+		return v.updateOutcomeStorageTarget(m.GetMeta().GetUpdateId())
+	case *updatepb.Rejection:
+		return v.updateOutcomeStorageTarget(m.GetRejectedRequest().GetMeta().GetUpdateId())
+	}
+	return nil
+}
+
+// commandStorageTarget returns the storage target of a command's user metadata,
+// which its attributes start from. It returns nil only for a command kind it does
+// not list: a test requires every kind to be listed, so that a new kind gets a
+// decision instead of silently inheriting the current target.
+func (v *commandAwarePayloadVisitor) commandStorageTarget(current converter.StorageDriverTargetInfo, command *commandpb.Command) converter.StorageDriverTargetInfo {
+	// The server copies a child's user metadata into the child. Every other
+	// command's user metadata stays only in this workflow's history, so only
+	// its attributes get a target of their own.
+	switch command.GetAttributes().(type) {
+	case *commandpb.Command_StartChildWorkflowExecutionCommandAttributes:
+		child := command.GetStartChildWorkflowExecutionCommandAttributes()
+		return converter.StorageDriverWorkflowInfo{
+			Namespace:    v.workflowInfo.Namespace,
+			WorkflowType: child.GetWorkflowType().GetName(),
+			WorkflowID:   child.GetWorkflowId(),
+		}
+	case nil,
+		*commandpb.Command_ScheduleActivityTaskCommandAttributes,
+		*commandpb.Command_StartTimerCommandAttributes,
+		*commandpb.Command_CompleteWorkflowExecutionCommandAttributes,
+		*commandpb.Command_FailWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RequestCancelActivityTaskCommandAttributes,
+		*commandpb.Command_CancelTimerCommandAttributes,
+		*commandpb.Command_CancelWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RequestCancelExternalWorkflowExecutionCommandAttributes,
+		*commandpb.Command_RecordMarkerCommandAttributes,
+		*commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes,
+		*commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes,
+		*commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes,
+		*commandpb.Command_ProtocolMessageCommandAttributes,
+		*commandpb.Command_ModifyWorkflowPropertiesCommandAttributes,
+		*commandpb.Command_ScheduleNexusOperationCommandAttributes,
+		*commandpb.Command_RequestCancelNexusOperationCommandAttributes:
+		return current
+	}
+	return nil
+}
+
+// updateOutcomeStorageTarget returns the Nexus target for the outcome of an update
+// that a Nexus handler sent, or nil for any other update.
+func (v *commandAwarePayloadVisitor) updateOutcomeStorageTarget(updateID string) converter.StorageDriverTargetInfo {
+	if v.references == nil {
+		return nil
+	}
+	// The server uses the update ID as the update's protocol instance ID.
+	if nexusContext, ok := v.references.updateContexts[updateID].(converter.NexusSerializationContext); ok {
+		return nexusStorageTarget(nexusContext)
+	}
+	return nil
 }

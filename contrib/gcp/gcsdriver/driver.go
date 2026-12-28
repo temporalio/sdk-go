@@ -142,7 +142,7 @@ func (d *gcsStorageDriver) Store(
 				}
 				hexDigest := sha256Hex(data)
 				bucket := d.bucketFunc(ctx, p)
-				name := objectName(ctx.Target, hexDigest)
+				name := objectName(ctx.Target, ctx.Namespace, hexDigest)
 				exists, err := d.client.ObjectExists(gctx, bucket, name)
 				if err != nil {
 					return fmt.Errorf("existence check failed [bucket=%s, object_name=%s%s]: %w", bucket, name, describeClient(d.client), err)
@@ -212,10 +212,10 @@ func (d *gcsStorageDriver) Retrieve(
 				if !ok {
 					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
 				}
-				if actualHash := sha256Hex(data); actualHash != expectedHash {
+				if sha256Hex(data) != expectedHash {
 					return fmt.Errorf(
-						"integrity check failed [bucket=%s, object_name=%s]: expected hash %s, got %s",
-						bucket, name, expectedHash, actualHash,
+						"integrity check failed [bucket=%s, object_name=%s]: retrieved object does not match the hash in its claim",
+						bucket, name,
 					)
 				}
 
@@ -235,39 +235,37 @@ func (d *gcsStorageDriver) Retrieve(
 	return payloads, nil
 }
 
-func objectName(target converter.StorageDriverTargetInfo, hexDigest string) string {
+// objectName scopes a name by the target's namespace or by a Nexus target's
+// endpoint. Without either, it uses namespace.
+func objectName(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
-	var name string
+	prefix := objectNameVersion + "/ns/" + encodeObjectNameSegment(namespace)
+	var contextSegments string
 	switch t := target.(type) {
 	case converter.StorageDriverWorkflowInfo:
-		name = objectNameVersion +
-			"/ns/" + encodeObjectNameSegment(t.Namespace) +
-			"/wt/" + encodeObjectNameSegment(t.WorkflowType) +
+		prefix = objectNameVersion + "/ns/" + encodeObjectNameSegment(t.Namespace)
+		contextSegments = "/wt/" + encodeObjectNameSegment(t.WorkflowType) +
 			"/wi/" + encodeObjectNameSegment(t.WorkflowID) +
-			"/ri/" + encodeObjectNameSegment(t.RunID) +
-			digestSegment
+			"/ri/" + encodeObjectNameSegment(t.RunID)
 	case converter.StorageDriverActivityInfo:
-		name = objectNameVersion +
-			"/ns/" + encodeObjectNameSegment(t.Namespace) +
-			"/at/" + encodeObjectNameSegment(t.ActivityType) +
+		prefix = objectNameVersion + "/ns/" + encodeObjectNameSegment(t.Namespace)
+		contextSegments = "/at/" + encodeObjectNameSegment(t.ActivityType) +
 			"/ai/" + encodeObjectNameSegment(t.ActivityID) +
-			"/ri/" + encodeObjectNameSegment(t.RunID) +
-			digestSegment
-	default:
-		return objectNameVersion + digestSegment
-	}
-	if len(name) > maxGCSObjectNameBytes {
-		// Preserve namespace scope for authorization policies.
-		var ns string
-		switch t := target.(type) {
-		case converter.StorageDriverWorkflowInfo:
-			ns = t.Namespace
-		case converter.StorageDriverActivityInfo:
-			ns = t.Namespace
+			"/ri/" + encodeObjectNameSegment(t.RunID)
+	case converter.StorageDriverNexusInfo:
+		// Without an endpoint there is no authorization scope to key by.
+		if t.Endpoint != "" {
+			prefix = objectNameVersion + "/ep/" + encodeObjectNameSegment(t.Endpoint)
+			contextSegments = "/sv/" + encodeObjectNameSegment(t.Service) +
+				"/op/" + encodeObjectNameSegment(t.Operation)
 		}
-		return objectNameVersion + "/ns/" + encodeObjectNameSegment(ns) + digestSegment
 	}
-	return name
+	if name := prefix + contextSegments + digestSegment; len(name) <= maxGCSObjectNameBytes {
+		return name
+	}
+	// Keep the namespace or endpoint scope for authorization policies. A name
+	// that is still too long is left for GCS to reject.
+	return prefix + digestSegment
 }
 
 // describeClient returns ", k=v, k=v" diagnostic info from the client's

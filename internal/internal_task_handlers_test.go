@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	"go.temporal.io/api/proxy"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -35,6 +37,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/cache"
 	"go.temporal.io/sdk/internal/common/metrics"
+	"go.temporal.io/sdk/internal/extstore"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/internal/protocol"
 	"go.temporal.io/sdk/log"
@@ -91,6 +94,115 @@ func registerWorkflows(r *registry) {
 		helloUpdateWorkflowFunc,
 		RegisterWorkflowOptions{Name: "HelloUpdate_Workflow"},
 	)
+	r.RegisterWorkflowWithOptions(
+		codecEncodeArgWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecEncodeArg_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		returnWorkflowTaskFailureMarkerWorkflowFunc,
+		RegisterWorkflowOptions{Name: "ReturnWorkflowTaskFailureMarker_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecChildWorkflowArgWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecChildArg_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecIgnoreChildWorkflowArgWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecIgnoreChildArg_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecHandleChildWorkflowArgWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecHandleChildArg_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecSwallowActivityResultWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecSwallowActivityResult_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecSideEffectSummaryWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecSideEffectSummary_Workflow"},
+	)
+	r.RegisterWorkflowWithOptions(
+		codecMutableSideEffectSummaryWorkflowFunc,
+		RegisterWorkflowOptions{Name: "CodecMutableSideEffectSummary_Workflow"},
+	)
+}
+
+const (
+	sideEffectSummaryMatch        = "side-effect-summary"
+	mutableSideEffectSummaryMatch = "mutable-side-effect-summary"
+)
+
+func codecSideEffectSummaryWorkflowFunc(ctx Context, _ []byte) error {
+	SideEffectWithOptions(ctx, SideEffectOptions{Summary: sideEffectSummaryMatch}, func(Context) interface{} {
+		return 1
+	})
+	return nil
+}
+
+func codecMutableSideEffectSummaryWorkflowFunc(ctx Context, _ []byte) error {
+	MutableSideEffectWithOptions(ctx, "mse-id", MutableSideEffectOptions{Summary: mutableSideEffectSummaryMatch},
+		func(Context) interface{} { return 1 },
+		func(a, b interface{}) bool { return a == b },
+	)
+	return nil
+}
+
+func codecEncodeArgWorkflowFunc(ctx Context, _ []byte) error {
+	ao := ActivityOptions{
+		TaskQueue:              "taskQueue",
+		ActivityID:             "0",
+		ScheduleToStartTimeout: time.Minute,
+		StartToCloseTimeout:    time.Minute,
+	}
+	ctx = WithActivityOptions(ctx, ao)
+	return ExecuteActivity(ctx, "Greeter_Activity", []byte("arg")).Get(ctx, nil)
+}
+
+func codecChildWorkflowArgWorkflowFunc(ctx Context, _ []byte) error {
+	cwo := ChildWorkflowOptions{
+		WorkflowID:               "codec-child-1",
+		WorkflowExecutionTimeout: time.Minute,
+	}
+	ctx = WithChildWorkflowOptions(ctx, cwo)
+	return ExecuteChildWorkflow(ctx, "CodecEncodeArg_Workflow", []byte("arg")).Get(ctx, nil)
+}
+
+func codecIgnoreChildWorkflowArgWorkflowFunc(ctx Context, _ []byte) error {
+	cwo := ChildWorkflowOptions{
+		WorkflowID:               "codec-child-1",
+		WorkflowExecutionTimeout: time.Minute,
+	}
+	ctx = WithChildWorkflowOptions(ctx, cwo)
+	ExecuteChildWorkflow(ctx, "CodecEncodeArg_Workflow", []byte("arg"))
+	return nil
+}
+
+func codecHandleChildWorkflowArgWorkflowFunc(ctx Context, _ []byte) error {
+	cwo := ChildWorkflowOptions{
+		WorkflowID:               "codec-child-1",
+		WorkflowExecutionTimeout: time.Minute,
+	}
+	ctx = WithChildWorkflowOptions(ctx, cwo)
+	_ = ExecuteChildWorkflow(ctx, "CodecEncodeArg_Workflow", []byte("arg")).Get(ctx, nil)
+	return nil
+}
+
+func codecSwallowActivityResultWorkflowFunc(ctx Context, _ []byte) error {
+	ao := ActivityOptions{
+		TaskQueue:              "taskQueue",
+		ActivityID:             "0",
+		ScheduleToStartTimeout: time.Minute,
+		StartToCloseTimeout:    time.Minute,
+	}
+	ctx = WithActivityOptions(ctx, ao)
+	var result []byte
+	_ = ExecuteActivity(ctx, "Greeter_Activity").Get(ctx, &result)
+	return nil
+}
+
+func returnWorkflowTaskFailureMarkerWorkflowFunc(Context, []byte) error {
+	return converter.NewWorkflowTaskFailureError(errors.New("returned directly by workflow code"))
 }
 
 func returnPanicWorkflowFunc(Context, []byte) error {
@@ -559,14 +671,148 @@ func (t *TaskHandlersTestSuite) testWorkflowTaskWorkflowExecutionStartedHelper(p
 	response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
 	t.NoError(err)
 	t.NotNil(response)
+	t.Equal(params.namespaceWorker.controlTaskQueue(), response.WorkerControlTaskQueue)
 	t.Equal(1, len(response.Commands))
 	t.Equal(enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, response.Commands[0].GetCommandType())
 	t.NotNil(response.Commands[0].GetScheduleActivityTaskCommandAttributes())
 }
 
+func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkerControlTaskQueue() {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("running=%v", running), func() {
+			params := t.getTestWorkerExecutionParams()
+			params.namespaceWorker = &sharedNamespaceWorker{
+				workerControlTaskQueue: "temporal-sys/worker-commands/test-ns/grouping-key",
+			}
+			params.namespaceWorker.workerCommandsRunning.Store(running)
+			t.testWorkflowTaskWorkflowExecutionStartedHelper(params)
+		})
+	}
+}
+
 func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkflowExecutionStarted() {
 	params := t.getTestWorkerExecutionParams()
 	t.testWorkflowTaskWorkflowExecutionStartedHelper(params)
+}
+
+func (t *TaskHandlersTestSuite) TestReplayFlagAfterDeadlock() {
+	synctest.Test(t.T(), func(st *testing.T) {
+		resume := make(chan struct{})
+		done := make(chan struct{})
+		registry := newRegistry()
+		const name = "ReplayFlagAfterDeadlock"
+		registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+			defer close(done)
+			logger := GetLogger(ctx)
+			counter := GetMetricsHandler(ctx).Counter("after_timeout")
+			<-resume
+			logger.Info("after timeout")
+			counter.Inc(1)
+			return nil
+		}, RegisterWorkflowOptions{Name: name})
+
+		params := t.getTestWorkerExecutionParams()
+		params.DeadlockDetectionTimeout = time.Second
+		handler := newWorkflowTaskHandler(params, nil, registry)
+		task := workflowTask{task: createWorkflowTask([]*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+		}, 0, name)}
+		wfctx := t.mustWorkflowContextImpl(&task, handler)
+		_, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+		close(resume) // let the timed-out workflow use its handles concurrently with cleanup
+		wfctx.Unlock(err)
+		require.ErrorContains(st, err, "TMPRL1101")
+		<-done
+	})
+}
+
+// TestFailWorkflowTaskOutput checks that under FailWorkflow, a deadlock timeout sends only the
+// workflow failure and fails queries without running their handlers, while an ordinary panic
+// still sends queued commands and answers queries.
+func (t *TaskHandlersTestSuite) TestFailWorkflowTaskOutput() {
+	for _, tc := range []struct {
+		name      string
+		deadlock  bool
+		queryTask bool
+	}{{"Deadlock", true, false}, {"DeadlockQueryTask", true, true}, {"OrdinaryPanic", false, false}} {
+		t.Run(tc.name, func() {
+			// The fake clock only advances when every goroutine is blocked, so the deadlock
+			// timeout can't fire before the ordinary panic, however slow the machine is.
+			synctest.Test(t.T(), func(st *testing.T) {
+				r := require.New(st)
+				done := make(chan struct{})
+				queryRan := false
+				registry := newRegistry()
+				registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+					defer close(done)
+					if err := SetQueryHandler(ctx, "state", func() (int, error) {
+						queryRan = true
+						return 1, nil
+					}); err != nil {
+						return err
+					}
+					NewTimer(ctx, time.Hour)
+					if !tc.deadlock {
+						panic("[TMPRL1101] user panic, not a detector timeout")
+					}
+					time.Sleep(2 * time.Second) // outlast the deadlock timeout
+					return nil
+				}, RegisterWorkflowOptions{Name: tc.name})
+
+				params := t.getTestWorkerExecutionParams()
+				params.WorkflowPanicPolicy = FailWorkflow
+				params.DeadlockDetectionTimeout = time.Second
+				handler := newWorkflowTaskHandler(params, nil, registry)
+				events := []*historypb.HistoryEvent{
+					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+					}),
+				}
+				task := workflowTask{task: createWorkflowTaskWithQueries(
+					events, 0, tc.name, map[string]*querypb.WorkflowQuery{"q": {QueryType: "state"}}, true)}
+				if tc.queryTask {
+					events = append(events,
+						createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{
+							TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+						}),
+						createTestEventWorkflowTaskStarted(3),
+						createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+					)
+					task = workflowTask{task: createQueryTask(events, 3, tc.name, "state")}
+				}
+				wfctx := t.mustWorkflowContextImpl(&task, handler)
+				completion, err := handler.ProcessWorkflowTask(&task, wfctx, nil)
+				<-done
+				wfctx.Unlock(err)
+				if tc.queryTask {
+					r.Nil(completion)
+					r.ErrorContains(err, "TMPRL1101")
+					r.False(queryRan)
+					return
+				}
+				r.NoError(err)
+				resp := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+				if tc.deadlock {
+					r.Len(resp.Commands, 1)
+					r.Nil(resp.MeteringMetadata)
+					r.Nil(resp.SdkMetadata)
+					r.False(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_FAILED, resp.QueryResults["q"].GetResultType())
+					r.Contains(resp.QueryResults["q"].GetErrorMessage(), "TMPRL1101")
+				} else {
+					r.Len(resp.Commands, 2)
+					r.Equal(enumspb.COMMAND_TYPE_START_TIMER, resp.Commands[0].GetCommandType())
+					r.True(queryRan)
+					r.Equal(enumspb.QUERY_RESULT_TYPE_ANSWERED, resp.QueryResults["q"].GetResultType())
+				}
+				last := resp.Commands[len(resp.Commands)-1]
+				r.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, last.GetCommandType())
+				r.Contains(last.GetFailWorkflowExecutionCommandAttributes().GetFailure().GetCause().GetMessage(), "TMPRL1101")
+			})
+		})
+	}
 }
 
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ReleasedCacheRunsUncached() {
@@ -638,6 +884,39 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_BinaryChecksum() {
 	t.Equal(getBinaryChecksum(), checksums[2])
 }
 
+func (t *TaskHandlersTestSuite) TestRespondsToWFTWithSdkMetadata() {
+	testCases := []struct {
+		name            string
+		sdkName         string
+		sdkVersion      string
+		expectedName    string
+		expectedVersion string
+	}{
+		{name: "default", expectedName: SDKName, expectedVersion: SDKVersion},
+		{name: "override", sdkName: "temporal-php", sdkVersion: "2.19.0", expectedName: "temporal-php", expectedVersion: "2.19.0"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func() {
+			testEvents := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			}
+			task := createWorkflowTask(testEvents, 0, "HelloWorld_Workflow")
+			params := t.getTestWorkerExecutionParams()
+			params.sdkName = tc.sdkName
+			params.sdkVersion = tc.sdkVersion
+			taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+			wftask := workflowTask{task: task}
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.NoError(err)
+			response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			t.Equal(tc.expectedName, response.GetSdkMetadata().GetSdkName())
+			t.Equal(tc.expectedVersion, response.GetSdkMetadata().GetSdkVersion())
+		})
+	}
+}
+
 func (t *TaskHandlersTestSuite) TestRespondsToWFTWithWorkerBinaryID() {
 	taskQueue := "tq1"
 	workerBuildID := "yaaaay"
@@ -691,6 +970,373 @@ func (t *TaskHandlersTestSuite) TestStickyLegacyQueryTaskOnEvictedCache() {
 	params.cache.getWorkflowCache().Delete(task.WorkflowExecution.RunId)
 }
 
+func (t *TaskHandlersTestSuite) TestQueryTaskReplayWithStaleBoundary() {
+	const workflowName = "query-stale-replay-boundary"
+	// Adapted from the timer-to-activity reproduction in https://github.com/temporalio/sdk-go/issues/755.
+	queryWorkflow := func(ctx Context) error {
+		state := "waiting on timer"
+		if err := SetQueryHandler(ctx, "state", func() (string, error) {
+			return state, nil
+		}); err != nil {
+			return err
+		}
+		if err := NewTimer(ctx, 2*time.Minute).Get(ctx, nil); err != nil {
+			return err
+		}
+		state = "waiting on activity"
+		ctx = WithActivityOptions(ctx, ActivityOptions{StartToCloseTimeout: 10 * time.Second})
+		return ExecuteActivity(ctx, "Greeter_Activity").Get(ctx, nil)
+	}
+	t.registry.RegisterWorkflowWithOptions(queryWorkflow, RegisterWorkflowOptions{Name: workflowName})
+
+	events := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+		createTestEventTimerStarted(5, 5),
+		createTestEventTimerFired(6, 5),
+		createTestEventWorkflowTaskScheduled(7, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(8),
+		createTestEventWorkflowTaskCompleted(9, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 7}),
+		createTestEventActivityTaskScheduled(10, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId:   "10",
+			ActivityType: &commonpb.ActivityType{Name: "Greeter_Activity"},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+	}
+	for _, tc := range []struct {
+		name                   string
+		sticky                 bool
+		paginated              bool
+		previousStartedEventID int64
+		futureTaskUnknownFlags bool
+		failFuturePage         bool
+		state                  string
+	}{
+		{name: "full history/first task", previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "full history/second task", previousStartedEventID: 8, state: "waiting on activity"},
+		{name: "evicted sticky cache/first task", sticky: true, previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "evicted sticky cache/second task", sticky: true, previousStartedEventID: 8, state: "waiting on activity"},
+		{name: "paginated cache miss/first task", sticky: true, paginated: true, previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "paginated cache miss/second task", sticky: true, paginated: true, previousStartedEventID: 8, state: "waiting on activity"},
+		{name: "ignore future completion metadata", previousStartedEventID: 3, futureTaskUnknownFlags: true, state: "waiting on timer"},
+		{name: "ignore future history page", sticky: true, previousStartedEventID: 3, failFuturePage: true, state: "waiting on timer"},
+	} {
+		t.Run(tc.name, func() {
+			params := t.getTestWorkerExecutionParams()
+			taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+			task := createWorkflowTaskWithQueries(events[:3], 0, workflowName, nil, false)
+			task.StartedEventId = 3
+			wftask := workflowTask{task: task}
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			completion, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.Require().NoError(err)
+			response := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			t.Require().Len(response.Commands, 1)
+			t.Equal(enumspb.COMMAND_TYPE_START_TIMER, response.Commands[0].GetCommandType())
+
+			params.cache.getWorkflowCache().Delete(task.WorkflowExecution.RunId)
+			// The fetched history must not advance the workflow past the task advertised by the query.
+			queryEvents := events
+			if tc.futureTaskUnknownFlags {
+				queryEvents = append([]*historypb.HistoryEvent(nil), events...)
+				queryEvents[8] = createTestEventWorkflowTaskCompleted(9, &historypb.WorkflowTaskCompletedEventAttributes{
+					ScheduledEventId: 7,
+					SdkMetadata:      &sdk.WorkflowTaskCompletedMetadata{LangUsedFlags: []uint32{^uint32(0)}},
+				})
+			}
+			queryTask := createQueryTask(queryEvents, tc.previousStartedEventID, workflowName, "state")
+			queryTask.WorkflowExecution = task.WorkflowExecution
+			wftask = workflowTask{task: queryTask}
+			pagesLoaded := 0
+			if tc.sticky {
+				queryTask.History = &historypb.History{}
+				wftask.historyIterator = &historyIteratorImpl{
+					iteratorFunc: func(token []byte) (*historypb.History, []byte, error) {
+						pagesLoaded++
+						if tc.failFuturePage {
+							if len(token) == 0 {
+								return &historypb.History{Events: queryEvents[:8]}, []byte("future-page"), nil
+							}
+							return nil, nil, errors.New("query replay fetched history past its boundary")
+						}
+						if tc.paginated {
+							if len(token) == 0 {
+								return &historypb.History{Events: queryEvents[:5]}, []byte("next-page"), nil
+							}
+							return &historypb.History{Events: queryEvents[5:]}, nil, nil
+						}
+						return &historypb.History{Events: queryEvents}, nil, nil
+					},
+				}
+			}
+			wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
+			completion, err = taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.Require().NoError(err)
+			t.verifyQueryResult(completion, tc.state)
+			if tc.paginated {
+				t.Equal(2, pagesLoaded)
+			} else if tc.sticky {
+				t.Equal(1, pagesLoaded)
+			}
+		})
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestQueryTaskReplayWithInProgressWorkflowTask() {
+	const workflowName = "query-in-progress-workflow-task"
+	sideEffectCalls := 0
+	queryWorkflow := func(ctx Context) error {
+		state := "waiting on timer"
+		if err := SetQueryHandler(ctx, "state", func() (string, error) {
+			return state, nil
+		}); err != nil {
+			return err
+		}
+		if err := NewTimer(ctx, 2*time.Minute).Get(ctx, nil); err != nil {
+			return err
+		}
+		var result int
+		if err := SideEffect(ctx, func(Context) interface{} {
+			sideEffectCalls++
+			return 42
+		}).Get(&result); err != nil {
+			return err
+		}
+		state = "after side effect"
+		return NewTimer(ctx, time.Minute).Get(ctx, nil)
+	}
+	t.registry.RegisterWorkflowWithOptions(queryWorkflow, RegisterWorkflowOptions{Name: workflowName})
+	events := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+		createTestEventTimerStarted(5, 5),
+		createTestEventTimerFired(6, 5),
+		createTestEventWorkflowTaskScheduled(7, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(8),
+		createTestEventWorkflowTaskCompleted(9, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 7}),
+		createTestEventSideEffectMarker(10, 9, 1, 42),
+		createTestEventTimerStarted(11, 11),
+	}
+	for _, tc := range []struct {
+		name                   string
+		eventEnd               int
+		previousStartedEventID int64
+		paginated              bool
+		state                  string
+	}{
+		{name: "scheduled", eventEnd: 7, previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "started", eventEnd: 8, previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "completed after query boundary", eventEnd: 11, previousStartedEventID: 3, state: "waiting on timer"},
+		{name: "completed at query boundary", eventEnd: 11, previousStartedEventID: 8, state: "after side effect"},
+		{name: "marker on next page", eventEnd: 11, previousStartedEventID: 8, paginated: true, state: "after side effect"},
+	} {
+		t.Run(tc.name, func() {
+			task := createQueryTask(nil, tc.previousStartedEventID, workflowName, "state")
+			wftask := workflowTask{
+				task: task,
+				historyIterator: &historyIteratorImpl{
+					iteratorFunc: func(token []byte) (*historypb.History, []byte, error) {
+						if tc.paginated {
+							if len(token) == 0 {
+								return &historypb.History{Events: events[:8]}, []byte("next-page"), nil
+							}
+							return &historypb.History{Events: events[8:tc.eventEnd]}, nil, nil
+						}
+						return &historypb.History{Events: events[:tc.eventEnd]}, nil, nil
+					},
+				},
+			}
+			taskHandler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, t.registry)
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			completion, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.Require().NoError(err)
+			t.verifyQueryResult(completion, tc.state)
+			t.Zero(sideEffectCalls, "query replay must not execute side effects")
+		})
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestQueryTaskReplayRequiresAdvertisedTask() {
+	const workflowName = "query-replay-requires-advertised-task"
+	workflowCalls, queryCalls := 0, 0
+	queryWorkflow := func(ctx Context) error {
+		workflowCalls++
+		if err := SetQueryHandler(ctx, "state", func() (string, error) {
+			queryCalls++
+			return "waiting", nil
+		}); err != nil {
+			return err
+		}
+		return Await(ctx, func() bool { return false })
+	}
+	t.registry.RegisterWorkflowWithOptions(queryWorkflow, RegisterWorkflowOptions{Name: workflowName})
+	for _, tc := range []struct {
+		name                   string
+		previousStartedEventID int64
+		taskEnd                *historypb.HistoryEvent
+		paginated              bool
+		workflowCalls          int
+		err                    string
+	}{
+		{name: "no completed task", err: "history did not reach workflow task started at event 0"},
+		{
+			name:                   "advertised task missing",
+			previousStartedEventID: 8,
+			taskEnd:                createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+			workflowCalls:          1,
+			err:                    "history did not reach workflow task started at event 8",
+		},
+		{
+			name:                   "advertised task missing from paginated cache miss",
+			previousStartedEventID: 8,
+			taskEnd:                createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+			paginated:              true,
+			workflowCalls:          1,
+			err:                    "history did not reach workflow task started at event 8",
+		},
+		{name: "advertised task not completed", previousStartedEventID: 3, err: "workflow task started at event 3 has not completed"},
+		{
+			name:                   "advertised task failed",
+			previousStartedEventID: 3,
+			taskEnd:                createTestEventWorkflowTaskFailed(4, &historypb.WorkflowTaskFailedEventAttributes{}),
+			err:                    "workflow task started at event 3 has not completed",
+		},
+	} {
+		t.Run(tc.name, func() {
+			workflowCalls, queryCalls = 0, 0
+			events := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+					TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+				}),
+				createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+				createTestEventWorkflowTaskStarted(3),
+			}
+			if tc.taskEnd != nil {
+				events = append(events, tc.taskEnd)
+			}
+			wftask := workflowTask{task: createQueryTask(events, tc.previousStartedEventID, workflowName, "state")}
+			if tc.paginated {
+				wftask.task.History = &historypb.History{}
+				wftask.historyIterator = &historyIteratorImpl{
+					iteratorFunc: func(token []byte) (*historypb.History, []byte, error) {
+						if len(token) == 0 {
+							return &historypb.History{Events: events[:3]}, []byte("completion"), nil
+						}
+						return &historypb.History{Events: events[3:]}, nil, nil
+					},
+				}
+			}
+			taskHandler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, t.registry)
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			completion, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			t.Require().ErrorContains(err, tc.err)
+			t.Nil(completion)
+			t.Equal(tc.workflowCalls, workflowCalls)
+			t.Zero(queryCalls)
+		})
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestQueryTaskReplayDoesNotProcessPendingSignal() {
+	const workflowName = "query-replay-pending-signal"
+	queryWorkflow := func(ctx Context) error {
+		state := "waiting"
+		if err := SetQueryHandler(ctx, "state", func() (string, error) {
+			return state, nil
+		}); err != nil {
+			return err
+		}
+		GetSignalChannel(ctx, "signal").Receive(ctx, nil)
+		state = "received"
+		return Await(ctx, func() bool { return false })
+	}
+	t.registry.RegisterWorkflowWithOptions(queryWorkflow, RegisterWorkflowOptions{Name: workflowName})
+
+	for _, closeEvent := range []struct {
+		name  string
+		event *historypb.HistoryEvent
+	}{
+		{name: "pending"},
+		{
+			name: "terminated",
+			event: &historypb.HistoryEvent{
+				EventId:   7,
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionTerminatedEventAttributes{
+					WorkflowExecutionTerminatedEventAttributes: &historypb.WorkflowExecutionTerminatedEventAttributes{},
+				},
+			},
+		},
+		{
+			name: "timed out",
+			event: &historypb.HistoryEvent{
+				EventId:   7,
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionTimedOutEventAttributes{
+					WorkflowExecutionTimedOutEventAttributes: &historypb.WorkflowExecutionTimedOutEventAttributes{},
+				},
+			},
+		},
+	} {
+		for _, historyMode := range []string{"full history", "cache miss", "paginated cache miss"} {
+			t.Run(closeEvent.name+"/"+historyMode, func() {
+				events := []*historypb.HistoryEvent{
+					createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+						TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+					}),
+					createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+					createTestEventWorkflowTaskStarted(3),
+					createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+					createTestEventWorkflowExecutionSignaled(5, "signal"),
+					createTestEventWorkflowTaskScheduled(6, &historypb.WorkflowTaskScheduledEventAttributes{}),
+				}
+				if closeEvent.event != nil {
+					events = append(events, closeEvent.event)
+				}
+				task := createQueryTask(events, 3, workflowName, "state")
+				wftask := workflowTask{task: task}
+				if historyMode != "full history" {
+					task.History = &historypb.History{}
+					wftask.historyIterator = &historyIteratorImpl{
+						iteratorFunc: func(token []byte) (*historypb.History, []byte, error) {
+							if historyMode == "paginated cache miss" {
+								if len(token) == 0 {
+									return &historypb.History{Events: events[:5]}, []byte("next-page"), nil
+								}
+								return &historypb.History{Events: events[5:]}, nil, nil
+							}
+							return &historypb.History{Events: events}, nil, nil
+						},
+					}
+				}
+				params := t.getTestWorkerExecutionParams()
+				taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+				wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+				completion, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+				replaying := wfctx.getEventHandler().IsReplaying()
+				wfctx.Unlock(err)
+				t.Require().NoError(err)
+				t.verifyQueryResult(completion, "waiting")
+				t.True(replaying, "query reconstruction must remain replay")
+				t.Nil(params.cache.getWorkflowContext(task.WorkflowExecution.RunId))
+				t.True(wfctx.IsDestroyed())
+			})
+		}
+	}
+}
+
 func (t *TaskHandlersTestSuite) TestWorkflowTask_ActivityTaskScheduled() {
 	// Schedule an activity and see if we complete workflow.
 	taskQueue := "tq1"
@@ -735,6 +1381,96 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_ActivityTaskScheduled() {
 	t.Equal(1, len(response.Commands))
 	t.Equal(enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, response.Commands[0].GetCommandType())
 	t.NotNil(response.Commands[0].GetCompleteWorkflowExecutionCommandAttributes())
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_ValidateActivityTypeOnSchedule() {
+	for _, tc := range []struct {
+		name         string
+		recordedType string
+		wantMismatch bool
+	}{
+		{"same type", "Greeter_Activity", false},
+		{"changed prefix", "old.package.Greeter_Activity", false},
+		{"different type", "Other_Activity", true},
+	} {
+		t.Run(tc.name, func() {
+			taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
+			events := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+				createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+				createTestEventWorkflowTaskStarted(3),
+				createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+				createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+					ActivityId: "0", ActivityType: &commonpb.ActivityType{Name: tc.recordedType}, TaskQueue: taskQueue,
+				}),
+				createTestEventActivityTaskStarted(6, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5}),
+				createTestEventActivityTaskCompleted(7, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5}),
+			}
+			wftask := workflowTask{task: createWorkflowTask(events, 3, "HelloWorld_Workflow")}
+			handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, t.registry)
+			wfctx := t.mustWorkflowContextImpl(&wftask, handler)
+			completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+			if tc.wantMismatch {
+				t.Require().ErrorContains(err, `[TMPRL1100] activity type mismatch at scheduled event 5 (activity ID "0"): history recorded "Other_Activity", workflow scheduled "Greeter_Activity"`)
+				t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
+				t.Nil(completion)
+				return
+			}
+			t.Require().NoError(err)
+			response := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+			t.Require().Len(response.Commands, 1)
+			t.Equal(enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION, response.Commands[0].GetCommandType())
+		})
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_ReorderedActivitiesWithExplicitIDs() {
+	const workflowName = "reorderedActivitiesWithExplicitIDs"
+	registry := newRegistry()
+	registry.RegisterWorkflowWithOptions(func(ctx Context) (string, error) {
+		// History scheduled A then B in the same task; replay schedules B then A.
+		futureB := ExecuteActivity(WithActivityOptions(ctx, ActivityOptions{ActivityID: "id-b", StartToCloseTimeout: time.Minute}), "ActivityB")
+		futureA := ExecuteActivity(WithActivityOptions(ctx, ActivityOptions{ActivityID: "id-a", StartToCloseTimeout: time.Minute}), "ActivityA")
+		var a, b string
+		if err := futureB.Get(ctx, &b); err != nil {
+			return "", err
+		}
+		if err := futureA.Get(ctx, &a); err != nil {
+			return "", err
+		}
+		return a + b, nil
+	}, RegisterWorkflowOptions{Name: workflowName})
+	dc := converter.GetDefaultDataConverter()
+	resultA, err := dc.ToPayloads("A")
+	t.Require().NoError(err)
+	resultB, err := dc.ToPayloads("B")
+	t.Require().NoError(err)
+	taskQueue := &taskqueuepb.TaskQueue{Name: "tq1"}
+	events := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3}),
+		createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId: "id-a", ActivityType: &commonpb.ActivityType{Name: "ActivityA"}, TaskQueue: taskQueue,
+		}),
+		createTestEventActivityTaskScheduled(6, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId: "id-b", ActivityType: &commonpb.ActivityType{Name: "ActivityB"}, TaskQueue: taskQueue,
+		}),
+		createTestEventActivityTaskStarted(7, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5}),
+		createTestEventActivityTaskCompleted(8, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5, StartedEventId: 7, Result: resultA}),
+		createTestEventActivityTaskStarted(9, &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 6}),
+		createTestEventActivityTaskCompleted(10, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 6, StartedEventId: 9, Result: resultB}),
+	}
+	wftask := workflowTask{task: createWorkflowTask(events, 3, workflowName)}
+	handler := newWorkflowTaskHandler(t.getTestWorkerExecutionParams(), nil, registry)
+	wfctx := t.mustWorkflowContextImpl(&wftask, handler)
+	completion, err := handler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	t.Require().ErrorContains(err, `[TMPRL1100] activity ID mismatch at scheduled event 5: history recorded "id-a", workflow scheduled "id-b"`)
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
+	t.Nil(completion)
 }
 
 func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_Sticky() {
@@ -802,12 +1538,13 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_NonSticky() {
 		createTestEventActivityTaskStarted(6, &historypb.ActivityTaskStartedEventAttributes{}),
 		createTestEventActivityTaskCompleted(7, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5}),
 		createTestEventWorkflowTaskStarted(8),
-		createTestEventWorkflowExecutionSignaled(9, "test-signal"),
+		createTestEventWorkflowTaskCompleted(9, &historypb.WorkflowTaskCompletedEventAttributes{}),
+		createTestEventWorkflowExecutionSignaled(10, "test-signal"),
 	}
 	params := t.getTestWorkerExecutionParams()
 
-	// query after first workflow task (notice the previousStartEventID is always the last eventID for query task)
-	task := createQueryTask(testEvents[0:3], 3, "HelloWorld_Workflow", queryType)
+	// Query boundaries refer to the last completed workflow task's started event.
+	task := createQueryTask(testEvents[0:5], 3, "HelloWorld_Workflow", queryType)
 	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
 	wftask := workflowTask{task: task}
 	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
@@ -816,7 +1553,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_NonSticky() {
 	t.verifyQueryResult(response, "waiting-activity-result")
 
 	// query after activity task complete but before second workflow task started
-	task = createQueryTask(testEvents[0:7], 7, "HelloWorld_Workflow", queryType)
+	task = createQueryTask(testEvents[0:7], 3, "HelloWorld_Workflow", queryType)
 	taskHandler = newWorkflowTaskHandler(params, nil, t.registry)
 	wftask = workflowTask{task: task}
 	wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
@@ -825,7 +1562,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_NonSticky() {
 	t.verifyQueryResult(response, "waiting-activity-result")
 
 	// query after second workflow task
-	task = createQueryTask(testEvents[0:8], 8, "HelloWorld_Workflow", queryType)
+	task = createQueryTask(testEvents[0:9], 8, "HelloWorld_Workflow", queryType)
 	taskHandler = newWorkflowTaskHandler(params, nil, t.registry)
 	wftask = workflowTask{task: task}
 	wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
@@ -834,7 +1571,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_NonSticky() {
 	t.verifyQueryResult(response, "done")
 
 	// query after second workflow task with extra events
-	task = createQueryTask(testEvents[0:9], 9, "HelloWorld_Workflow", queryType)
+	task = createQueryTask(testEvents, 8, "HelloWorld_Workflow", queryType)
 	taskHandler = newWorkflowTaskHandler(params, nil, t.registry)
 	wftask = workflowTask{task: task}
 	wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
@@ -842,7 +1579,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryWorkflow_NonSticky() {
 	wfctx.Unlock(err)
 	t.verifyQueryResult(response, "done")
 
-	task = createQueryTask(testEvents[0:9], 9, "HelloWorld_Workflow", "invalid-query-type")
+	task = createQueryTask(testEvents, 8, "HelloWorld_Workflow", "invalid-query-type")
 	taskHandler = newWorkflowTaskHandler(params, nil, t.registry)
 	wftask = workflowTask{task: task}
 	wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
@@ -864,6 +1601,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryResponseForwardsPollerGrou
 			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
 		}),
 		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
 	}
 	task := createQueryTask(testEvents, 3, "HelloWorld_Workflow", queryType)
 	task.PollerGroupId = "test-poller-group-42"
@@ -874,7 +1612,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_QueryResponseForwardsPollerGrou
 	response, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
 	wfctx.Unlock(err)
 	t.NoError(err)
-	t.NotNil(response)
+	t.verifyQueryResult(response, "waiting-activity-result")
 
 	queryResp, ok := response.rawRequest.(*workflowservice.RespondQueryTaskCompletedRequest)
 	t.True(ok)
@@ -923,7 +1661,7 @@ func (t *TaskHandlersTestSuite) TestCacheEvictionWhenErrorOccurs() {
 
 	t.Error(err)
 	t.Nil(request)
-	t.Contains(err.Error(), "nondeterministic")
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
 
 	// There should be nothing in the cache.
 	t.EqualValues(params.cache.getWorkflowCache().Size(), 0)
@@ -1125,7 +1863,7 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_NondeterministicDetection() {
 	wfctx.Unlock(err)
 	t.Error(err)
 	t.Nil(request)
-	t.Contains(err.Error(), "nondeterministic")
+	t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
 
 	// now, create a new task handler with fail nondeterministic workflow policy
 	// and verify that it handles the mismatching history correctly.
@@ -1205,6 +1943,654 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkflowPanics() {
 	t.Error(err)
 	_, ok := err.(*workflowPanicError)
 	t.True(ok)
+}
+
+// wftFailureCodec returns encodeErr and decodeErr from every call.
+type wftFailureCodec struct {
+	encodeErr error
+	decodeErr error
+}
+
+func (c *wftFailureCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, c.encodeErr
+}
+
+func (c *wftFailureCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, c.decodeErr
+}
+
+// matchEncodeFailCodec fails Encode only for payloads containing match.
+type matchEncodeFailCodec struct {
+	match     string
+	encodeErr error
+}
+
+func (c *matchEncodeFailCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	for _, p := range payloads {
+		if bytes.Contains(p.GetData(), []byte(c.match)) {
+			return payloads, c.encodeErr
+		}
+	}
+	return payloads, nil
+}
+
+func (c *matchEncodeFailCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
+func (t *TaskHandlersTestSuite) processMatchEncodeFailure(workflowName, match string, policy WorkflowPanicPolicy, cause error) (*workflowTaskCompletion, error) {
+	return t.processMatchEncodeFailureWithHistory(workflowName, match, policy, cause, []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskStarted(3),
+	})
+}
+
+func (t *TaskHandlersTestSuite) processMatchEncodeFailureWithHistory(workflowName, match string, policy WorkflowPanicPolicy, cause error, testEvents []*historypb.HistoryEvent) (*workflowTaskCompletion, error) {
+	return t.processMatchEncodeError(workflowName, match, policy, converter.NewWorkflowTaskFailureError(cause), testEvents)
+}
+
+func (t *TaskHandlersTestSuite) processMatchEncodeError(workflowName, match string, policy WorkflowPanicPolicy, encodeErr error, testEvents []*historypb.HistoryEvent) (*workflowTaskCompletion, error) {
+	task := createWorkflowTask(testEvents, 0, workflowName)
+	params := t.getTestWorkerExecutionParams()
+	params.WorkflowPanicPolicy = policy
+	params.DataConverter = converter.NewCodecDataConverter(
+		converter.GetDefaultDataConverter(),
+		&matchEncodeFailCodec{match: match, encodeErr: encodeErr},
+	)
+	params.FailureConverter = NewDefaultFailureConverter(DefaultFailureConverterOptions{
+		DataConverter: params.DataConverter,
+	})
+	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+	wftask := workflowTask{task: task}
+	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	return request, err
+}
+
+func (t *TaskHandlersTestSuite) processInputDecodeFailure(policy WorkflowPanicPolicy, decodeErr error) (*workflowTaskCompletion, error) {
+	input, err := converter.GetDefaultDataConverter().ToPayloads([]byte("test-input"))
+	t.NoError(err)
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			Input:     input,
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskStarted(3),
+	}
+	task := createWorkflowTask(testEvents, 0, "HelloWorld_Workflow")
+	params := t.getTestWorkerExecutionParams()
+	params.WorkflowPanicPolicy = policy
+	params.DataConverter = converter.NewCodecDataConverter(
+		converter.GetDefaultDataConverter(),
+		&wftFailureCodec{decodeErr: decodeErr},
+	)
+
+	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+	wftask := workflowTask{task: task}
+	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	return request, err
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_InputDecode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure: 503")
+		request, err := t.processInputDecodeFailure(policy, converter.NewWorkflowTaskFailureError(cause))
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+		// The SDK's decode context must survive.
+		t.ErrorContains(err, "unable to decode the workflow function input payload", "policy %v", policy)
+		t.ErrorContains(err, "HelloWorld_Workflow", "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) processActivityResultDecodeFailure(workflowName string, policy WorkflowPanicPolicy, cause error) (*workflowTaskCompletion, error) {
+	// The codec is skipped for nil payloads, so the result must be non-nil.
+	activityResult, err := converter.GetDefaultDataConverter().ToPayloads([]byte("activity-result"))
+	t.NoError(err)
+	return t.processResultDecodeFailure(workflowName, policy, cause,
+		createTestEventActivityTaskScheduled(5, &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId:   "0",
+			ActivityType: &commonpb.ActivityType{Name: "Greeter_Activity"},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: "tq1"},
+		}),
+		createTestEventActivityTaskStarted(6, &historypb.ActivityTaskStartedEventAttributes{}),
+		createTestEventActivityTaskCompleted(7, &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 5, Result: activityResult}),
+	)
+}
+
+// processResultDecodeFailure runs a first task that schedules the operation,
+// then a second task that delivers resultEvents (starting at event ID 5).
+func (t *TaskHandlersTestSuite) processResultDecodeFailure(workflowName string, policy WorkflowPanicPolicy, cause error, resultEvents ...*historypb.HistoryEvent) (*workflowTaskCompletion, error) {
+	taskQueue := "tq1"
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue}}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue}}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2}),
+	}
+	testEvents = append(testEvents, resultEvents...)
+	testEvents = append(testEvents, createTestEventWorkflowTaskStarted(int64(len(testEvents)+1)))
+	params := t.getTestWorkerExecutionParams()
+	params.WorkflowPanicPolicy = policy
+	params.DataConverter = converter.NewCodecDataConverter(
+		converter.GetDefaultDataConverter(),
+		&wftFailureCodec{decodeErr: converter.NewWorkflowTaskFailureError(cause)},
+	)
+	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+
+	task := createWorkflowTask(testEvents[0:3], 0, workflowName)
+	wftask := workflowTask{task: task}
+	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	t.NoError(err)
+	response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	t.Len(response.Commands, 1)
+
+	task = createWorkflowTask(testEvents, 3, workflowName)
+	wftask = workflowTask{task: task}
+	wfctx = t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err = taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	return request, err
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ActivityResultDecode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure on activity result: 503")
+		request, err := t.processActivityResultDecodeFailure("HelloWorld_Workflow", policy, cause)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ActivityResultDecodeHandled() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure on activity result: 503")
+		request, err := t.processActivityResultDecodeFailure("CodecSwallowActivityResult_Workflow", policy, cause)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ChildAndNexusResultDecodeHandled() {
+	result, err := converter.GetDefaultDataConverter().ToPayloads("result")
+	t.NoError(err)
+	child := &commonpb.WorkflowExecution{WorkflowId: "codec-child-1", RunId: "child-run"}
+	childType := &commonpb.WorkflowType{Name: "HelloWorld_Workflow"}
+	cases := map[string]struct {
+		start  func(ctx Context) Future
+		events []*historypb.HistoryEvent
+	}{
+		"Child": {
+			start: func(ctx Context) Future {
+				ctx = WithChildWorkflowOptions(ctx, ChildWorkflowOptions{WorkflowID: child.WorkflowId, WorkflowExecutionTimeout: time.Minute})
+				return ExecuteChildWorkflow(ctx, childType.Name)
+			},
+			events: []*historypb.HistoryEvent{
+				createTestEventStartChildWorkflowExecutionInitiated(5, &historypb.StartChildWorkflowExecutionInitiatedEventAttributes{
+					WorkflowId: child.WorkflowId, WorkflowType: childType, TaskQueue: &taskqueuepb.TaskQueue{Name: "tq1"},
+				}),
+				createTestEventChildWorkflowExecutionStarted(6, &historypb.ChildWorkflowExecutionStartedEventAttributes{
+					InitiatedEventId: 5, WorkflowExecution: child, WorkflowType: childType,
+				}),
+				{
+					EventId:   7,
+					EventType: enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED,
+					Attributes: &historypb.HistoryEvent_ChildWorkflowExecutionCompletedEventAttributes{ChildWorkflowExecutionCompletedEventAttributes: &historypb.ChildWorkflowExecutionCompletedEventAttributes{
+						InitiatedEventId: 5, StartedEventId: 6, WorkflowExecution: child, WorkflowType: childType, Result: result,
+					}},
+				},
+			},
+		},
+		"Nexus": {
+			start: func(ctx Context) Future {
+				return NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "op", "input", NexusOperationOptions{})
+			},
+			events: []*historypb.HistoryEvent{
+				{
+					EventId:   5,
+					EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+					Attributes: &historypb.HistoryEvent_NexusOperationScheduledEventAttributes{NexusOperationScheduledEventAttributes: &historypb.NexusOperationScheduledEventAttributes{
+						Endpoint: "endpoint", Service: "service", Operation: "op",
+					}},
+				},
+				{
+					EventId:   6,
+					EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED,
+					Attributes: &historypb.HistoryEvent_NexusOperationCompletedEventAttributes{NexusOperationCompletedEventAttributes: &historypb.NexusOperationCompletedEventAttributes{
+						ScheduledEventId: 5, Result: result.Payloads[0],
+					}},
+				},
+			},
+		},
+	}
+	for name, c := range cases {
+		workflowName := "CodecHandleResultDecode_" + name
+		start := c.start
+		t.registry.RegisterWorkflowWithOptions(func(ctx Context, _ []byte) error {
+			var out string
+			_ = start(ctx).Get(ctx, &out)
+			return nil
+		}, RegisterWorkflowOptions{Name: workflowName})
+		for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+			cause := errors.New("transient codec failure: 503")
+			request, err := t.processResultDecodeFailure(workflowName, policy, cause, c.events...)
+			t.assertCodecWorkflowTaskFailure(request, err, cause, "%s policy %v", workflowName, policy)
+		}
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ActivityArgEncode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		testEvents := []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskStarted(3),
+		}
+		task := createWorkflowTask(testEvents, 0, "CodecEncodeArg_Workflow")
+		params := t.getTestWorkerExecutionParams()
+		params.WorkflowPanicPolicy = policy
+		cause := errors.New("transient codec failure on activity args: 503")
+		params.DataConverter = converter.NewCodecDataConverter(
+			converter.GetDefaultDataConverter(),
+			&wftFailureCodec{encodeErr: converter.NewWorkflowTaskFailureError(cause)},
+		)
+		taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+		wftask := workflowTask{task: task}
+		wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+		request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+		wfctx.Unlock(err)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ChildWorkflowArgEncode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		testEvents := []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskStarted(3),
+		}
+		task := createWorkflowTask(testEvents, 0, "CodecChildArg_Workflow")
+		params := t.getTestWorkerExecutionParams()
+		params.WorkflowPanicPolicy = policy
+		cause := errors.New("transient codec failure on child workflow args: 503")
+		params.DataConverter = converter.NewCodecDataConverter(
+			converter.GetDefaultDataConverter(),
+			&wftFailureCodec{encodeErr: converter.NewWorkflowTaskFailureError(cause)},
+		)
+		taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+		wftask := workflowTask{task: task}
+		wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+		request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+		wfctx.Unlock(err)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_ChildWorkflowArgEncodeUnpropagated() {
+	for _, workflowName := range []string{"CodecIgnoreChildArg_Workflow", "CodecHandleChildArg_Workflow"} {
+		for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+			testEvents := []*historypb.HistoryEvent{
+				createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+				createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+				createTestEventWorkflowTaskStarted(3),
+			}
+			task := createWorkflowTask(testEvents, 0, workflowName)
+			params := t.getTestWorkerExecutionParams()
+			params.WorkflowPanicPolicy = policy
+			cause := errors.New("transient codec failure on unpropagated child workflow args: 503")
+			params.DataConverter = converter.NewCodecDataConverter(
+				converter.GetDefaultDataConverter(),
+				&wftFailureCodec{encodeErr: converter.NewWorkflowTaskFailureError(cause)},
+			)
+			taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+			wftask := workflowTask{task: task}
+			wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+			request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+			wfctx.Unlock(err)
+
+			t.assertCodecWorkflowTaskFailure(request, err, cause, "%s policy %v", workflowName, policy)
+		}
+	}
+}
+
+// Summary encoding otherwise panics with a formatted string, dropping the marker.
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_SideEffectSummaryEncode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure on side effect summary: 503")
+		request, err := t.processMatchEncodeFailure("CodecSideEffectSummary_Workflow", sideEffectSummaryMatch, policy, cause)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_MutableSideEffectSummaryEncode() {
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure on mutable side effect summary: 503")
+		request, err := t.processMatchEncodeFailure("CodecMutableSideEffectSummary_Workflow", mutableSideEffectSummaryMatch, policy, cause)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecUnmarkedDecodeError_FailsWorkflow() {
+	request, err := t.processInputDecodeFailure(BlockWorkflow, errors.New("plain unmarked codec failure"))
+
+	t.NoError(err)
+	t.NotNil(request)
+	r, ok := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	t.True(ok)
+	t.Equal(1, len(r.Commands))
+	t.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, r.Commands[0].GetCommandType())
+}
+
+// Only markers returned by a PayloadCodec are honored.
+func (t *TaskHandlersTestSuite) TestWorkflowTask_WorkflowTaskFailureErrorReturnedDirectly_FailsWorkflow() {
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskStarted(3),
+	}
+	task := createWorkflowTask(testEvents, 0, "ReturnWorkflowTaskFailureMarker_Workflow")
+	params := t.getTestWorkerExecutionParams()
+	params.WorkflowPanicPolicy = BlockWorkflow
+	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+	wftask := workflowTask{task: task}
+	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+
+	t.NoError(err)
+	t.NotNil(request)
+	r, ok := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	t.True(ok)
+	t.Equal(1, len(r.Commands))
+	t.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, r.Commands[0].GetCommandType())
+}
+
+const encodeFailMatch = "codec-encode-fail"
+
+func (t *TaskHandlersTestSuite) assertCodecWorkflowTaskFailure(request *workflowTaskCompletion, err, cause error, msgAndArgs ...any) {
+	t.Error(err, msgAndArgs...)
+	t.Nil(request, msgAndArgs...)
+	var marker *converter.WorkflowTaskFailureError
+	t.True(errors.As(err, &marker), msgAndArgs...)
+	t.True(errors.Is(err, cause), msgAndArgs...)
+	var panicErr *PanicError
+	t.False(errors.As(err, &panicErr), msgAndArgs...)
+	var workflowPanicErr *workflowPanicError
+	t.False(errors.As(err, &workflowPanicErr), msgAndArgs...)
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_FutureEncodeSites() {
+	activityCtx := func(ctx Context, summary string) Context {
+		return WithActivityOptions(ctx, ActivityOptions{
+			TaskQueue:              "taskQueue",
+			ScheduleToStartTimeout: time.Minute,
+			StartToCloseTimeout:    time.Minute,
+			Summary:                summary,
+		})
+	}
+	childCtx := func(ctx Context, opts ChildWorkflowOptions) Context {
+		opts.WorkflowID = "codec-child-1"
+		opts.WorkflowExecutionTimeout = time.Minute
+		return WithChildWorkflowOptions(ctx, opts)
+	}
+	sites := map[string]func(ctx Context) Future{
+		"SignalExternalInput": func(ctx Context) Future {
+			return SignalExternalWorkflow(ctx, "target-wf", "", "signal", encodeFailMatch)
+		},
+		"NexusInput": func(ctx Context) Future {
+			return NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "op", encodeFailMatch, NexusOperationOptions{})
+		},
+		"NexusSummary": func(ctx Context) Future {
+			return NewNexusClient("endpoint", "service").ExecuteOperation(ctx, "op", "input", NexusOperationOptions{Summary: encodeFailMatch})
+		},
+		"ActivitySummary": func(ctx Context) Future {
+			return ExecuteActivity(activityCtx(ctx, encodeFailMatch), "Greeter_Activity")
+		},
+		"ChildSummary": func(ctx Context) Future {
+			return ExecuteChildWorkflow(childCtx(ctx, ChildWorkflowOptions{StaticSummary: encodeFailMatch}), "HelloWorld_Workflow")
+		},
+	}
+	for site, start := range sites {
+		ignoreName := "CodecIgnoreFuture_" + site
+		handleName := "CodecHandleFuture_" + site
+		t.registry.RegisterWorkflowWithOptions(func(ctx Context, _ []byte) error {
+			start(ctx)
+			return nil
+		}, RegisterWorkflowOptions{Name: ignoreName})
+		t.registry.RegisterWorkflowWithOptions(func(ctx Context, _ []byte) error {
+			_ = start(ctx).Get(ctx, nil)
+			return nil
+		}, RegisterWorkflowOptions{Name: handleName})
+		for _, workflowName := range []string{ignoreName, handleName} {
+			for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+				cause := errors.New("transient codec failure: 503")
+				request, err := t.processMatchEncodeFailure(workflowName, encodeFailMatch, policy, cause)
+				t.assertCodecWorkflowTaskFailure(request, err, cause, "%s policy %v", workflowName, policy)
+			}
+		}
+	}
+}
+
+// Unmarked errors at these sites are still returned from Get.
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecUnmarkedEncodeError_ReturnedFromFuture() {
+	t.registry.RegisterWorkflowWithOptions(func(ctx Context, _ []byte) error {
+		return SignalExternalWorkflow(ctx, "target-wf", "", "signal", encodeFailMatch).Get(ctx, nil)
+	}, RegisterWorkflowOptions{Name: "CodecUnmarkedSignalExternalInput_Workflow"})
+	request, err := t.processMatchEncodeError("CodecUnmarkedSignalExternalInput_Workflow", encodeFailMatch, BlockWorkflow,
+		errors.New("plain unmarked codec failure"), []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskStarted(3),
+		})
+
+	t.NoError(err)
+	r := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	t.Len(r.Commands, 1)
+	t.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, r.Commands[0].GetCommandType())
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_CompletionEncodeSites() {
+	sites := map[string]func(ctx Context) (string, error){
+		"WorkflowResult": func(Context) (string, error) {
+			return encodeFailMatch, nil
+		},
+		"ContinueAsNewInput": func(ctx Context) (string, error) {
+			return "", NewContinueAsNewError(ctx, "HelloWorld_Workflow", encodeFailMatch)
+		},
+		"FailureDetails": func(Context) (string, error) {
+			return "", NewApplicationError("failed", "type", false, nil, encodeFailMatch)
+		},
+		"TimerSummary": func(ctx Context) (string, error) {
+			return "", NewTimerWithOptions(ctx, time.Minute, TimerOptions{Summary: encodeFailMatch}).Get(ctx, nil)
+		},
+		"SideEffectValue": func(ctx Context) (string, error) {
+			SideEffect(ctx, func(Context) any { return encodeFailMatch })
+			return "", nil
+		},
+		"MutableSideEffectValue": func(ctx Context) (string, error) {
+			MutableSideEffect(ctx, "mse-id", func(Context) any { return encodeFailMatch }, func(a, b any) bool { return a == b })
+			return "", nil
+		},
+		"VersionMarker": func(ctx Context) (string, error) {
+			GetVersion(ctx, encodeFailMatch, DefaultVersion, 1)
+			return "", nil
+		},
+	}
+	for site, fn := range sites {
+		workflowName := "CodecCompletionEncode_" + site
+		t.registry.RegisterWorkflowWithOptions(fn, RegisterWorkflowOptions{Name: workflowName})
+		for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+			cause := errors.New("transient codec failure: 503")
+			request, err := t.processMatchEncodeFailure(workflowName, encodeFailMatch, policy, cause)
+			t.assertCodecWorkflowTaskFailure(request, err, cause, "%s policy %v", workflowName, policy)
+		}
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_UpdateResultEncode() {
+	t.registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+		if err := SetUpdateHandler(ctx, "update", func(Context) (string, error) {
+			return encodeFailMatch, nil
+		}, UpdateHandlerOptions{}); err != nil {
+			return err
+		}
+		return Await(ctx, func() bool { return false })
+	}, RegisterWorkflowOptions{Name: "CodecUpdateResultEncode_Workflow"})
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure: 503")
+		request, err := t.processMatchEncodeFailureWithHistory("CodecUpdateResultEncode_Workflow", encodeFailMatch, policy, cause, []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowExecutionUpdateAdmitted(2, &historypb.WorkflowExecutionUpdateAdmittedEventAttributes{
+				Request: &updatepb.Request{
+					Meta:  &updatepb.Meta{UpdateId: "update-1"},
+					Input: &updatepb.Input{Name: "update"},
+				},
+			}),
+			createTestEventWorkflowTaskScheduled(3, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+			createTestEventWorkflowTaskStarted(4),
+		})
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+// Getters other than Future.Get return the marker to the workflow.
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_LastCompletionResultReturnedToWorkflow() {
+	t.registry.RegisterWorkflowWithOptions(func(ctx Context) (bool, error) {
+		var last string
+		err := GetLastCompletionResult(ctx, &last)
+		var marker *converter.WorkflowTaskFailureError
+		return errors.As(err, &marker), nil
+	}, RegisterWorkflowOptions{Name: "CodecLastCompletionResult_Workflow"})
+	lastResult, err := converter.GetDefaultDataConverter().ToPayloads("last")
+	t.NoError(err)
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue:            &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			LastCompletionResult: lastResult,
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue}}),
+		createTestEventWorkflowTaskStarted(3),
+	}
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		task := createWorkflowTask(testEvents, 0, "CodecLastCompletionResult_Workflow")
+		params := t.getTestWorkerExecutionParams()
+		params.WorkflowPanicPolicy = policy
+		params.DataConverter = converter.NewCodecDataConverter(
+			converter.GetDefaultDataConverter(),
+			&matchDecodeFailCodec{match: "last", decodeErr: converter.NewWorkflowTaskFailureError(errors.New("transient codec failure: 503"))},
+		)
+		taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+		wftask := workflowTask{task: task}
+		wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+		request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+		wfctx.Unlock(err)
+
+		t.NoError(err, "policy %v", policy)
+		response := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+		t.Len(response.Commands, 1, "policy %v", policy)
+		attrs := response.Commands[0].GetCompleteWorkflowExecutionCommandAttributes()
+		t.NotNil(attrs, "policy %v", policy)
+		var sawMarker bool
+		t.NoError(converter.GetDefaultDataConverter().FromPayloads(attrs.GetResult(), &sawMarker))
+		t.True(sawMarker, "policy %v", policy)
+	}
+}
+
+// matchDecodeFailCodec fails Decode only for payloads containing match.
+type matchDecodeFailCodec struct {
+	match     string
+	decodeErr error
+}
+
+func (c *matchDecodeFailCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+
+func (c *matchDecodeFailCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	for _, p := range payloads {
+		if bytes.Contains(p.GetData(), []byte(c.match)) {
+			return payloads, c.decodeErr
+		}
+	}
+	return payloads, nil
+}
+
+func (t *TaskHandlersTestSuite) processLocalActivityMarkerEncodeFailure(policy WorkflowPanicPolicy, cause error) (*workflowTaskCompletion, error) {
+	return t.processLocalActivityEncodeFailure("LocalActivityMarkerEncodeFail_Workflow", policy,
+		&wftFailureCodec{encodeErr: converter.NewWorkflowTaskFailureError(cause)})
+}
+
+func (t *TaskHandlersTestSuite) processLocalActivityEncodeFailure(workflowName string, policy WorkflowPanicPolicy, codec converter.PayloadCodec) (*workflowTaskCompletion, error) {
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			WorkflowTaskTimeout: durationpb.New(time.Minute),
+			TaskQueue:           &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(3),
+	}
+
+	task := createWorkflowTask(testEvents, 0, workflowName)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	params := t.getTestWorkerExecutionParams()
+	params.WorkflowPanicPolicy = policy
+	params.WorkerStopChannel = stopCh
+	params.DataConverter = converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), codec)
+	params.FailureConverter = NewDefaultFailureConverter(DefaultFailureConverterOptions{
+		DataConverter: params.DataConverter,
+	})
+
+	taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+	laTunnel := newLocalActivityTunnel(params.WorkerStopChannel)
+	taskHandlerImpl, ok := taskHandler.(*workflowTaskHandlerImpl)
+	t.True(ok)
+	taskHandlerImpl.laTunnel = laTunnel
+
+	laTaskPoller := newLocalActivityPoller(params, laTunnel, nil, nil, stopCh)
+	go func() {
+		task, err := laTaskPoller.PollTask(pollerGroupLease{})
+		if err != nil {
+			return
+		}
+		_ = laTaskPoller.ProcessTask(task)
+	}()
+
+	laResultCh := make(chan *localActivityResult)
+	laRetryCh := make(chan *localActivityTask)
+	wftask := workflowTask{task: task, laResultCh: laResultCh, laRetryCh: laRetryCh}
+	wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+	request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+	wfctx.Unlock(err)
+	return request, err
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_LocalActivityMarkerEncode() {
+	t.registry.RegisterWorkflowWithOptions(
+		func(ctx Context, input []byte) error {
+			ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{ScheduleToCloseTimeout: time.Minute})
+			return ExecuteLocalActivity(ctx, func() error { return nil }).Get(ctx, nil)
+		},
+		RegisterWorkflowOptions{Name: "LocalActivityMarkerEncodeFail_Workflow"},
+	)
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure on local activity marker: 503")
+		request, err := t.processLocalActivityMarkerEncodeFailure(policy, cause)
+
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
 }
 
 func (t *TaskHandlersTestSuite) TestGetWorkflowInfo() {
@@ -2018,8 +3404,8 @@ func TestHeartBeat_NoError(t *testing.T) {
 			Times(2)
 
 		temporalInvoker := newServiceInvoker(
-			nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
-			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil,
+			nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
+			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, nil, 0,
 		)
 		defer temporalInvoker.Close(t.Context(), false)
 
@@ -2053,8 +3439,8 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, func(err error) {}, 0,
-		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil)
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, func(err error) {}, 0,
+		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
 	t.NoError(err)
@@ -2062,6 +3448,30 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 	heartbeatErr := temporalInvoker.Heartbeat(ctx, nil, false)
 	t.NotNil(heartbeatErr)
 	t.IsType(&serviceerror.NotFound{}, heartbeatErr, "heartbeatErr must be of type NotFound.")
+}
+
+func (t *TaskHandlersTestSuite) TestHeartBeat_DeadlineDoesNotCancelActivity() {
+	mockCtrl := gomock.NewController(t.T())
+	mockService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	deadline := serviceerror.NewDeadlineExceeded("persistence timeout")
+	gomock.InOrder(
+		mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, deadline),
+		mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(&workflowservice.RecordActivityTaskHeartbeatResponse{}, nil),
+	)
+
+	ctx, cancel := context.WithCancelCause(t.T().Context())
+	defer cancel(nil)
+	invoker := newServiceInvoker(
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, cancel,
+		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
+	defer invoker.Close(t.T().Context(), false)
+	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
+	t.Require().NoError(err)
+
+	t.ErrorIs(invoker.Heartbeat(ctx, nil, false), deadline)
+	t.Require().NoError(ctx.Err())
+	t.NoError(invoker.Heartbeat(ctx, nil, false))
+	t.NoError(ctx.Err())
 }
 
 func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveError() {
@@ -2074,8 +3484,8 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 	cancelHandler := func(err error) { called = true }
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, cancelHandler,
-		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil)
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, cancelHandler,
+		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
 	t.NoError(err)
@@ -2271,6 +3681,202 @@ func (t *TaskHandlersTestSuite) TestActivityInvokerClientUsesClientService() {
 
 	t.NoError(err)
 	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() {
+	activityName := "activityInputRetrievedAfterWorkerShutdown"
+	t.registry.RegisterActivityWithOptions(
+		func(context.Context) (string, error) { return "done", nil },
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(ErrWorkerShutdown)
+	wep := t.getTestWorkerExecutionParams()
+	wep.BackgroundContext = ctx
+	wep.BackgroundContextCancel = cancel
+	driver := &contextCheckingRetrieveDriver{}
+	storageParams, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
+		Drivers: []converter.StorageDriver{driver},
+	})
+	t.NoError(err)
+	wep.storageParams = storageParams
+
+	mockCtrl := gomock.NewController(t.T())
+	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	input := &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t.T(), passThroughCodec{})}}
+	res, err := activityHandler.Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		Input:                  input,
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Minute),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      "namespace",
+	})
+	t.NoError(err)
+	t.True(driver.retrieved)
+	t.NoError(res.failureErr)
+	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
+}
+
+func (t *TaskHandlersTestSuite) TestActivityFailurePreservedWhenWorkerShutsDownBeforePostprocess() {
+	t.Run("worker shutdown", func() { t.testActivityPostprocessContext(false) })
+	t.Run("caller cancellation", func() { t.testActivityPostprocessContext(true) })
+}
+
+func (t *TaskHandlersTestSuite) testActivityPostprocessContext(cancelCallerDuringVisit bool) {
+	activityName := "activityFailureDuringWorkerShutdown"
+	tt := t.T()
+	type contextKey struct{}
+	deadline := time.Now().Add(time.Hour)
+	deadlineCtx, stopDeadline := context.WithDeadline(context.WithValue(tt.Context(), contextKey{}, "caller"), deadline)
+	defer stopDeadline()
+	callerCtx, cancelCaller := context.WithCancelCause(deadlineCtx)
+	defer cancelCaller(nil)
+	callerCause := errors.New("caller canceled")
+	ctx, cancelWorker := context.WithCancelCause(callerCtx)
+	defer cancelWorker(nil)
+	shutdownActivity := func(context.Context) error {
+		cancelWorker(ErrWorkerShutdown)
+		return NewApplicationErrorWithOptions(
+			"session failed due to worker shutdown",
+			"SessionWorkerShutdown",
+			ApplicationErrorOptions{NonRetryable: true, Details: []any{"detail"}},
+		)
+	}
+	t.registry.RegisterActivityWithOptions(
+		shutdownActivity,
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
+
+	wep := t.getTestWorkerExecutionParams()
+	wep.BackgroundContext = ctx
+	wep.BackgroundContextCancel = cancelWorker
+	wep.activityResponseContext = callerCtx
+	var visited atomic.Bool
+	// Behaves like a visitor doing I/O: it fails if its context is already canceled.
+	wep.outboundPayloadVisitor = visitorFunc(
+		func(vpc *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			visited.Store(true)
+			if err := vpc.Context.Err(); err != nil {
+				return nil, err
+			}
+			if got, ok := vpc.Context.Deadline(); !ok || !got.Equal(deadline) {
+				tt.Errorf("outbound deadline = %v, %t, want %v, true", got, ok, deadline)
+			}
+			if got := vpc.Context.Value(contextKey{}); got != "caller" {
+				tt.Errorf("outbound context value = %v, want caller", got)
+			}
+			target := converter.StorageDriverWorkflowInfo{
+				Namespace: wep.Namespace, WorkflowID: "wID", RunID: "rID", WorkflowType: "wType",
+			}
+			if got := extstore.StorageTargetFromContext(vpc.Context); got != target {
+				tt.Errorf("outbound storage target = %#v, want %#v", got, target)
+			}
+			if cancelCallerDuringVisit {
+				cancelCaller(callerCause)
+				if got := context.Cause(vpc.Context); got != callerCause {
+					tt.Errorf("outbound context cause = %v, want %v", got, callerCause)
+				}
+				return nil, vpc.Context.Err()
+			}
+			return payloads, nil
+		},
+	)
+
+	mockCtrl := gomock.NewController(t.T())
+	client := WorkflowClient{workflowService: workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)}
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	pats := &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:   1,
+		TaskToken: []byte("token"),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wID",
+			RunId:      "rID",
+		},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Minute),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Minute),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      "namespace",
+	}
+
+	res, err := activityHandler.Execute(taskqueue, pats)
+	if err != nil {
+		tt.Fatalf("Execute() error = %v", err)
+	}
+	if !visited.Load() {
+		tt.Fatal("outbound payload visitor was not called")
+	}
+	if cancelCallerDuringVisit {
+		if !errors.Is(res.failureErr, context.Canceled) {
+			tt.Errorf("Execute() failureErr = %v, want context.Canceled", res.failureErr)
+		}
+		return
+	}
+	if res.failureErr != nil {
+		tt.Fatalf("Execute() failureErr = %v, want nil", res.failureErr)
+	}
+	failed, ok := res.response.(*workflowservice.RespondActivityTaskFailedRequest)
+	if !ok {
+		tt.Fatalf("Execute() response type = %T, want *RespondActivityTaskFailedRequest", res.response)
+	}
+	appInfo := failed.Failure.GetApplicationFailureInfo()
+	if got, want := appInfo.GetType(), "SessionWorkerShutdown"; got != want {
+		tt.Errorf("failure type = %q, want %q", got, want)
+	}
+	if !appInfo.GetNonRetryable() {
+		tt.Error("failure is retryable, want non-retryable")
+	}
+}
+
+// contextCheckingRetrieveDriver behaves like a driver doing I/O: it fails if its
+// context is already canceled.
+type contextCheckingRetrieveDriver struct {
+	retrieved bool
+}
+
+func (*contextCheckingRetrieveDriver) Name() string { return "d" }
+func (*contextCheckingRetrieveDriver) Type() string { return "test" }
+
+func (*contextCheckingRetrieveDriver) Store(converter.StorageDriverStoreContext, []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (d *contextCheckingRetrieveDriver) Retrieve(ctx converter.StorageDriverRetrieveContext, claims []converter.StorageDriverClaim) ([]*commonpb.Payload, error) {
+	d.retrieved = true
+	if err := ctx.Context.Err(); err != nil {
+		return nil, err
+	}
+	payloads, err := converter.GetDefaultDataConverter().ToPayloads(make([]any, len(claims))...)
+	if err != nil {
+		return nil, err
+	}
+	return payloads.Payloads, nil
+}
+
+type passThroughCodec struct{}
+
+func (passThroughCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
+}
+func (passThroughCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	return payloads, nil
 }
 
 func (t *TaskHandlersTestSuite) TestActivityCancellationUsesIsCanceledError() {
@@ -2874,6 +4480,7 @@ func TestHistoryIteratorMaxEventID(t *testing.T) {
 			3,
 			metrics.NopHandler,
 			"test-task-queue",
+			0,
 		),
 	}
 
@@ -2882,4 +4489,47 @@ func TestHistoryIteratorMaxEventID(t *testing.T) {
 	_, err = historyIterator.GetNextPage()
 	require.Error(t, err)
 
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_LocalActivityEncodeSites() {
+	sites := map[string]func(ctx Context) error{
+		"Summary": func(ctx Context) error {
+			ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{ScheduleToCloseTimeout: time.Minute, Summary: encodeFailMatch})
+			return ExecuteLocalActivity(ctx, func() error { return nil }).Get(ctx, nil)
+		},
+		"FailureDetails": func(ctx Context) error {
+			ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{
+				ScheduleToCloseTimeout: time.Minute,
+				RetryPolicy:            &RetryPolicy{MaximumAttempts: 1},
+			})
+			return ExecuteLocalActivity(ctx, func() error {
+				return NewApplicationError("failed", "type", true, nil, encodeFailMatch)
+			}).Get(ctx, nil)
+		},
+	}
+	for site, fn := range sites {
+		workflowName := "CodecLocalActivityEncode_" + site
+		t.registry.RegisterWorkflowWithOptions(fn, RegisterWorkflowOptions{Name: workflowName})
+		for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+			cause := errors.New("transient codec failure: 503")
+			request, err := t.processLocalActivityEncodeFailure(workflowName, policy,
+				&matchEncodeFailCodec{match: encodeFailMatch, encodeErr: converter.NewWorkflowTaskFailureError(cause)})
+			t.assertCodecWorkflowTaskFailure(request, err, cause, "%s policy %v", workflowName, policy)
+		}
+	}
+}
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_LocalActivityResultDecodeHandled() {
+	t.registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+		ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{ScheduleToCloseTimeout: time.Minute})
+		var out string
+		_ = ExecuteLocalActivity(ctx, func() (string, error) { return "local-activity-result", nil }).Get(ctx, &out)
+		return nil
+	}, RegisterWorkflowOptions{Name: "CodecHandleLocalActivityResult_Workflow"})
+	for _, policy := range []WorkflowPanicPolicy{BlockWorkflow, FailWorkflow} {
+		cause := errors.New("transient codec failure: 503")
+		request, err := t.processLocalActivityEncodeFailure("CodecHandleLocalActivityResult_Workflow", policy,
+			&matchDecodeFailCodec{match: "local-activity-result", decodeErr: converter.NewWorkflowTaskFailureError(cause)})
+		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
 }

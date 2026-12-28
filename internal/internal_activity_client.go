@@ -365,31 +365,33 @@ type (
 	ClientActivityExecutionDescription struct {
 		ClientActivityExecutionInfo
 		// Raw server response this struct was built from.
-		RawResponse             *workflowservice.DescribeActivityExecutionResponse
-		ScheduleToCloseTimeout  time.Duration
-		ScheduleToStartTimeout  time.Duration
-		StartToCloseTimeout     time.Duration
-		HeartbeatTimeout        time.Duration
-		StartDelay              time.Duration
-		RunState                enumspb.PendingActivityState
-		LastHeartbeatTime       time.Time
-		LastStartedTime         time.Time
-		Attempt                 int32
-		TotalHeartbeatCount     int64
-		RetryPolicy             *RetryPolicy
-		ExpirationTime          time.Time
-		LastWorkerIdentity      string
-		CurrentRetryInterval    time.Duration
-		LastAttemptCompleteTime time.Time
-		NextAttemptScheduleTime time.Time
-		LastDeploymentVersion   *WorkerDeploymentVersion
-		Priority                Priority
-		CanceledReason          string
-		dataConverter           converter.DataConverter
-		failureConverter        converter.FailureConverter
-		inboundPayloadVisitor   PayloadVisitor
-		summary                 string
-		staticDetails           string
+		RawResponse                *workflowservice.DescribeActivityExecutionResponse
+		ScheduleToCloseTimeout     time.Duration
+		ScheduleToStartTimeout     time.Duration
+		StartToCloseTimeout        time.Duration
+		HeartbeatTimeout           time.Duration
+		StartDelay                 time.Duration
+		RunState                   enumspb.PendingActivityState
+		LastHeartbeatTime          time.Time
+		LastStartedTime            time.Time
+		Attempt                    int32
+		TotalHeartbeatCount        int64
+		RetryPolicy                *RetryPolicy
+		ExpirationTime             time.Time
+		LastWorkerIdentity         string
+		CurrentRetryInterval       time.Duration
+		LastAttemptCompleteTime    time.Time
+		NextAttemptScheduleTime    time.Time
+		LastDeploymentVersion      *WorkerDeploymentVersion
+		Priority                   Priority
+		CanceledReason             string
+		dataConverter              converter.DataConverter
+		callerFacingDataConverter  converter.DataConverter // result and heartbeat details; uses the propagated Nexus context, if any
+		failureConverter           converter.FailureConverter
+		inboundPayloadVisitor      PayloadVisitor
+		callerFacingPayloadVisitor PayloadVisitor
+		summary                    string
+		staticDetails              string
 	}
 
 	// clientActivityHandleImpl is the default implementation of ClientActivityHandle.
@@ -416,10 +418,10 @@ func (d *ClientActivityExecutionDescription) GetHeartbeatDetails(valuePtrs ...an
 	if details == nil {
 		return ErrNoData
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, details, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, details, 0); err != nil {
 		return err
 	}
-	return d.dataConverter.FromPayloads(details, valuePtrs...)
+	return d.callerFacingDataConverter.FromPayloads(details, valuePtrs...)
 }
 
 // HasInput returns whether the activity's input is present. Use GetInput to retrieve it.
@@ -461,10 +463,10 @@ func (d *ClientActivityExecutionDescription) GetResult(valuePtr any) error {
 	if !ok {
 		return ErrNoData
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, outcome.Result, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, outcome.Result, 0); err != nil {
 		return err
 	}
-	return d.dataConverter.FromPayloads(outcome.Result, valuePtr)
+	return d.callerFacingDataConverter.FromPayloads(outcome.Result, valuePtr)
 }
 
 // HasOutcomeFailure returns whether the activity closed with a failure and that failure is
@@ -486,7 +488,7 @@ func (d *ClientActivityExecutionDescription) GetOutcomeFailure() error {
 	if !ok {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, outcome.Failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, outcome.Failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(outcome.Failure)
@@ -509,7 +511,7 @@ func (d *ClientActivityExecutionDescription) GetLastFailure() error {
 	if failure == nil {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.callerFacingPayloadVisitor, failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(failure)
@@ -778,14 +780,14 @@ func (wc *WorkflowClient) ListActivities(ctx context.Context, options ClientList
 }
 
 func (wc *WorkflowClient) getListActivitiesPage(ctx context.Context, request *workflowservice.ListActivityExecutionsRequest) (*workflowservice.ListActivityExecutionsResponse, error) {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	return wc.WorkflowService().ListActivityExecutions(grpcCtx, request)
 }
 
 func (wc *WorkflowClient) CountActivities(ctx context.Context, options ClientCountActivitiesOptions) (*ClientCountActivitiesResult, error) {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.CountActivityExecutionsRequest{
@@ -824,18 +826,22 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 	if dataConverter == nil {
 		dataConverter = converter.GetDefaultDataConverter()
 	}
-	dataConverter = converter.WithDataConverterSerializationContext(dataConverter,
-		converter.ActivitySerializationContext{
-			Namespace:    w.client.namespace,
-			ActivityType: in.ActivityType,
-			TaskQueue:    in.Options.TaskQueue,
-		})
+	// Input and metadata use the activity context even when started by a Nexus handler. The propagated
+	// context is sent to the server and only applies to the result and failure.
+	propagatedNexusSerializationContext := propagatedNexusSerializationContextFromGoContext(ctx)
+	serializationContext := converter.ActivitySerializationContext{
+		Namespace:    w.client.namespace,
+		ActivityType: in.ActivityType,
+		TaskQueue:    in.Options.TaskQueue,
+	}
+	dataConverter = converter.WithDataConverterSerializationContext(dataConverter, serializationContext)
 
 	request := &workflowservice.StartActivityExecutionRequest{
-		Namespace:    w.client.namespace,
-		Identity:     w.client.identity,
-		RequestId:    uuid.NewString(),
-		ActivityType: &commonpb.ActivityType{Name: in.ActivityType},
+		Namespace:                           w.client.namespace,
+		Identity:                            w.client.identity,
+		RequestId:                           uuid.NewString(),
+		ActivityType:                        &commonpb.ActivityType{Name: in.ActivityType},
+		PropagatedNexusSerializationContext: propagatedNexusSerializationContext,
 	}
 	// Activity starts from a Nexus handler inherit its normalized request ID. Other
 	// Activity starts keep the fresh request ID initialized above.
@@ -866,7 +872,8 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 	if request.Input, err = encodeArgs(dataConverter, in.Args); err != nil {
 		return nil, err
 	}
-	if request.Header, err = headerPropagated(ctx, w.client.contextPropagators); err != nil {
+	if request.Header, err = headerPropagated(ctx, w.client.contextPropagators, bindHeaderCodec(w.client.headerCodec,
+		serializationContext)); err != nil {
 		return nil, err
 	}
 
@@ -875,11 +882,11 @@ func (w *workflowClientInterceptor) ExecuteActivity(
 		ActivityID:   request.ActivityId,
 		ActivityType: in.ActivityType,
 	})
-	if err := visitProtoPayloads(storeCtx, w.outboundPayloadVisitor, request, 0); err != nil {
+	if err := visitProtoPayloads(storeCtx, w.client.newOutboundPayloadVisitor(dataConverter), request, 0); err != nil {
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	resp, err := w.client.WorkflowService().StartActivityExecution(grpcCtx, request)
@@ -971,7 +978,7 @@ func (w *workflowClientInterceptor) PollActivityResult(
 
 	var resp *workflowservice.PollActivityExecutionResponse
 	for resp.GetOutcome() == nil {
-		grpcCtx, cancel := newGRPCContext(ctx, grpcLongPoll(true), grpcTimeout(pollActivityTimeout), defaultGrpcRetryParameters(ctx))
+		grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, grpcLongPoll(true), grpcTimeout(pollActivityTimeout), defaultGrpcRetryParameters(ctx))
 		var err error
 		resp, err = w.client.WorkflowService().PollActivityExecution(grpcCtx, request)
 		cancel()
@@ -980,15 +987,16 @@ func (w *workflowClientInterceptor) PollActivityResult(
 		}
 	}
 
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+	serializationContext := serializationContextFor(converter.ActivitySerializationContext{Namespace: w.client.namespace},
+		resp.GetPropagatedNexusSerializationContext())
+	dataConverter := converter.WithDataConverterSerializationContext(
+		WithContext(ctx, w.client.dataConverter), serializationContext)
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(dataConverter), resp, 0); err != nil {
 		return nil, err
 	}
 
-	actCtx := converter.ActivitySerializationContext{Namespace: w.client.namespace}
-	dataConverter := converter.WithDataConverterSerializationContext(
-		WithContext(ctx, w.client.dataConverter), actCtx)
 	failureConverter := converter.WithFailureConverterSerializationContext(
-		w.client.failureConverter, actCtx)
+		w.client.failureConverter, serializationContext)
 
 	switch v := resp.GetOutcome().GetValue().(type) {
 	case *activitypb.ActivityExecutionOutcome_Result:
@@ -1004,7 +1012,7 @@ func (w *workflowClientInterceptor) DescribeActivity(
 	ctx context.Context,
 	in *ClientDescribeActivityInput,
 ) (*ClientDescribeActivityOutput, error) {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.DescribeActivityExecutionRequest{
@@ -1031,11 +1039,17 @@ func (w *workflowClientInterceptor) DescribeActivity(
 		lastDeploymentVersion = &v
 	}
 
-	actCtx := converter.ActivitySerializationContext{
+	activityContext := converter.ActivitySerializationContext{
 		Namespace:    w.client.namespace,
 		ActivityType: info.ActivityType.GetName(),
 		TaskQueue:    info.TaskQueue,
 	}
+	// The result, failures, and heartbeat details are returned to a Nexus caller and use its propagated context.
+	resultContext := serializationContextFor(activityContext, info.GetPropagatedNexusSerializationContext())
+	dataConverter := converter.WithDataConverterSerializationContext(
+		WithContext(ctx, w.client.dataConverter), activityContext)
+	callerFacingDataConverter := converter.WithDataConverterSerializationContext(
+		WithContext(ctx, w.client.dataConverter), resultContext)
 
 	return &ClientDescribeActivityOutput{
 		Description: &ClientActivityExecutionDescription{
@@ -1052,31 +1066,32 @@ func (w *workflowClientInterceptor) DescribeActivity(
 				ExecutionDuration:     info.ExecutionDuration.AsDuration(),
 				ExecutionTime:         info.ExecutionTime.AsTime(),
 			},
-			RawResponse:             resp,
-			ScheduleToCloseTimeout:  info.ScheduleToCloseTimeout.AsDuration(),
-			ScheduleToStartTimeout:  info.ScheduleToStartTimeout.AsDuration(),
-			StartToCloseTimeout:     info.StartToCloseTimeout.AsDuration(),
-			HeartbeatTimeout:        info.HeartbeatTimeout.AsDuration(),
-			StartDelay:              info.StartDelay.AsDuration(),
-			RunState:                info.RunState,
-			LastHeartbeatTime:       info.LastHeartbeatTime.AsTime(),
-			LastStartedTime:         info.LastStartedTime.AsTime(),
-			Attempt:                 info.Attempt,
-			TotalHeartbeatCount:     info.TotalHeartbeatCount,
-			RetryPolicy:             convertFromPBRetryPolicy(info.RetryPolicy),
-			ExpirationTime:          info.ExpirationTime.AsTime(),
-			LastWorkerIdentity:      info.LastWorkerIdentity,
-			CurrentRetryInterval:    info.CurrentRetryInterval.AsDuration(),
-			LastAttemptCompleteTime: info.LastAttemptCompleteTime.AsTime(),
-			NextAttemptScheduleTime: info.NextAttemptScheduleTime.AsTime(),
-			LastDeploymentVersion:   lastDeploymentVersion,
-			Priority:                convertFromPBPriority(info.Priority),
-			CanceledReason:          info.CanceledReason,
-			dataConverter: converter.WithDataConverterSerializationContext(
-				WithContext(ctx, w.client.dataConverter), actCtx),
+			RawResponse:               resp,
+			ScheduleToCloseTimeout:    info.ScheduleToCloseTimeout.AsDuration(),
+			ScheduleToStartTimeout:    info.ScheduleToStartTimeout.AsDuration(),
+			StartToCloseTimeout:       info.StartToCloseTimeout.AsDuration(),
+			HeartbeatTimeout:          info.HeartbeatTimeout.AsDuration(),
+			StartDelay:                info.StartDelay.AsDuration(),
+			RunState:                  info.RunState,
+			LastHeartbeatTime:         info.LastHeartbeatTime.AsTime(),
+			LastStartedTime:           info.LastStartedTime.AsTime(),
+			Attempt:                   info.Attempt,
+			TotalHeartbeatCount:       info.TotalHeartbeatCount,
+			RetryPolicy:               convertFromPBRetryPolicy(info.RetryPolicy),
+			ExpirationTime:            info.ExpirationTime.AsTime(),
+			LastWorkerIdentity:        info.LastWorkerIdentity,
+			CurrentRetryInterval:      info.CurrentRetryInterval.AsDuration(),
+			LastAttemptCompleteTime:   info.LastAttemptCompleteTime.AsTime(),
+			NextAttemptScheduleTime:   info.NextAttemptScheduleTime.AsTime(),
+			LastDeploymentVersion:     lastDeploymentVersion,
+			Priority:                  convertFromPBPriority(info.Priority),
+			CanceledReason:            info.CanceledReason,
+			dataConverter:             dataConverter,
+			callerFacingDataConverter: callerFacingDataConverter,
 			failureConverter: converter.WithFailureConverterSerializationContext(
-				w.client.failureConverter, actCtx),
-			inboundPayloadVisitor: w.inboundPayloadVisitor,
+				w.client.failureConverter, resultContext),
+			inboundPayloadVisitor:      w.client.newInboundPayloadVisitor(dataConverter),
+			callerFacingPayloadVisitor: w.client.newInboundPayloadVisitor(callerFacingDataConverter),
 		},
 	}, nil
 }
@@ -1085,7 +1100,7 @@ func (w *workflowClientInterceptor) CancelActivity(
 	ctx context.Context,
 	in *ClientCancelActivityInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.RequestCancelActivityExecutionRequest{
@@ -1104,7 +1119,7 @@ func (w *workflowClientInterceptor) PauseActivity(
 	ctx context.Context,
 	in *ClientPauseActivityInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.PauseActivityExecutionRequest{
@@ -1124,7 +1139,7 @@ func (w *workflowClientInterceptor) UnpauseActivity(
 	ctx context.Context,
 	in *ClientUnpauseActivityInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.UnpauseActivityExecutionRequest{
@@ -1231,7 +1246,7 @@ func (w *workflowClientInterceptor) UpdateActivityOptions(
 		return nil, fmt.Errorf("invalid field mask for ActivityOptions: %w", err)
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.UpdateActivityExecutionOptionsRequest{
@@ -1258,7 +1273,7 @@ func (w *workflowClientInterceptor) TerminateActivity(
 	ctx context.Context,
 	in *ClientTerminateActivityInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.TerminateActivityExecutionRequest{

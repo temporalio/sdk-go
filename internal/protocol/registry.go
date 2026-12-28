@@ -48,3 +48,12 @@ func (r *Registry) ClearCompleted() {
 		}
 	}
 }
+
+// Each calls fn for every registered protocol.
+func (r *Registry) Each(fn func(instID string, inst Instance)) {
+	r.mut.Lock()
+	defer r.mut.Unlock()
+	for instID, inst := range r.instances {
+		fn(instID, inst)
+	}
+}

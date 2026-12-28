@@ -262,6 +262,53 @@ func (s *scheduleClientTestSuite) TestIteratorError() {
 	s.NotNil(err)
 }
 
+func (s *scheduleClientTestSuite) TestIteratorEmptyPages() {
+	request1 := getListSchedulesRequest()
+	response1 := &workflowservice.ListSchedulesResponse{
+		Schedules:     nil,
+		NextPageToken: []byte{1},
+	}
+	request2 := getListSchedulesRequest()
+	request2.NextPageToken = response1.NextPageToken
+	response2 := &workflowservice.ListSchedulesResponse{
+		Schedules: []*schedulepb.ScheduleListEntry{
+			{ScheduleId: "sched-1"},
+		},
+		NextPageToken: []byte{2},
+	}
+	request3 := getListSchedulesRequest()
+	request3.NextPageToken = response2.NextPageToken
+	response3 := &workflowservice.ListSchedulesResponse{
+		Schedules:     nil,
+		NextPageToken: []byte{3},
+	}
+	request4 := getListSchedulesRequest()
+	request4.NextPageToken = response3.NextPageToken
+	response4 := &workflowservice.ListSchedulesResponse{
+		Schedules: []*schedulepb.ScheduleListEntry{
+			{ScheduleId: "sched-2"},
+		},
+		NextPageToken: nil,
+	}
+
+	s.service.EXPECT().ListSchedules(gomock.Any(), request1, gomock.Any()).Return(response1, nil).Times(1)
+	s.service.EXPECT().ListSchedules(gomock.Any(), request2, gomock.Any()).Return(response2, nil).Times(1)
+	s.service.EXPECT().ListSchedules(gomock.Any(), request3, gomock.Any()).Return(response3, nil).Times(1)
+	s.service.EXPECT().ListSchedules(gomock.Any(), request4, gomock.Any()).Return(response4, nil).Times(1)
+
+	var entries []*ScheduleListEntry
+	iter, err := s.client.ScheduleClient().List(context.Background(), ScheduleListOptions{})
+	s.NoError(err)
+	for iter.HasNext() {
+		entry, err := iter.Next()
+		s.NoError(err)
+		entries = append(entries, entry)
+	}
+	s.Equal(2, len(entries))
+	s.Equal("sched-1", entries[0].ID)
+	s.Equal("sched-2", entries[1].ID)
+}
+
 func (s *scheduleClientTestSuite) TestCreateScheduleWorkflowMemoDataConverter() {
 	testFn := func() {
 		dc := iconverter.NewTestDataConverter()

@@ -669,6 +669,36 @@ type (
 	// NOTE: Experimental
 	VersioningOverrideChange = internal.VersioningOverrideChange
 
+	// TimeSkippingConfig is the time skipping (v2) configuration for an execution or a
+	// schedule. Time skipping is a testing facility and is not intended for production
+	// workloads.
+	//
+	// NOTE: Experimental
+	TimeSkippingConfig = internal.TimeSkippingConfig
+
+	// FastForwardConfig is a one-shot fast-forward inside a [TimeSkippingConfig].
+	//
+	// NOTE: Experimental
+	FastForwardConfig = internal.FastForwardConfig
+
+	// TimeSkippingInfo is the server's view of time skipping on an execution or a
+	// schedule, as reported by [ScheduleInfo.TimeSkippingInfo].
+	//
+	// NOTE: Experimental
+	TimeSkippingInfo = internal.TimeSkippingInfo
+
+	// TimeSkippingFastForwardInfo is the server's view of one fast-forward inside a
+	// [TimeSkippingInfo].
+	//
+	// NOTE: Experimental
+	TimeSkippingFastForwardInfo = internal.TimeSkippingFastForwardInfo
+
+	// TimeSkippingConfigChange sets or clears an execution's time skipping
+	// configuration when used with [WorkflowExecutionOptionsChanges].
+	//
+	// NOTE: Experimental
+	TimeSkippingConfigChange = internal.TimeSkippingConfigChange
+
 	// VersioningOverride is a property in [WorkflowExecutionOptions] that changes the versioning
 	// configuration of a specific workflow execution.
 	//
@@ -1363,6 +1393,7 @@ type (
 		RecordActivityHeartbeatWithOptions(ctx context.Context, opts RecordActivityHeartbeatOptions) error
 
 		// RecordActivityHeartbeatByID records heartbeat for an activity.
+		// To heartbeat a Standalone Activity, leave workflowID empty and pass the activity's run ID as runID.
 		// details - is the progress you want to record along with heart beat for this activity. If the activity is canceled,
 		// the error returned will be a CanceledError. If the activity is paused by the server, the error returned will be a
 		// ErrActivityPaused. If the activity is reset by the server, the error returned will be a ErrActivityReset.
@@ -1496,9 +1527,12 @@ type (
 		//  - serviceerror.Internal
 		//  - serviceerror.Unavailable
 		//  - serviceerror.NotFound
+		//
+		// Deprecated: Use DescribeWorkflow and its response's RawResponse field instead.
 		DescribeWorkflowExecution(ctx context.Context, workflowID, runID string) (*workflowservice.DescribeWorkflowExecutionResponse, error)
 
 		// DescribeWorkflow returns information about the specified workflow execution.
+		// The response's RawResponse field contains the full server response.
 		//  - runID can be default(empty string). if empty string then it will pick the last running execution of that workflow ID.
 		//
 		// The errors it can return:
@@ -1830,8 +1864,8 @@ var (
 )
 
 // NewValue creates a new [converter.EncodedValue] which can be used to decode binary data returned by Temporal.  For example:
-// User had Activity.RecordHeartbeat(ctx, "my-heartbeat") and then got response from calling [client.Client.DescribeWorkflowExecution].
-// The response contains binary field PendingActivityInfo.HeartbeatDetails,
+// User had Activity.RecordHeartbeat(ctx, "my-heartbeat") and then got a response from calling [Client.DescribeWorkflow].
+// The response's RawResponse contains the binary field PendingActivityInfo.HeartbeatDetails,
 // which can be decoded by using:
 //
 //	var result string // This need to be same type as the one passed to RecordHeartbeat
@@ -1841,8 +1875,8 @@ func NewValue(data *commonpb.Payloads) converter.EncodedValue {
 }
 
 // NewValues creates a new [converter.EncodedValues] which can be used to decode binary data returned by Temporal. For example:
-// User has Activity.RecordHeartbeat(ctx, "my-heartbeat", 123) and then got a response from calling [client.Client.DescribeWorkflowExecution].
-// The response contains the binary field PendingActivityInfo.HeartbeatDetails,
+// User has Activity.RecordHeartbeat(ctx, "my-heartbeat", 123) and then got a response from calling [Client.DescribeWorkflow].
+// The response's RawResponse contains the binary field PendingActivityInfo.HeartbeatDetails,
 // which can be decoded by using:
 //
 //	var result1 string

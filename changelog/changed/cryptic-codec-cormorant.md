@@ -1,0 +1,1 @@
+**Experimental**: A Workflow or Activity task that fails because a payload codec cannot encode or decode an external storage reference no longer reports the `EXTERNAL_STORAGE_FAILURE` cause; it fails like any other codec failure. Decoding a reference with no storage driver configured (`TMPRL1105`), or to a payload that is not a reference (`TMPRL1106`), is still a storage failure.

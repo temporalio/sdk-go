@@ -46,11 +46,12 @@ type (
 	}
 
 	commandStateMachineBase struct {
-		id      commandID
-		state   commandState
-		history []string
-		data    any
-		helper  *commandsHelper
+		id                commandID
+		state             commandState
+		history           []string
+		data              any
+		helper            *commandsHelper
+		eventGroupMarkers []*sdk.EventGroupMarker
 	}
 
 	activityCommandStateMachine struct {
@@ -62,7 +63,7 @@ type (
 
 	cancelActivityStateMachine struct {
 		*commandStateMachineBase
-		attributes *commandpb.RequestCancelActivityTaskCommandAttributes
+		activity *activityCommandStateMachine
 	}
 
 	timerCommandStateMachine struct {
@@ -80,6 +81,7 @@ type (
 		*commandStateMachineBase
 		attributes    *commandpb.StartChildWorkflowExecutionCommandAttributes
 		startMetadata *sdk.UserMetadata
+		cancelReason  *string
 	}
 
 	naiveCommandStateMachine struct {
@@ -99,6 +101,7 @@ type (
 	// only possible state transition is: CREATED->SENT->COMPLETED
 	markerCommandStateMachine struct {
 		*naiveCommandStateMachine
+		versionMarkerLogicalEventID int64
 	}
 
 	// completeOnSendStateMachine is a generic state machine that transition
@@ -116,6 +119,7 @@ type (
 	// It may never transition to the started state if the operation completes synchronously.
 	// Valid transitions:
 	// commandStateCreated -> commandStateCommandSent
+	// commandStateCreated -> commandStateCanceledBeforeSent
 	// commandStateCommandSent - (NexusOperationScheduled) -> commandStateInitiated
 	// commandStateInitiated - (NexusOperationStarted) -> commandStateStarted
 	// commandStateInitiated - (NexusOperation(Completed|Failed|Canceled|TimedOut)) -> commandStateCompleted
@@ -149,9 +153,11 @@ type (
 	}
 
 	commandsHelper struct {
-		nextCommandEventID int64
-		orderedCommands    *list.List
-		commands           map[commandID]*list.Element
+		nextCommandEventID         int64
+		workflowTaskStartedEventID int64
+		elidedNexusCommands        bool
+		orderedCommands            *list.List
+		commands                   map[commandID]*list.Element
 
 		scheduledEventIDToActivityID     map[int64]string
 		scheduledEventIDToCancellationID map[int64]string
@@ -241,6 +247,15 @@ const (
 	localActivityMarkerDataName       = "data"
 	localActivityResultName           = "result"
 	mutableSideEffectCallCounterName  = "mutable-side-effect-call-counter"
+
+	// versionMarkerLogicalEventIDName is an optional Version marker detail
+	// containing its position in the SDK command ID sequence. If a command is
+	// omitted from history but still consumes a sequence position for compatibility,
+	// the marker's logical position can differ from its history event ID. Replay
+	// accounts for the marker and its optional upsert at the recorded logical
+	// position so other commands keep their original IDs. Histories without this
+	// detail use the marker's history event ID.
+	versionMarkerLogicalEventIDName = "logical-event-id"
 )
 
 func (d commandState) String() string {
@@ -338,11 +353,11 @@ func (h *commandsHelper) newActivityCommandStateMachine(
 	}
 }
 
-func (h *commandsHelper) newCancelActivityStateMachine(attributes *commandpb.RequestCancelActivityTaskCommandAttributes) *cancelActivityStateMachine {
-	base := h.newCommandStateMachineBase(commandTypeRequestCancelActivityTask, strconv.FormatInt(attributes.GetScheduledEventId(), 10))
+func (h *commandsHelper) newCancelActivityStateMachine(activity *activityCommandStateMachine) *cancelActivityStateMachine {
+	base := h.newCommandStateMachineBase(commandTypeRequestCancelActivityTask, activity.attributes.GetActivityId())
 	return &cancelActivityStateMachine{
 		commandStateMachineBase: base,
-		attributes:              attributes,
+		activity:                activity,
 	}
 }
 
@@ -411,33 +426,37 @@ func (h *commandsHelper) newNaiveCommandStateMachine(commandType commandType, id
 	}
 }
 
-func (h *commandsHelper) newMarkerCommandStateMachine(id string, attributes *commandpb.RecordMarkerCommandAttributes, userMetadata *sdk.UserMetadata) *markerCommandStateMachine {
+func (h *commandsHelper) newMarkerCommandStateMachine(id string, attributes *commandpb.RecordMarkerCommandAttributes, userMetadata *sdk.UserMetadata, eventGroupMarkers []*sdk.EventGroupMarker) *markerCommandStateMachine {
 	d := createNewCommandWithMetadata(enumspb.COMMAND_TYPE_RECORD_MARKER, userMetadata)
 	d.Attributes = &commandpb.Command_RecordMarkerCommandAttributes{RecordMarkerCommandAttributes: attributes}
+	d.EventGroupMarkers = eventGroupMarkers
 	return &markerCommandStateMachine{
 		naiveCommandStateMachine: h.newNaiveCommandStateMachine(commandTypeMarker, id, d),
 	}
 }
 
-func (h *commandsHelper) newCancelExternalWorkflowStateMachine(attributes *commandpb.RequestCancelExternalWorkflowExecutionCommandAttributes, cancellationID string) *cancelExternalWorkflowCommandStateMachine {
+func (h *commandsHelper) newCancelExternalWorkflowStateMachine(attributes *commandpb.RequestCancelExternalWorkflowExecutionCommandAttributes, cancellationID string, eventGroupMarkers []*sdk.EventGroupMarker) *cancelExternalWorkflowCommandStateMachine {
 	d := createNewCommand(enumspb.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION)
 	d.Attributes = &commandpb.Command_RequestCancelExternalWorkflowExecutionCommandAttributes{RequestCancelExternalWorkflowExecutionCommandAttributes: attributes}
+	d.EventGroupMarkers = eventGroupMarkers
 	return &cancelExternalWorkflowCommandStateMachine{
 		naiveCommandStateMachine: h.newNaiveCommandStateMachine(commandTypeCancellation, cancellationID, d),
 	}
 }
 
-func (h *commandsHelper) newSignalExternalWorkflowStateMachine(attributes *commandpb.SignalExternalWorkflowExecutionCommandAttributes, signalID string) *signalExternalWorkflowCommandStateMachine {
+func (h *commandsHelper) newSignalExternalWorkflowStateMachine(attributes *commandpb.SignalExternalWorkflowExecutionCommandAttributes, signalID string, eventGroupMarkers []*sdk.EventGroupMarker) *signalExternalWorkflowCommandStateMachine {
 	d := createNewCommand(enumspb.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION)
 	d.Attributes = &commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: attributes}
+	d.EventGroupMarkers = eventGroupMarkers
 	return &signalExternalWorkflowCommandStateMachine{
 		naiveCommandStateMachine: h.newNaiveCommandStateMachine(commandTypeSignal, signalID, d),
 	}
 }
 
-func (h *commandsHelper) newUpsertSearchAttributesStateMachine(attributes *commandpb.UpsertWorkflowSearchAttributesCommandAttributes, upsertID string) *completeOnSendStateMachine {
+func (h *commandsHelper) newUpsertSearchAttributesStateMachine(attributes *commandpb.UpsertWorkflowSearchAttributesCommandAttributes, upsertID string, eventGroupMarkers []*sdk.EventGroupMarker) *completeOnSendStateMachine {
 	d := createNewCommand(enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES)
 	d.Attributes = &commandpb.Command_UpsertWorkflowSearchAttributesCommandAttributes{UpsertWorkflowSearchAttributesCommandAttributes: attributes}
+	d.EventGroupMarkers = eventGroupMarkers
 	return &completeOnSendStateMachine{
 		naiveCommandStateMachine: h.newNaiveCommandStateMachine(commandTypeUpsertSearchAttributes, upsertID, d),
 	}
@@ -446,11 +465,13 @@ func (h *commandsHelper) newUpsertSearchAttributesStateMachine(attributes *comma
 func (h *commandsHelper) newModifyPropertiesStateMachine(
 	attributes *commandpb.ModifyWorkflowPropertiesCommandAttributes,
 	changeID string,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) *modifyPropertiesCommandStateMachine {
 	d := createNewCommand(enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES)
 	d.Attributes = &commandpb.Command_ModifyWorkflowPropertiesCommandAttributes{
 		ModifyWorkflowPropertiesCommandAttributes: attributes,
 	}
+	d.EventGroupMarkers = eventGroupMarkers
 	return &modifyPropertiesCommandStateMachine{
 		naiveCommandStateMachine: h.newNaiveCommandStateMachine(
 			commandTypeModifyProperties,
@@ -606,6 +627,7 @@ func (d *activityCommandStateMachine) getCommand() *commandpb.Command {
 		command := createNewCommand(enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK)
 		command.Attributes = &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: d.attributes}
 		command.UserMetadata = d.startMetadata
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
@@ -631,10 +653,8 @@ func (d *activityCommandStateMachine) handleCancelFailedEvent() {
 func (d *activityCommandStateMachine) cancel() {
 	switch d.state {
 	case commandStateCreated, commandStateCommandSent, commandStateInitiated:
-		attribs := &commandpb.RequestCancelActivityTaskCommandAttributes{
-			ScheduledEventId: d.scheduleID,
-		}
-		cancelCmd := d.helper.newCancelActivityStateMachine(attribs)
+		cancelCmd := d.helper.newCancelActivityStateMachine(d)
+		cancelCmd.eventGroupMarkers = d.eventGroupMarkers
 		d.helper.addCommand(cancelCmd)
 		// We also mark the schedule command as not eager if we haven't sent it yet.
 		// Server behavior differs on eager vs non-eager when scheduling and
@@ -656,6 +676,7 @@ func (d *timerCommandStateMachine) cancel() {
 			TimerId: d.attributes.TimerId,
 		}
 		cancelCmd := d.helper.newCancelTimerCommandStateMachine(attribs)
+		cancelCmd.eventGroupMarkers = d.eventGroupMarkers
 		d.helper.addCommand(cancelCmd)
 	}
 
@@ -679,10 +700,22 @@ func (d *cancelActivityStateMachine) getCommand() *commandpb.Command {
 	switch d.state {
 	case commandStateCreated:
 		command := createNewCommand(enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK)
-		command.Attributes = &commandpb.Command_RequestCancelActivityTaskCommandAttributes{RequestCancelActivityTaskCommandAttributes: d.attributes}
+		command.Attributes = &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+			RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{
+				ScheduledEventId: d.activity.scheduleID,
+			},
+		}
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
+	}
+}
+
+func (d *cancelActivityStateMachine) handleCommandSent() {
+	if d.state == commandStateCreated {
+		// The activity state machine handles the resulting history events.
+		d.moveState(commandStateCompleted, eventCommandSent)
 	}
 }
 
@@ -692,6 +725,7 @@ func (d *timerCommandStateMachine) getCommand() *commandpb.Command {
 		command := createNewCommand(enumspb.COMMAND_TYPE_START_TIMER)
 		command.Attributes = &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: d.attributes}
 		command.UserMetadata = d.startMetadata
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
@@ -703,6 +737,7 @@ func (d *cancelTimerCommandStateMachine) getCommand() *commandpb.Command {
 	case commandStateCreated:
 		command := createNewCommand(enumspb.COMMAND_TYPE_CANCEL_TIMER)
 		command.Attributes = &commandpb.Command_CancelTimerCommandAttributes{CancelTimerCommandAttributes: d.attributes}
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
@@ -715,6 +750,7 @@ func (d *childWorkflowCommandStateMachine) getCommand() *commandpb.Command {
 		command := createNewCommand(enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION)
 		command.Attributes = &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: d.attributes}
 		command.UserMetadata = d.startMetadata
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	case commandStateCanceledAfterStarted:
 		command := createNewCommand(enumspb.COMMAND_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION)
@@ -722,7 +758,9 @@ func (d *childWorkflowCommandStateMachine) getCommand() *commandpb.Command {
 			Namespace:         d.attributes.Namespace, //lint:ignore SA1019 deprecated namespace field
 			WorkflowId:        d.attributes.WorkflowId,
 			ChildWorkflowOnly: true,
+			Reason:            *d.cancelReason,
 		}}
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
@@ -768,6 +806,14 @@ func (d *childWorkflowCommandStateMachine) handleCancelFailedEvent() {
 }
 
 func (d *childWorkflowCommandStateMachine) cancel() {
+	d.cancelWithReason("")
+}
+
+func (d *childWorkflowCommandStateMachine) cancelWithReason(reason string) {
+	// Keep the first reason, even when it is empty or a cancellation request fails.
+	if d.cancelReason == nil {
+		d.cancelReason = &reason
+	}
 	switch d.state {
 	case commandStateStarted:
 		d.moveState(commandStateCanceledAfterStarted, eventCancel)
@@ -924,13 +970,15 @@ func (d *modifyPropertiesCommandStateMachine) handleCommandSent() {
 func (sm *nexusOperationStateMachine) getCommand() *commandpb.Command {
 	if sm.state == commandStateCreated && sm.cancelation == nil {
 		// Only create the command in this state unlike other machines that also create it if canceled before sent.
-		return &commandpb.Command{
-			CommandType:  enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
-			UserMetadata: sm.startMetadata,
+		command := &commandpb.Command{
+			CommandType:       enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
+			UserMetadata:      sm.startMetadata,
+			EventGroupMarkers: sm.eventGroupMarkers,
 			Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
 				ScheduleNexusOperationCommandAttributes: sm.attributes,
 			},
 		}
+		return command
 	}
 	return nil
 }
@@ -956,7 +1004,11 @@ func (sm *nexusOperationStateMachine) handleCompletionEvent() {
 
 func (sm *nexusOperationStateMachine) cancel() {
 	// Already canceled or already completed.
-	if sm.cancelation != nil || sm.state == commandStateCompleted {
+	if sm.cancelation != nil || sm.state == commandStateCompleted || sm.state == commandStateCanceledBeforeSent {
+		return
+	}
+	if sm.state == commandStateCreated {
+		sm.commandStateMachineBase.cancel()
 		return
 	}
 
@@ -964,13 +1016,9 @@ func (sm *nexusOperationStateMachine) cancel() {
 		ScheduledEventId: sm.scheduledEventID,
 	}
 	cancelCmd := sm.helper.newRequestCancelNexusOperationStateMachine(attribs)
+	cancelCmd.eventGroupMarkers = sm.eventGroupMarkers
 	sm.cancelation = cancelCmd
 	sm.helper.addCommand(cancelCmd)
-
-	// No need to actually send the cancelation, mark the state machine as completed.
-	if sm.state == commandStateCreated {
-		cancelCmd.handleCompletionEvent()
-	}
 }
 
 func (d *requestCancelNexusOperationStateMachine) getCommand() *commandpb.Command {
@@ -978,6 +1026,7 @@ func (d *requestCancelNexusOperationStateMachine) getCommand() *commandpb.Comman
 	case commandStateCreated:
 		command := createNewCommand(enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION)
 		command.Attributes = &commandpb.Command_RequestCancelNexusOperationCommandAttributes{RequestCancelNexusOperationCommandAttributes: d.attributes}
+		command.EventGroupMarkers = d.eventGroupMarkers
 		return command
 	default:
 		return nil
@@ -1038,6 +1087,7 @@ func (h *commandsHelper) setCurrentWorkflowTaskStartedEventID(workflowTaskStarte
 		curr = curr.Next()
 	}
 
+	h.workflowTaskStartedEventID = workflowTaskStartedEventID
 	h.nextCommandEventID = workflowTaskStartedEventID + 2 + uncountedCommands
 }
 
@@ -1119,9 +1169,11 @@ func (h *commandsHelper) scheduleActivityTask(
 	scheduleID int64,
 	attributes *commandpb.ScheduleActivityTaskCommandAttributes,
 	metadata *sdk.UserMetadata,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) commandStateMachine {
 	h.scheduledEventIDToActivityID[scheduleID] = attributes.GetActivityId()
 	command := h.newActivityCommandStateMachine(scheduleID, attributes, metadata)
+	command.eventGroupMarkers = eventGroupMarkers
 	h.addCommand(command)
 	return command
 }
@@ -1137,21 +1189,33 @@ func (h *commandsHelper) handleActivityTaskClosed(activityID string, scheduledEv
 	command := h.getCommand(makeCommandID(commandTypeActivity, activityID))
 	// If, for whatever reason, we were going to send an activity cancel request, don't do that anymore
 	// since we already know the activity is resolved.
-	possibleCancelID := makeCommandID(commandTypeRequestCancelActivityTask, strconv.FormatInt(scheduledEventID, 10))
+	possibleCancelID := makeCommandID(commandTypeRequestCancelActivityTask, activityID)
 	h.removeCancelOfResolvedCommand(possibleCancelID)
 	command.handleCompletionEvent()
 	delete(h.scheduledEventIDToActivityID, scheduledEventID)
 	return command
 }
 
-func (h *commandsHelper) handleActivityTaskScheduled(activityID string, scheduledEventID int64) {
-	if _, ok := h.scheduledEventIDToActivityID[scheduledEventID]; !ok {
+func (h *commandsHelper) handleActivityTaskScheduled(activityID string, scheduledEventID int64, recordedType string) {
+	// Validate here because a live worker skips the batch replay check if the workflow
+	// returns on this task. Otherwise, replay can deliver a result to the wrong activity future.
+	replayedID, ok := h.scheduledEventIDToActivityID[scheduledEventID]
+	if !ok {
 		panicMsg := fmt.Sprintf("[TMPRL1100] lookup failed for scheduledEventID to activityID: scheduleEventID: %v, activityID: %v",
 			scheduledEventID, activityID)
 		panicIllegalState(panicMsg)
 	}
+	if replayedID != activityID {
+		panicIllegalState(fmt.Sprintf("[TMPRL1100] activity ID mismatch at scheduled event %d: history recorded %q, workflow scheduled %q",
+			scheduledEventID, activityID, replayedID))
+	}
 
-	command := h.getCommand(makeCommandID(commandTypeActivity, activityID))
+	command := h.getCommand(makeCommandID(commandTypeActivity, replayedID)).(*activityCommandStateMachine)
+	replayedType := command.attributes.GetActivityType().GetName()
+	if !activityTypesMatch(recordedType, replayedType) {
+		panicIllegalState(fmt.Sprintf("[TMPRL1100] activity type mismatch at scheduled event %d (activity ID %q): history recorded %q, workflow scheduled %q",
+			scheduledEventID, activityID, recordedType, replayedType))
+	}
 	command.handleInitiatedEvent()
 }
 
@@ -1197,8 +1261,10 @@ func (h *commandsHelper) scheduleNexusOperation(
 	seq int64,
 	attributes *commandpb.ScheduleNexusOperationCommandAttributes,
 	startMetadata *sdk.UserMetadata,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) *nexusOperationStateMachine {
 	command := h.newNexusOperationStateMachine(seq, attributes, startMetadata)
+	command.eventGroupMarkers = eventGroupMarkers
 	h.addCommand(command)
 	return command
 }
@@ -1265,6 +1331,9 @@ func (h *commandsHelper) handleNexusOperationCancelRequestDelivered(scheduledEve
 
 func (h *commandsHelper) requestCancelNexusOperation(seq int64) commandStateMachine {
 	command := h.getNexusOperationCommand(seq)
+	if command.getState() == commandStateCanceledBeforeSent {
+		return command
+	}
 	command.cancel()
 	// If we haven't sent the command yet, ensure that it doesn't get mapped to the wrong scheduledEventID.
 	if command.getState() != commandStateCanceledBeforeSent {
@@ -1277,10 +1346,17 @@ func (h *commandsHelper) requestCancelNexusOperation(seq int64) commandStateMach
 			break
 		}
 	}
+	h.orderedCommands.Remove(h.commands[command.getID()])
+	delete(h.commands, command.getID())
+	h.elidedNexusCommands = true
+	// Preserve legacy ID allocation: the unsent schedule already consumed a
+	// position and the unsent cancellation also consumed one.
+	h.incrementNextCommandEventIDIfVersionMarker()
+	h.incrementNextCommandEventID()
 	return command
 }
 
-func (h *commandsHelper) recordVersionMarker(changeID string, version Version, dc converter.DataConverter, searchAttributeWasUpdated bool) commandStateMachine {
+func (h *commandsHelper) recordVersionMarker(changeID string, version Version, dc converter.DataConverter, searchAttributeWasUpdated bool, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	markerID := fmt.Sprintf("%v_%v", versionMarkerName, changeID)
 
 	changeIDPayload, err := dc.ToPayloads(changeID)
@@ -1309,8 +1385,9 @@ func (h *commandsHelper) recordVersionMarker(changeID string, version Version, d
 		recordMarker.Details[versionSearchAttributeUpdatedName] = searchAttributeWasUpdatedPayload
 	}
 
-	command := h.newMarkerCommandStateMachine(markerID, recordMarker, nil)
+	command := h.newMarkerCommandStateMachine(markerID, recordMarker, nil, eventGroupMarkers)
 	h.addCommand(command)
+	command.versionMarkerLogicalEventID = h.nextCommandEventID - 1
 	return command
 }
 
@@ -1330,7 +1407,7 @@ func (h *commandsHelper) handleVersionMarker(eventID int64, changeID string, sea
 	}
 }
 
-func (h *commandsHelper) recordSideEffectMarker(sideEffectID int64, data *commonpb.Payloads, dc converter.DataConverter, userMetadata *sdk.UserMetadata) commandStateMachine {
+func (h *commandsHelper) recordSideEffectMarker(sideEffectID int64, data *commonpb.Payloads, dc converter.DataConverter, userMetadata *sdk.UserMetadata, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	markerID := fmt.Sprintf("%v_%v", sideEffectMarkerName, sideEffectID)
 	sideEffectIDPayload, err := dc.ToPayloads(sideEffectID)
 	if err != nil {
@@ -1344,19 +1421,19 @@ func (h *commandsHelper) recordSideEffectMarker(sideEffectID int64, data *common
 			sideEffectMarkerDataName: data,
 		},
 	}
-	command := h.newMarkerCommandStateMachine(markerID, attributes, userMetadata)
+	command := h.newMarkerCommandStateMachine(markerID, attributes, userMetadata, eventGroupMarkers)
 	h.addCommand(command)
 	return command
 }
 
-func (h *commandsHelper) recordLocalActivityMarker(activityID string, details map[string]*commonpb.Payloads, failure *failurepb.Failure, metadata *sdk.UserMetadata) commandStateMachine {
+func (h *commandsHelper) recordLocalActivityMarker(activityID string, details map[string]*commonpb.Payloads, failure *failurepb.Failure, metadata *sdk.UserMetadata, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	markerID := fmt.Sprintf("%v_%v", localActivityMarkerName, activityID)
 	attributes := &commandpb.RecordMarkerCommandAttributes{
 		MarkerName: localActivityMarkerName,
 		Failure:    failure,
 		Details:    details,
 	}
-	command := h.newMarkerCommandStateMachine(markerID, attributes, metadata)
+	command := h.newMarkerCommandStateMachine(markerID, attributes, metadata, eventGroupMarkers)
 	// LocalActivity marker is added only when it completes and schedule logic never relies on GenerateSequence to
 	// create a unique activity id like in the case of ExecuteActivity.  This causes the problem as we only perform
 	// the check to increment counter to account for GetVersion special handling as part of it.  This will result
@@ -1367,7 +1444,7 @@ func (h *commandsHelper) recordLocalActivityMarker(activityID string, details ma
 	return command
 }
 
-func (h *commandsHelper) recordMutableSideEffectMarker(mutableSideEffectID string, callCountHint int, data *commonpb.Payloads, dc converter.DataConverter, userMetadata *sdk.UserMetadata) commandStateMachine {
+func (h *commandsHelper) recordMutableSideEffectMarker(mutableSideEffectID string, callCountHint int, data *commonpb.Payloads, dc converter.DataConverter, userMetadata *sdk.UserMetadata, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	// In order to avoid duplicate marker IDs, we must append the counter to the
 	// user-provided ID
 	mutableSideEffectID = fmt.Sprintf("%v_%v", mutableSideEffectID, h.getNextID())
@@ -1391,7 +1468,7 @@ func (h *commandsHelper) recordMutableSideEffectMarker(mutableSideEffectID strin
 			mutableSideEffectCallCounterName: mutableSideEffectCounterPayload,
 		},
 	}
-	command := h.newMarkerCommandStateMachine(markerID, attributes, userMetadata)
+	command := h.newMarkerCommandStateMachine(markerID, attributes, userMetadata, eventGroupMarkers)
 	h.addCommand(command)
 	return command
 }
@@ -1404,8 +1481,10 @@ func (h *commandsHelper) recordMutableSideEffectMarker(mutableSideEffectID strin
 func (h *commandsHelper) startChildWorkflowExecution(
 	attributes *commandpb.StartChildWorkflowExecutionCommandAttributes,
 	startMetadata *sdk.UserMetadata,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) (commandStateMachine, error) {
 	command := h.newChildWorkflowCommandStateMachine(attributes, startMetadata)
+	command.eventGroupMarkers = eventGroupMarkers
 	if h.commands[command.getID()] != nil {
 		return nil, &childWorkflowExistsWithId{id: attributes.WorkflowId}
 	}
@@ -1424,7 +1503,7 @@ func (h *commandsHelper) handleStartChildWorkflowExecutionFailed(workflowID stri
 	return command
 }
 
-func (h *commandsHelper) requestCancelExternalWorkflowExecution(namespace, workflowID, runID string, cancellationID string, childWorkflowOnly bool) commandStateMachine {
+func (h *commandsHelper) requestCancelExternalWorkflowExecution(namespace, workflowID, runID string, cancellationID string, childWorkflowOnly bool, reason string, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	if childWorkflowOnly {
 		// For cancellation of child workflow only, we do not use cancellation ID
 		// since the child workflow cancellation go through the existing child workflow
@@ -1443,7 +1522,7 @@ func (h *commandsHelper) requestCancelExternalWorkflowExecution(namespace, workf
 		}
 		// targeting child workflow
 		command := h.getCommand(makeCommandID(commandTypeChildWorkflow, workflowID))
-		command.cancel()
+		command.(*childWorkflowCommandStateMachine).cancelWithReason(reason)
 		return command
 	}
 
@@ -1464,8 +1543,9 @@ func (h *commandsHelper) requestCancelExternalWorkflowExecution(namespace, workf
 		//lint:ignore SA1019 control correlates command state with initiated history
 		Control:           cancellationID,
 		ChildWorkflowOnly: false,
+		Reason:            reason,
 	}
-	command := h.newCancelExternalWorkflowStateMachine(attributes, cancellationID)
+	command := h.newCancelExternalWorkflowStateMachine(attributes, cancellationID, eventGroupMarkers)
 	h.addCommand(command)
 
 	return command
@@ -1523,6 +1603,7 @@ func (h *commandsHelper) signalExternalWorkflowExecution(
 	header *commonpb.Header,
 	signalID string,
 	childWorkflowOnly bool,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) commandStateMachine {
 	attributes := &commandpb.SignalExternalWorkflowExecutionCommandAttributes{
 		//lint:ignore SA1019 preserve cross-namespace command compatibility
@@ -1538,7 +1619,7 @@ func (h *commandsHelper) signalExternalWorkflowExecution(
 		ChildWorkflowOnly: childWorkflowOnly,
 		Header:            header,
 	}
-	command := h.newSignalExternalWorkflowStateMachine(attributes, signalID)
+	command := h.newSignalExternalWorkflowStateMachine(attributes, signalID, eventGroupMarkers)
 	h.addCommand(command)
 	return command
 }
@@ -1555,20 +1636,20 @@ func (h *commandsHelper) addProtocolMessage(msgID string) commandStateMachine {
 	return sm
 }
 
-func (h *commandsHelper) upsertSearchAttributes(upsertID string, searchAttr *commonpb.SearchAttributes) commandStateMachine {
+func (h *commandsHelper) upsertSearchAttributes(upsertID string, searchAttr *commonpb.SearchAttributes, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	attributes := &commandpb.UpsertWorkflowSearchAttributesCommandAttributes{
 		SearchAttributes: searchAttr,
 	}
-	command := h.newUpsertSearchAttributesStateMachine(attributes, upsertID)
+	command := h.newUpsertSearchAttributesStateMachine(attributes, upsertID, eventGroupMarkers)
 	h.addCommand(command)
 	return command
 }
 
-func (h *commandsHelper) modifyProperties(changeID string, memo *commonpb.Memo) commandStateMachine {
+func (h *commandsHelper) modifyProperties(changeID string, memo *commonpb.Memo, eventGroupMarkers []*sdk.EventGroupMarker) commandStateMachine {
 	attributes := &commandpb.ModifyWorkflowPropertiesCommandAttributes{
 		UpsertedMemo: memo,
 	}
-	command := h.newModifyPropertiesStateMachine(attributes, changeID)
+	command := h.newModifyPropertiesStateMachine(attributes, changeID, eventGroupMarkers)
 	h.addCommand(command)
 	return command
 }
@@ -1603,12 +1684,14 @@ func (h *commandsHelper) startTimer(
 	attributes *commandpb.StartTimerCommandAttributes,
 	options TimerOptions,
 	dc converter.DataConverter,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 ) commandStateMachine {
 	startMetadata, err := BuildUserMetadata(options.Summary, "", dc)
 	if err != nil {
 		panic(err)
 	}
 	command := h.newTimerCommandStateMachine(attributes, startMetadata)
+	command.eventGroupMarkers = eventGroupMarkers
 	h.addCommand(command)
 	return command
 }
@@ -1658,7 +1741,62 @@ func (h *commandsHelper) handleChildWorkflowExecutionCanceled(workflowID string)
 	return command
 }
 
+func (h *commandsHelper) finalizeNexusElisions(replaying bool, replayEvents []*historypb.HistoryEvent) {
+	if !h.elidedNexusCommands {
+		return
+	}
+	h.elidedNexusCommands = false
+
+	// Replay already has the physical schedule IDs. In particular, preloaded
+	// Version markers and their upserts need not appear in the outgoing commands.
+	var replayScheduleIDs map[string]int64
+	if replaying {
+		replayScheduleIDs = make(map[string]int64)
+		for _, event := range replayEvents {
+			if attrs := event.GetActivityTaskScheduledEventAttributes(); attrs != nil {
+				replayScheduleIDs[attrs.GetActivityId()] = event.GetEventId()
+			}
+		}
+	}
+
+	var activities []*activityCommandStateMachine
+	eventID := h.workflowTaskStartedEventID + 2
+	for elem := h.orderedCommands.Front(); elem != nil; elem = elem.Next() {
+		sm := elem.Value.(commandStateMachine)
+		if sm.getCommand() == nil {
+			continue
+		}
+		switch sm := sm.(type) {
+		case *activityCommandStateMachine:
+			scheduleID := eventID
+			if replaying {
+				scheduleID = replayScheduleIDs[sm.attributes.GetActivityId()]
+			}
+			if scheduleID != 0 && scheduleID != sm.scheduleID {
+				delete(h.scheduledEventIDToActivityID, sm.scheduleID)
+				sm.scheduleID = scheduleID
+				activities = append(activities, sm)
+			}
+		case *markerCommandStateMachine:
+			if !replaying && sm.versionMarkerLogicalEventID != 0 && sm.versionMarkerLogicalEventID != eventID {
+				payload, err := converter.GetDefaultDataConverter().ToPayloads(sm.versionMarkerLogicalEventID)
+				if err != nil {
+					panic(err)
+				}
+				sm.command.GetRecordMarkerCommandAttributes().Details[versionMarkerLogicalEventIDName] = payload
+			}
+		}
+		eventID++
+	}
+	for _, activity := range activities {
+		h.scheduledEventIDToActivityID[activity.scheduleID] = activity.attributes.GetActivityId()
+	}
+}
+
 func (h *commandsHelper) getCommands(markAsSent bool) []*commandpb.Command {
+	if markAsSent {
+		h.finalizeNexusElisions(false, nil)
+	}
 	var result []*commandpb.Command
 	for curr := h.orderedCommands.Front(); curr != nil; {
 		next := curr.Next() // get next item here as we might need to remove curr in the loop

@@ -1,6 +1,7 @@
 package metrics_test
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,12 +10,12 @@ import (
 )
 
 func TestReplayAwareHandler(t *testing.T) {
-	var replaying bool
+	var replaying atomic.Bool
 	capture := metrics.NewCapturingHandler()
 	handler := metrics.NewReplayAwareHandler(&replaying, capture)
 
 	// As replaying
-	replaying = true
+	replaying.Store(true)
 	handler.Counter("counter1").Inc(1)
 	handler.Gauge("gauge1").Update(2.0)
 	handler.Timer("timer1").Record(3 * time.Second)
@@ -26,7 +27,7 @@ func TestReplayAwareHandler(t *testing.T) {
 	require.Equal(t, 0*time.Second, capture.Timers()[0].Value())
 
 	// As not replaying
-	replaying = false
+	replaying.Store(false)
 	handler.Counter("counter1").Inc(4)
 	handler.Gauge("gauge1").Update(5.0)
 	handler.Timer("timer1").Record(6 * time.Second)

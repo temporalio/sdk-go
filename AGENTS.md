@@ -20,14 +20,20 @@ quick reference for coding-agent work and pull requests.
 - For focused tests, use the build tool's `-run` flag:
   - `go run . unit-test -run "TestMyFunction"`
   - `go run . integration-test -dev-server -run "TestIntegrationSuite/TestMyTest"`
+- Use the build tool to update generated code immediately after bumping `go.temporal.io/api`:
+  - `go run . generate` (assumes you have [nexgen](https://github.com/temporalio/nexgen) installed)
 - If you need integration tests against an already-running server on
   `localhost:7233`, omit `-dev-server`. Otherwise prefer `-dev-server`.
-- Avoid fixed sleeps in tests. Prefer channels, callbacks, history/event
-  polling, `require.Eventually` with a known race, or existing test helpers that
-  observe the condition directly.
-- Before wrapping assertions in `Eventually`, understand the race. Check whether
-  work has actually started, whether cleanup is asynchronous, and whether the
-  failure is from stale CI or a known server-side timing issue.
+- Extend the closest existing test when a new case fits its setup and assertions.
+  Add a separate test when the behavior needs distinct setup or would make the
+  existing test harder to understand. Keep subtests runnable in isolation.
+- Synchronize on observable events. Prefer existing test helpers, channels or
+  callbacks for in-process work, workflow signals to coordinate execution, and
+  history or event polling to confirm server-visible transitions.
+- Use bounded `require.Eventually` when there is no direct notification. Identify
+  what can race and poll a condition that demonstrates the expected state.
+- Do not use fixed sleeps to guess whether work has started or finished. When
+  elapsed time is part of the behavior under test, explain why the delay is needed.
 - Keep comments sparse. Comments should explain non-obvious reasons or
   invariants, not restate what the code already says.
 - Error messages should be actionable and specific. Include the operation,
@@ -37,17 +43,14 @@ quick reference for coding-agent work and pull requests.
 - Preserve public API compatibility and documented behavior unless a breaking
   change is explicit and reviewed. User-facing changes, including new features,
   behavior changes, deprecations, breaking changes, notable bug fixes, and
-  security fixes, require a `CHANGELOG.md` entry under `## [Unreleased]`.
-  Use the affected module's `CHANGELOG.md` for independently released `contrib`
-  modules and the repository-root `CHANGELOG.md` for the main SDK module.
+  security fixes, require a changelog fragment. Follow `changelog/README.md`.
+  Use the affected module's `changelog/` directory for independently released
+  `contrib` modules and the repository-root `changelog/` for the main SDK module.
 - Behavior changes require tests. Public API or public behavior changes also
   need documentation or examples when existing user-facing guidance would become
   incomplete or misleading.
 - If dependencies change, tidy all modules from the repository root with:
   `find . -name go.mod -execdir go mod tidy \;`
-- Run `go generate ./internal/payloadlimits` right after changing the
-  `go.temporal.io/api` version, before any other work, so unclassified payload
-  fields surface early.
 - Treat generated files, mocks, and module metadata carefully. Regenerate with
   existing repo tooling when available, and avoid unrelated churn.
 - Do not hand-edit generated mocks or generated protocol artifacts unless the

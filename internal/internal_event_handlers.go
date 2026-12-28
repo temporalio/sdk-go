@@ -8,6 +8,7 @@ import (
 	"maps"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	commandpb "go.temporal.io/api/command/v1"
@@ -16,6 +17,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
+	sdk "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
@@ -73,6 +75,7 @@ type (
 		service           string
 		operation         string
 		failureConverter  converter.FailureConverter
+		storageTarget     *converter.StorageDriverWorkflowInfo
 	}
 
 	scheduledChildWorkflow struct {
@@ -154,9 +157,12 @@ type (
 		queryHandler    func(queryType string, queryArgs *commonpb.Payloads, header *commonpb.Header) (*commonpb.Payloads, error)
 		updateHandler   func(name string, id string, args *commonpb.Payloads, header *commonpb.Header, callbacks UpdateCallbacks)
 
+		cancellationRequested bool
+		cancellationReason    string
+
 		logger                log.Logger
-		isReplay              bool // flag to indicate if workflow is in replay mode
-		enableLoggingInReplay bool // flag to indicate if workflow should enable logging in replay mode
+		isReplay              atomic.Bool // teardown can overlap a read by a timed-out workflow goroutine
+		enableLoggingInReplay bool        // flag to indicate if workflow should enable logging in replay mode
 
 		metricsHandler           metrics.Handler
 		registry                 *registry
@@ -372,7 +378,7 @@ func (wc *workflowEnvironmentImpl) Send(msg *protocolpb.Message, opts ...msgSend
 	for _, opt := range opts {
 		opt(&sendCfg)
 	}
-	canSendCmd := wc.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !wc.isReplay)
+	canSendCmd := wc.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !wc.IsReplaying())
 	if canSendCmd && sendCfg.addCmd {
 		wc.commandsHelper.addProtocolMessage(msg.Id)
 	}
@@ -417,15 +423,19 @@ func (wc *workflowEnvironmentImpl) Complete(result *commonpb.Payloads, err error
 	wc.completeHandler(result, err)
 }
 
-func (wc *workflowEnvironmentImpl) RequestCancelChildWorkflow(namespace string, workflowID string) {
-	// For cancellation of child workflow only, we do not use cancellation ID and run ID
-	wc.commandsHelper.requestCancelExternalWorkflowExecution(namespace, workflowID, "", "", true)
+func (wc *workflowEnvironmentImpl) GetCancellationReason() string {
+	return wc.cancellationReason
 }
 
-func (wc *workflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace, workflowID, runID string, callback ResultHandler) {
+func (wc *workflowEnvironmentImpl) RequestCancelChildWorkflow(namespace, workflowID, reason string) {
+	// For cancellation of child workflow only, we do not use cancellation ID and run ID
+	wc.commandsHelper.requestCancelExternalWorkflowExecution(namespace, workflowID, "", "", true, reason, nil)
+}
+
+func (wc *workflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace, workflowID, runID, reason string, eventGroupMarkers []*sdk.EventGroupMarker, callback ResultHandler) {
 	// for cancellation of external workflow, we have to use cancellation ID and set isChildWorkflowOnly to false
 	cancellationID := wc.GenerateSequenceID()
-	command := wc.commandsHelper.requestCancelExternalWorkflowExecution(namespace, workflowID, runID, cancellationID, false)
+	command := wc.commandsHelper.requestCancelExternalWorkflowExecution(namespace, workflowID, runID, cancellationID, false, reason, eventGroupMarkers)
 	command.setData(&scheduledCancellation{callback: callback})
 }
 
@@ -435,18 +445,20 @@ func (wc *workflowEnvironmentImpl) SignalExternalWorkflow(
 	runID string,
 	signalName string,
 	input *commonpb.Payloads,
-	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ any,
+	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ reflect.Type,
+	_ /* THIS IS FOR TEST FRAMEWORK. DO NOT USE HERE. */ converter.DataConverter,
 	header *commonpb.Header,
 	childWorkflowOnly bool,
+	eventGroupMarkers []*sdk.EventGroupMarker,
 	callback ResultHandler,
 ) {
 	signalID := wc.GenerateSequenceID()
 	command := wc.commandsHelper.signalExternalWorkflowExecution(namespace, workflowID, runID, signalName, input,
-		header, signalID, childWorkflowOnly)
+		header, signalID, childWorkflowOnly, eventGroupMarkers)
 	command.setData(&scheduledSignal{callback: callback})
 }
 
-func (wc *workflowEnvironmentImpl) UpsertSearchAttributes(attributes map[string]any) error {
+func (wc *workflowEnvironmentImpl) UpsertSearchAttributes(attributes map[string]any, eventGroupMarkers []*sdk.EventGroupMarker) error {
 	// This has to be used in WorkflowEnvironment implementations instead of in Workflow for testsuite mock purpose.
 	attr, err := validateAndSerializeSearchAttributes(attributes)
 	if err != nil {
@@ -461,12 +473,12 @@ func (wc *workflowEnvironmentImpl) UpsertSearchAttributes(attributes map[string]
 		upsertID = wc.GenerateSequenceID()
 	}
 
-	wc.commandsHelper.upsertSearchAttributes(upsertID, attr)
+	wc.commandsHelper.upsertSearchAttributes(upsertID, attr, eventGroupMarkers)
 	wc.updateWorkflowInfoWithSearchAttributes(attr) // this is for getInfo correctness
 	return nil
 }
 
-func (wc *workflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes SearchAttributes) error {
+func (wc *workflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes SearchAttributes, eventGroupMarkers []*sdk.EventGroupMarker) error {
 	rawSearchAttributes, err := serializeTypedSearchAttributes(attributes.untypedValue)
 	if err != nil {
 		return err
@@ -480,7 +492,7 @@ func (wc *workflowEnvironmentImpl) UpsertTypedSearchAttributes(attributes Search
 	for k, v := range rawSearchAttributes.GetIndexedFields() {
 		attr[k] = v
 	}
-	return wc.UpsertSearchAttributes(attr)
+	return wc.UpsertSearchAttributes(attr, eventGroupMarkers)
 }
 
 func (wc *workflowEnvironmentImpl) updateWorkflowInfoWithSearchAttributes(attributes *commonpb.SearchAttributes) {
@@ -513,7 +525,7 @@ func validateAndSerializeSearchAttributes(attributes map[string]any) (*commonpb.
 	return attr, nil
 }
 
-func (wc *workflowEnvironmentImpl) UpsertMemo(memoMap map[string]any) error {
+func (wc *workflowEnvironmentImpl) UpsertMemo(memoMap map[string]any, eventGroupMarkers []*sdk.EventGroupMarker) error {
 	// This has to be used in WorkflowEnvironment implementations instead of in Workflow for testsuite mock purpose.
 	memo, err := validateAndSerializeMemo(memoMap, wc.dataConverter, wc.TryUse(SDKFlagMemoUserDCEncode))
 	if err != nil {
@@ -521,7 +533,7 @@ func (wc *workflowEnvironmentImpl) UpsertMemo(memoMap map[string]any) error {
 	}
 
 	changeID := wc.GenerateSequenceID()
-	wc.commandsHelper.modifyProperties(changeID, memo)
+	wc.commandsHelper.modifyProperties(changeID, memo, eventGroupMarkers)
 	wc.updateWorkflowInfoWithMemo(memo) // this is for getInfo correctness
 	return nil
 }
@@ -559,10 +571,7 @@ func validateAndSerializeMemo(memoMap map[string]any, dc converter.DataConverter
 }
 
 func (wc *workflowEnvironmentImpl) RegisterCancelHandler(handler func()) {
-	wrappedHandler := func() {
-		handler()
-	}
-	wc.cancelHandler = wrappedHandler
+	wc.cancelHandler = handler
 }
 
 func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
@@ -576,7 +585,7 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 	}
 	memo, err := GetWorkflowMemo(params.Memo, wc.dataConverter, wc.TryUse(SDKFlagMemoUserDCEncode))
 	if err != nil {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.IsReplaying()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, err)
@@ -584,7 +593,7 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 	}
 	searchAttr, err := SerializeSearchAttributes(params.SearchAttributes, params.TypedSearchAttributes)
 	if err != nil {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.IsReplaying()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, err)
@@ -618,13 +627,14 @@ func (wc *workflowEnvironmentImpl) ExecuteChildWorkflow(
 
 	startMetadata, err := BuildUserMetadata(params.StaticSummary, params.StaticDetails, wc.dataConverter)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		callback(nil, err)
 		return
 	}
 
-	command, err := wc.commandsHelper.startChildWorkflowExecution(attributes, startMetadata)
+	command, err := wc.commandsHelper.startChildWorkflowExecution(attributes, startMetadata, params.EventGroupMarkers)
 	if _, ok := err.(*childWorkflowExistsWithId); ok {
-		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.isReplay) {
+		if wc.sdkFlags.tryUse(SDKFlagChildWorkflowErrorExecution, !wc.IsReplaying()) {
 			startedHandler(WorkflowExecution{}, &ChildWorkflowExecutionAlreadyStartedError{})
 		}
 		callback(nil, &ChildWorkflowExecutionAlreadyStartedError{})
@@ -666,11 +676,12 @@ func (wc *workflowEnvironmentImpl) ExecuteNexusOperation(params ExecuteNexusOper
 
 	startMetadata, err := BuildUserMetadata(params.options.Summary, "", wc.dataConverter)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		callback(nil, err)
 		return 0
 	}
 
-	command := wc.commandsHelper.scheduleNexusOperation(seq, scheduleTaskAttr, startMetadata)
+	command := wc.commandsHelper.scheduleNexusOperation(seq, scheduleTaskAttr, startMetadata, params.eventGroupMarkers)
 	failureConverter := params.failureConverter
 	if failureConverter == nil {
 		failureConverter = wc.failureConverter
@@ -683,6 +694,7 @@ func (wc *workflowEnvironmentImpl) ExecuteNexusOperation(params ExecuteNexusOper
 		service:           params.client.Service(),
 		operation:         params.operation,
 		failureConverter:  failureConverter,
+		storageTarget:     params.storageTarget,
 	})
 
 	wc.logger.Debug("ScheduleNexusOperation",
@@ -699,7 +711,7 @@ func (wc *workflowEnvironmentImpl) RequestCancelNexusOperation(seq int64) {
 	data := command.getData().(*scheduledNexusOperation)
 
 	// Make sure to unblock the futures.
-	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent {
+	if command.getState() == commandStateCreated || command.getState() == commandStateCommandSent || command.getState() == commandStateCanceledBeforeSent {
 		if data.startedCallback != nil {
 			data.startedCallback("", ErrCanceled)
 			data.startedCallback = nil
@@ -777,7 +789,7 @@ func (wc *workflowEnvironmentImpl) GetContextPropagators() []ContextPropagator {
 }
 
 func (wc *workflowEnvironmentImpl) IsReplaying() bool {
-	return wc.isReplay
+	return wc.isReplay.Load()
 }
 
 func (wc *workflowEnvironmentImpl) GenerateSequenceID() string {
@@ -829,6 +841,7 @@ func (wc *workflowEnvironmentImpl) ExecuteActivity(parameters ExecuteActivityPar
 
 	startMetadata, err := BuildUserMetadata(parameters.Summary, "", wc.dataConverter)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		callback(nil, err)
 		return ActivityID{}
 	}
@@ -841,7 +854,7 @@ func (wc *workflowEnvironmentImpl) ExecuteActivity(parameters ExecuteActivityPar
 	if fc == nil {
 		fc = wc.failureConverter
 	}
-	command := wc.commandsHelper.scheduleActivityTask(parameters.ScheduleID, scheduleTaskAttr, startMetadata)
+	command := wc.commandsHelper.scheduleActivityTask(parameters.ScheduleID, scheduleTaskAttr, startMetadata, parameters.EventGroupMarkers)
 	command.setData(&scheduledActivity{
 		callback:             callback,
 		waitForCancelRequest: parameters.WaitForCancellation,
@@ -914,7 +927,7 @@ func (wc *workflowEnvironmentImpl) Now() time.Time {
 	return wc.currentReplayTime
 }
 
-func (wc *workflowEnvironmentImpl) NewTimer(d time.Duration, options TimerOptions, callback ResultHandler) *TimerID {
+func (wc *workflowEnvironmentImpl) NewTimer(d time.Duration, options TimerOptions, eventGroupMarkers []*sdk.EventGroupMarker, callback ResultHandler) *TimerID {
 	if d < 0 {
 		callback(nil, fmt.Errorf("negative duration provided %v", d))
 		return nil
@@ -929,7 +942,7 @@ func (wc *workflowEnvironmentImpl) NewTimer(d time.Duration, options TimerOption
 	startTimerAttr.TimerId = timerID
 	startTimerAttr.StartToFireTimeout = durationpb.New(d)
 
-	command := wc.commandsHelper.startTimer(startTimerAttr, options, wc.GetDataConverter())
+	command := wc.commandsHelper.startTimer(startTimerAttr, options, wc.GetDataConverter(), eventGroupMarkers)
 	command.setData(&scheduledTimer{callback: callback})
 
 	wc.logger.Debug("NewTimer",
@@ -964,14 +977,14 @@ func validateVersion(changeID string, version, minSupported, maxSupported Versio
 	}
 }
 
-func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, maxSupported Version) Version {
+func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, maxSupported Version, eventGroupMarkers []*sdk.EventGroupMarker) Version {
 	if version, ok := wc.changeVersions[changeID]; ok {
 		validateVersion(changeID, version, minSupported, maxSupported)
 		return version
 	}
 
 	var version Version
-	if wc.isReplay {
+	if wc.IsReplaying() {
 		// GetVersion for changeID is called first time in replay mode, use DefaultVersion
 		version = DefaultVersion
 	} else {
@@ -991,16 +1004,16 @@ func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, max
 			// Server has a limit for the max size of a single search attribute value. If we exceed the default limit
 			// do not try to upsert as it will cause the workflow to fail.
 			updateSearchAttribute := true
-			if wc.sdkFlags.tryUse(SDKFlagLimitChangeVersionSASize, !wc.isReplay) && len(attr.IndexedFields[TemporalChangeVersion].GetData()) >= changeVersionSearchAttrSizeLimit {
+			if wc.sdkFlags.tryUse(SDKFlagLimitChangeVersionSASize, !wc.IsReplaying()) && len(attr.IndexedFields[TemporalChangeVersion].GetData()) >= changeVersionSearchAttrSizeLimit {
 				wc.logger.Warn(fmt.Sprintf("Serialized size of %s search attribute update would "+
 					"exceed the maximum value size. Skipping this upsert. Be aware that your "+
 					"visibility records will not include the following patch: %s", TemporalChangeVersion, getChangeVersion(changeID, version)),
 				)
 				updateSearchAttribute = false
 			}
-			wc.commandsHelper.recordVersionMarker(changeID, version, wc.GetDataConverter(), updateSearchAttribute)
+			wc.commandsHelper.recordVersionMarker(changeID, version, wc.GetDataConverter(), updateSearchAttribute, eventGroupMarkers)
 			if updateSearchAttribute {
-				_ = wc.UpsertSearchAttributes(changeVersionSA)
+				_ = wc.UpsertSearchAttributes(changeVersionSA, eventGroupMarkers)
 			}
 		}
 	}
@@ -1060,10 +1073,10 @@ func getChangeVersion(changeID string, version Version) string {
 	return fmt.Sprintf("%s-%v", changeID, version)
 }
 
-func (wc *workflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, error), callback ResultHandler, summary string) {
+func (wc *workflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, error), callback ResultHandler, summary string, eventGroupMarkers []*sdk.EventGroupMarker) {
 	sideEffectID := wc.getNextSideEffectID()
 	var result *commonpb.Payloads
-	if wc.isReplay {
+	if wc.IsReplaying() {
 		var ok bool
 		result, ok = wc.sideEffectResult[sideEffectID]
 		if !ok {
@@ -1091,16 +1104,17 @@ func (wc *workflowEnvironmentImpl) SideEffect(f func() (*commonpb.Payloads, erro
 
 	userMetadata, err := BuildUserMetadata(summary, "", wc.dataConverter)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		panic(fmt.Sprintf("failed to build user metadata for side effect: %v", err))
 	}
-	wc.commandsHelper.recordSideEffectMarker(sideEffectID, result, wc.dataConverter, userMetadata)
+	wc.commandsHelper.recordSideEffectMarker(sideEffectID, result, wc.dataConverter, userMetadata, eventGroupMarkers)
 
 	callback(result, nil)
 	wc.logger.Debug("SideEffect Marker added", tagSideEffectID, sideEffectID)
 }
 
 func (wc *workflowEnvironmentImpl) TryUse(flag sdkFlag) bool {
-	return wc.sdkFlags.tryUse(flag, !wc.isReplay)
+	return wc.sdkFlags.tryUse(flag, !wc.IsReplaying())
 }
 
 func (wc *workflowEnvironmentImpl) QueueUpdate(name string, f func()) {
@@ -1161,18 +1175,18 @@ func (wc *workflowEnvironmentImpl) lookupMutableSideEffect(id string) *commonpb.
 	return payloads
 }
 
-func (wc *workflowEnvironmentImpl) MutableSideEffect(id string, f func() any, equals func(a, b any) bool, summary string) converter.EncodedValue {
+func (wc *workflowEnvironmentImpl) MutableSideEffect(id string, f func() any, equals func(a, b any) bool, summary string, eventGroupMarkers []*sdk.EventGroupMarker) converter.EncodedValue {
 	wc.mutableSideEffectCallCounter[id]++
 	callCount := wc.mutableSideEffectCallCounter[id]
 
 	if result := wc.lookupMutableSideEffect(id); result != nil {
 		encodedResult := newEncodedValue(result, wc.GetDataConverter())
-		if wc.isReplay {
+		if wc.IsReplaying() {
 			// During replay, we only generate a command if there was a known marker
 			// recorded on the next task. We have to append the current command
 			// counter to the user-provided ID to avoid duplicates.
 			if wc.mutableSideEffectsRecorded[fmt.Sprintf("%v_%v", id, wc.commandsHelper.getNextID())] {
-				return wc.recordMutableSideEffect(id, callCount, result, summary)
+				return wc.recordMutableSideEffect(id, callCount, result, summary, eventGroupMarkers)
 			}
 			return encodedResult
 		}
@@ -1182,15 +1196,15 @@ func (wc *workflowEnvironmentImpl) MutableSideEffect(id string, f func() any, eq
 			return encodedResult
 		}
 
-		return wc.recordMutableSideEffect(id, callCount, wc.encodeValue(newValue), summary)
+		return wc.recordMutableSideEffect(id, callCount, wc.encodeValue(newValue), summary, eventGroupMarkers)
 	}
 
-	if wc.isReplay {
+	if wc.IsReplaying() {
 		// This should not happen
 		panicIllegalState(fmt.Sprintf("[TMPRL1100] Non deterministic workflow code change detected. MutableSideEffect API call doesn't have a correspondent event in the workflow history. MutableSideEffect ID: %s", id))
 	}
 
-	return wc.recordMutableSideEffect(id, callCount, wc.encodeValue(f()), summary)
+	return wc.recordMutableSideEffect(id, callCount, wc.encodeValue(f()), summary, eventGroupMarkers)
 }
 
 func (wc *workflowEnvironmentImpl) isEqualValue(newValue any, encodedOldValue *commonpb.Payloads, equals func(a, b any) bool) bool {
@@ -1237,16 +1251,17 @@ func (wc *workflowEnvironmentImpl) encodeArg(arg any) (*commonpb.Payloads, error
 	return wc.GetDataConverter().ToPayloads(arg)
 }
 
-func (wc *workflowEnvironmentImpl) recordMutableSideEffect(id string, callCountHint int, data *commonpb.Payloads, summary string) converter.EncodedValue {
+func (wc *workflowEnvironmentImpl) recordMutableSideEffect(id string, callCountHint int, data *commonpb.Payloads, summary string, eventGroupMarkers []*sdk.EventGroupMarker) converter.EncodedValue {
 	details, err := encodeArgs(wc.GetDataConverter(), []any{id, data})
 	if err != nil {
 		panic(err)
 	}
 	userMetadata, err := BuildUserMetadata(summary, "", wc.dataConverter)
 	if err != nil {
+		panicOnCodecWorkflowTaskFailure(err)
 		panic(fmt.Sprintf("failed to build user metadata for mutable side effect: %v", err))
 	}
-	wc.commandsHelper.recordMutableSideEffectMarker(id, callCountHint, details, wc.dataConverter, userMetadata)
+	wc.commandsHelper.recordMutableSideEffectMarker(id, callCountHint, details, wc.dataConverter, userMetadata, eventGroupMarkers)
 	if wc.mutableSideEffect[id] == nil {
 		wc.mutableSideEffect[id] = make(map[int]*commonpb.Payloads)
 	}
@@ -1317,7 +1332,7 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 		}
 	}()
 
-	weh.isReplay = isReplay
+	weh.isReplay.Store(isReplay)
 	traceLog(func() {
 		weh.logger.Debug("ProcessEvent",
 			tagEventID, event.GetEventId(),
@@ -1363,8 +1378,8 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 	case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
 		// No Operation
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:
-		weh.commandsHelper.handleActivityTaskScheduled(
-			event.GetActivityTaskScheduledEventAttributes().GetActivityId(), event.GetEventId())
+		attrs := event.GetActivityTaskScheduledEventAttributes()
+		weh.commandsHelper.handleActivityTaskScheduled(attrs.GetActivityId(), event.GetEventId(), attrs.GetActivityType().GetName())
 
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
 		// No Operation
@@ -1395,7 +1410,7 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 		weh.commandsHelper.handleTimerCanceled(event.GetTimerCanceledEventAttributes().GetTimerId())
 
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED:
-		weh.handleWorkflowExecutionCancelRequested()
+		weh.handleWorkflowExecutionCancelRequested(event)
 
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED:
 		// No Operation.
@@ -1413,6 +1428,9 @@ func (weh *workflowExecutionEventHandlerImpl) ProcessEvent(
 		// No Operation
 
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW:
+		// No Operation.
+
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED:
 		// No Operation.
 
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
@@ -1590,7 +1608,7 @@ func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionStarted(
 	// WFT results in inconsistent values for SDKFlags during replay (i.e.
 	// replay sees the _final_ value of applied flags, not intermediate values
 	// as the value varies by WFT)
-	weh.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !weh.isReplay)
+	weh.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !weh.IsReplaying())
 
 	// Invoke the workflow.
 	weh.workflowDefinition.Execute(weh, attributes.Header, attributes.Input)
@@ -1698,7 +1716,11 @@ func (weh *workflowExecutionEventHandlerImpl) handleTimerFired(event *historypb.
 	timer.handle(nil, nil)
 }
 
-func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionCancelRequested() {
+func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionCancelRequested(event *historypb.HistoryEvent) {
+	if !weh.cancellationRequested {
+		weh.cancellationRequested = true
+		weh.cancellationReason = event.GetWorkflowExecutionCancelRequestedEventAttributes().GetCause()
+	}
 	weh.cancelHandler()
 }
 
@@ -1740,8 +1762,19 @@ func (weh *workflowExecutionEventHandlerImpl) handleMarkerRecorded(
 					_ = weh.dataConverter.FromPayloads(changeIDPayload, &changeID)
 					var version Version
 					_ = weh.dataConverter.FromPayloads(versionPayload, &version)
+					logicalEventID := eventID
+					if payload := attributes.GetDetails()[versionMarkerLogicalEventIDName]; payload != nil {
+						if decodeErr := converter.GetDefaultDataConverter().FromPayloads(payload, &logicalEventID); decodeErr != nil {
+							err = fmt.Errorf("decode command position for Version marker %q at event %d: %w", changeID, eventID, decodeErr)
+							break
+						}
+						if logicalEventID <= 0 {
+							err = fmt.Errorf("invalid command position %d for Version marker %q at event %d", logicalEventID, changeID, eventID)
+							break
+						}
+					}
 					weh.changeVersions[changeID] = version
-					weh.commandsHelper.handleVersionMarker(eventID, changeID, searchAttrUpdated)
+					weh.commandsHelper.handleVersionMarker(logicalEventID, changeID, searchAttrUpdated)
 				}
 			}
 		case localActivityMarkerName:
@@ -1824,7 +1857,7 @@ func (weh *workflowExecutionEventHandlerImpl) handleLocalActivityMarker(details 
 		if err != nil {
 			return err
 		}
-		weh.commandsHelper.recordLocalActivityMarker(lamd.ActivityID, details, failure, startMetadata)
+		weh.commandsHelper.recordLocalActivityMarker(lamd.ActivityID, details, failure, startMetadata, la.params.EventGroupMarkers)
 		if la.pastFirstWFT {
 			weh.completedLaAttemptsThisWFT += la.attemptsThisWFT
 		}
@@ -1851,7 +1884,8 @@ func (weh *workflowExecutionEventHandlerImpl) handleLocalActivityMarker(details 
 	return nil
 }
 
-func (weh *workflowExecutionEventHandlerImpl) ProcessLocalActivityResult(lar *localActivityResult) error {
+func (weh *workflowExecutionEventHandlerImpl) ProcessLocalActivityResult(lar *localActivityResult) (err error) {
+	defer recoverCodecWorkflowTaskFailure(&err)
 	details := make(map[string]*commonpb.Payloads)
 
 	// convert local activity result and error to marker data

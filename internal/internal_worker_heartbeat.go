@@ -3,6 +3,8 @@ package internal
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
+	"golang.org/x/sync/semaphore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -67,7 +70,7 @@ func (m *heartbeatManager) sharedNamespaceWorkerForLocked(namespace string) *sha
 		return hw
 	}
 	// If this is the first worker on the namespace, start a new shared namespace worker.
-	heartbeatCtx, heartbeatCancel := context.WithCancel(context.Background())
+	workerCtx, workerCtxCancel := context.WithCancel(context.Background())
 	controlTaskQueue := workerControlTaskQueue(namespace, m.client.workerGroupingKey)
 	metricsHandler := m.client.metricsHandler
 	if metricsHandler == nil {
@@ -77,8 +80,8 @@ func (m *heartbeatManager) sharedNamespaceWorkerForLocked(namespace string) *sha
 		client:                        m.client,
 		namespace:                     namespace,
 		interval:                      m.interval,
-		workerCtx:                     heartbeatCtx,
-		heartbeatCancel:               heartbeatCancel,
+		workerCtx:                     workerCtx,
+		workerCtxCancel:               workerCtxCancel,
 		callbacks:                     make(map[string]func() *workerpb.WorkerHeartbeat),
 		heartbeatSuccessCallbacks:     make(map[string]func()),
 		activityCancellationCallbacks: newActivityCancellationCallbacks(),
@@ -123,6 +126,7 @@ func (m *heartbeatManager) registerWorker(
 
 	if hw.started.CompareAndSwap(false, true) {
 		hw.workerCommandsSupported = nsData.capabilities.GetWorkerCommands()
+		hw.workerPollCompleteOnShutdown = nsData.capabilities.GetWorkerPollCompleteOnShutdown()
 		go hw.run()
 	}
 
@@ -160,8 +164,9 @@ type sharedNamespaceWorker struct {
 	interval  time.Duration
 	logger    log.Logger
 
+	// Cancellation of workerCtx means stopC has closed or sendHeartbeats returned an error.
 	workerCtx       context.Context
-	heartbeatCancel context.CancelFunc
+	workerCtxCancel context.CancelFunc
 
 	// callbacksMutex should only be unlocked under
 	callbacksMutex sync.RWMutex
@@ -172,6 +177,8 @@ type sharedNamespaceWorker struct {
 
 	activityCancellationCallbacks *activityCancellationCallbacks
 	workerCommandsSupported       bool
+	workerPollCompleteOnShutdown  bool
+	workerCommandsRunning         atomic.Bool
 	workerControlTaskQueue        string
 	workerInstanceKey             string
 	metricsHandler                metrics.Handler
@@ -186,17 +193,35 @@ type sharedNamespaceWorker struct {
 	started  atomic.Bool
 }
 
+// Only advertise the queue while its command poller is running.
+func (hw *sharedNamespaceWorker) controlTaskQueue() string {
+	if hw == nil || !hw.workerCommandsRunning.Load() {
+		return ""
+	}
+	return hw.workerControlTaskQueue
+}
+
 func (hw *sharedNamespaceWorker) run() {
 	defer close(hw.stoppedC)
 
 	if hw.workerCommandsSupported {
+		// Use a separate poll context so the server can finish in-flight polls after heartbeats stop.
+		pollCtx, cancelPoll := context.WithCancel(context.WithoutCancel(hw.workerCtx))
 		workerCommandsDone := make(chan struct{})
 		go func() {
 			defer close(workerCommandsDone)
-			hw.runWorkerCommands()
+			hw.runWorkerCommands(pollCtx)
 		}()
 		defer func() {
-			hw.heartbeatCancel()
+			hw.workerCtxCancel()
+			if hw.workerPollCompleteOnShutdown {
+				select {
+				case <-hw.stopC:
+					hw.tryCompleteWorkerCommandPolls(workerCommandsDone)
+				default:
+				}
+			}
+			cancelPoll()
 			<-workerCommandsDone
 		}()
 	}
@@ -267,7 +292,19 @@ func (hw *sharedNamespaceWorker) sendHeartbeats() error {
 	return nil
 }
 
-func (hw *sharedNamespaceWorker) runWorkerCommands() {
+const maxWorkerCommandSlots = 5
+
+func (hw *sharedNamespaceWorker) runWorkerCommands(pollCtx context.Context) {  
+	workerMetrics := metrics.NopHandler
+	if strings.EqualFold(os.Getenv("TEMPORAL_ENABLE_WORKER_COMMAND_METRICS"), "true") {
+		workerMetrics = hw.metricsHandler.
+			WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue)).
+			WithTags(metrics.WorkerTags("NexusWorker"))
+	}
+	workerMetrics.Counter(metrics.WorkerStartCounter).Inc(1)
+	workerMetrics.Counter(metrics.PollerStartCounter).Inc(1)
+	numPollers := newNumPollerMetric(workerMetrics, metrics.PollerTypeNexusTask)
+
 	pollerRunner := newAutoscalingTaskPollerRunner(
 		newPollerAutoscaler(pollerAutoscalerOptions{
 			initialPollerCount: 1,
@@ -276,26 +313,39 @@ func (hw *sharedNamespaceWorker) runWorkerCommands() {
 		}),
 		hw.pollerGroups,
 	)
-	var pollWG sync.WaitGroup
-	defer pollWG.Wait()
+	var commandWG sync.WaitGroup
+	defer commandWG.Wait()
+	hw.workerCommandsRunning.Store(true)
+	defer hw.workerCommandsRunning.Store(false)
+  
+  slots := semaphore.NewWeighted(maxWorkerCommandSlots)
 
 	for {
-		if hw.workerCtx.Err() != nil {
+		if err := slots.Acquire(hw.workerCtx, 1); err != nil {
 			return
 		}
 
 		admission, err := pollerRunner.acquire(hw.workerCtx)
 		if err != nil {
+			slots.Release(1)
 			return
 		}
 
-		pollWG.Go(func() {
-			defer admission.release()
+		commandWG.Go(func() {
+			defer slots.Release(1)
 
-			task, err := hw.pollWorkerCommand(admission.groupLease)
+			// Recheck for shutdown after waiting for poll admission.
+			if hw.workerCtx.Err() != nil {
+				admission.release()
+				return
+			}
+			numPollers.increment()
+			task, err := hw.pollWorkerCommand(pollCtx, admission.groupLease)
+			numPollers.decrement()
 			if err != nil {
+				defer admission.finish()
 				if hw.workerCtx.Err() == nil {
-					hw.logger.Warn("Failed polling worker command task", "Error", err)
+					hw.logger.Warn("Failed polling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 				}
 				timer := time.NewTimer(time.Second)
 				defer timer.Stop()
@@ -306,24 +356,27 @@ func (hw *sharedNamespaceWorker) runWorkerCommands() {
 				return
 			}
 
+			// The command keeps its slot until completion, while the poller can fetch more work.
+			admission.finish()
 			if task == nil {
 				return
 			}
 
-			if err := hw.handleWorkerCommandTask(task); err != nil {
-				hw.logger.Warn("Failed handling worker command task", "Error", err)
+			if err := hw.handleWorkerCommandTask(task, workerMetrics); err != nil {
+				hw.logger.Warn("Failed handling worker command task", tagTaskQueue, hw.workerControlTaskQueue, "Error", err)
 			}
 		})
 	}
 }
 
 func (hw *sharedNamespaceWorker) pollWorkerCommand(
+	ctx context.Context,
 	lease pollerGroupLease,
 ) (
 	*workflowservice.PollNexusTaskQueueResponse,
 	error,
 ) {
-	task, err := hw.pollWorkerCommandTask(lease.groupIDOrEmpty())
+	task, err := hw.pollWorkerCommandTask(ctx, lease.groupIDOrEmpty())
 	if err != nil {
 		return nil, err
 	}
@@ -341,15 +394,17 @@ func (hw *sharedNamespaceWorker) pollWorkerCommand(
 }
 
 func (hw *sharedNamespaceWorker) pollWorkerCommandTask(
+	ctx context.Context,
 	pollerGroupID string,
 ) (*workflowservice.PollNexusTaskQueueResponse, error) {
-	rpcMetricsHandler := hw.metricsHandler.WithTags(metrics.TaskQueueTags(hw.workerControlTaskQueue))
 	grpcCtx, cancel := newGRPCContext(
-		hw.workerCtx,
-		grpcMetricsHandler(rpcMetricsHandler),
+		ctx,
+		hw.client.rpcTimeout,
+		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		grpcLongPoll(true),
 		grpcTimeout(pollTaskServiceTimeOut),
-		defaultGrpcRetryParameters(hw.workerCtx),
+		defaultGrpcRetryParameters(ctx),
 	)
 	defer cancel()
 
@@ -369,7 +424,8 @@ func (hw *sharedNamespaceWorker) pollWorkerCommandTask(
 	})
 }
 
-func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.PollNexusTaskQueueResponse) error {
+func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.PollNexusTaskQueueResponse, workerMetrics metrics.Handler) error {
+	executionStart := time.Now()
 	req := task.GetRequest()
 	startOp := req.GetStartOperation()
 	if startOp == nil {
@@ -400,13 +456,17 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	}
 
 	responsePayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsResponse{Results: results})
+	workerMetrics.WithTags(metrics.NexusTags(startOp.GetService(), startOp.GetOperation(), hw.workerControlTaskQueue)).
+		Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStart))
 	if err != nil {
 		return fmt.Errorf("encode ExecuteCommandsResponse: %w", err)
 	}
 
 	grpcCtx, cancel := newGRPCContext(
 		context.Background(),
+		hw.client.rpcTimeout,
 		grpcMetricsHandler(hw.metricsHandler),
+		grpcContextValue(metrics.WorkerCommandContextKey{}, true),
 		defaultGrpcRetryParameters(context.Background()),
 	)
 	defer cancel()
@@ -433,16 +493,60 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 	return nil
 }
 
+func (hw *sharedNamespaceWorker) tryCompleteWorkerCommandPolls(workerCommandsDone <-chan struct{}) {
+	// Skip the shutdown RPC if the command poller has already exited.
+	select {
+	case <-workerCommandsDone:
+		return
+	default:
+	}
+
+	ctx, cancel := newGRPCContext(context.Background(), hw.client.rpcTimeout, grpcMetricsHandler(hw.metricsHandler))
+	defer cancel()
+
+	_, err := hw.client.workflowService.ShutdownWorker(ctx, &workflowservice.ShutdownWorkerRequest{
+		Namespace:         hw.namespace,
+		Identity:          hw.client.identity,
+		Reason:            "graceful shutdown",
+		WorkerInstanceKey: hw.workerInstanceKey,
+		TaskQueue:         hw.workerControlTaskQueue,
+		TaskQueueTypes:    []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_NEXUS},
+	})
+	if err != nil {
+		hw.logger.Warn("ShutdownWorker RPC failed for worker command queue", "TaskQueue", hw.workerControlTaskQueue, "Error", err)
+		return
+	}
+
+	select {
+	case <-workerCommandsDone:
+	case <-ctx.Done():
+		hw.logger.Warn("Timed out waiting for worker command polls to complete", "TaskQueue", hw.workerControlTaskQueue)
+	}
+}
+
 func (hw *sharedNamespaceWorker) stop() {
 	if !hw.started.CompareAndSwap(true, false) {
 		return
 	}
-	if hw.heartbeatCancel != nil {
-		hw.heartbeatCancel()
+	close(hw.stopC)
+	if hw.workerCtxCancel != nil {
+		hw.workerCtxCancel()
 	}
 
-	close(hw.stopC)
 	<-hw.stoppedC
+}
+
+// pollerTargetTracker holds each poller type's target supplier, read live by the heartbeat.
+// A type that never registers is reported as 0, which the proto defines as unknown.
+type pollerTargetTracker struct {
+	targets sync.Map // pollerType (string) -> func() int32
+}
+
+func (p *pollerTargetTracker) record(pollerType string, target func() int32) {
+	if p == nil || pollerType == "" || target == nil {
+		return
+	}
+	p.targets.Store(pollerType, target)
 }
 
 // pollTimeTracker tracks the last successful poll time for each poller type.

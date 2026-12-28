@@ -14,8 +14,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/internal/extstore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -223,6 +226,7 @@ type (
 		dc                    converter.DataConverter
 		failureConverter      converter.FailureConverter
 		inboundPayloadVisitor PayloadVisitor
+		failurePayloadVisitor PayloadVisitor
 	}
 
 	// ClientNexusOperationCancellationInfo contains cancellation information for a Nexus operation.
@@ -353,7 +357,7 @@ type (
 		client                    *WorkflowClient
 		id                        string
 		runID                     string
-		nexusSerializationContext *converter.NexusSerializationContext
+		nexusSerializationContext converter.SerializationContext
 		result                    *ClientPollNexusOperationResultOutput
 	}
 )
@@ -394,7 +398,7 @@ func (d *ClientNexusOperationExecutionDescription) GetLastAttemptFailure() error
 	if failure == nil {
 		return nil
 	}
-	if err := visitProtoPayloads(context.Background(), d.inboundPayloadVisitor, failure, 0); err != nil {
+	if err := visitProtoPayloads(context.Background(), d.failurePayloadVisitor, failure, 0); err != nil {
 		return err
 	}
 	return d.failureConverter.FailureToError(failure)
@@ -616,7 +620,7 @@ func (wc *WorkflowClient) ListNexusOperations(ctx context.Context, options Clien
 }
 
 func (wc *WorkflowClient) getListNexusOperationsPage(ctx context.Context, request *workflowservice.ListNexusOperationExecutionsRequest) (*workflowservice.ListNexusOperationExecutionsResponse, error) {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	return wc.WorkflowService().ListNexusOperationExecutions(grpcCtx, request)
@@ -628,7 +632,7 @@ func (wc *WorkflowClient) CountNexusOperations(ctx context.Context, options Clie
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, wc.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.CountNexusOperationExecutionsRequest{
@@ -723,11 +727,29 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 	if in.Options.StartToCloseTimeout > 0 {
 		request.StartToCloseTimeout = durationpb.New(in.Options.StartToCloseTimeout)
 	}
-	if err := visitProtoPayloads(ctx, w.outboundPayloadVisitor, request, 0); err != nil {
+	storeCtx := extstore.WithStorageTarget(ctx, extstore.StorageDriverNexusInfo{
+		Endpoint:  in.Endpoint,
+		Service:   in.Service,
+		Operation: in.OperationType,
+	})
+	outboundPayloadVisitor := &referenceContextVisitor{
+		inner: w.client.newOutboundPayloadVisitor(w.client.dataConverter),
+		// Unlike the input, the summary is encoded without a serialization context.
+		contextFor: func(msg proto.Message) (converter.SerializationContext, bool) {
+			switch msg.(type) {
+			case *workflowservice.StartNexusOperationExecutionRequest:
+				return nexusContext, true
+			case *sdkpb.UserMetadata:
+				return nil, true
+			}
+			return nil, false
+		},
+	}
+	if err := visitProtoPayloads(storeCtx, outboundPayloadVisitor, request, 0); err != nil {
 		return nil, err
 	}
 
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	resp, err := w.client.WorkflowService().StartNexusOperationExecution(grpcCtx, request)
@@ -739,7 +761,7 @@ func (w *workflowClientInterceptor) ExecuteNexusOperation(
 		client:                    w.client,
 		id:                        in.Options.ID,
 		runID:                     resp.RunId,
-		nexusSerializationContext: &nexusContext,
+		nexusSerializationContext: nexusContext,
 	}, nil
 }
 
@@ -762,10 +784,6 @@ func (w *workflowClientInterceptor) PollNexusOperationResult(
 		dataConverter = converter.GetDefaultDataConverter()
 	}
 	failureConverter := w.client.failureConverter
-	if in.nexusSerializationContext != nil {
-		dataConverter = converter.WithDataConverterSerializationContext(dataConverter, *in.nexusSerializationContext)
-		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, *in.nexusSerializationContext)
-	}
 
 	request := &workflowservice.PollNexusOperationExecutionRequest{
 		Namespace:   w.client.namespace,
@@ -776,7 +794,7 @@ func (w *workflowClientInterceptor) PollNexusOperationResult(
 
 	var resp *workflowservice.PollNexusOperationExecutionResponse
 	for resp.GetOutcome() == nil {
-		grpcCtx, cancel := newGRPCContext(ctx, grpcLongPoll(true), grpcTimeout(pollNexusOperationTimeout), defaultGrpcRetryParameters(ctx))
+		grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, grpcLongPoll(true), grpcTimeout(pollNexusOperationTimeout), defaultGrpcRetryParameters(ctx))
 		var err error
 		resp, err = w.client.WorkflowService().PollNexusOperationExecution(grpcCtx, request)
 		cancel()
@@ -784,8 +802,14 @@ func (w *workflowClientInterceptor) PollNexusOperationResult(
 			return nil, err
 		}
 	}
-
-	if err := visitProtoPayloads(ctx, w.inboundPayloadVisitor, resp, 0); err != nil {
+	// Servers without propagation support do not return the context, so fall back to the start
+	// request's context, which detached handles do not have.
+	serializationContext := serializationContextFor(in.nexusSerializationContext, resp.GetPropagatedNexusSerializationContext())
+	if serializationContext != nil {
+		dataConverter = converter.WithDataConverterSerializationContext(dataConverter, serializationContext)
+		failureConverter = converter.WithFailureConverterSerializationContext(failureConverter, serializationContext)
+	}
+	if err := visitProtoPayloads(ctx, w.client.newInboundPayloadVisitor(dataConverter), resp, 0); err != nil {
 		return nil, err
 	}
 
@@ -805,7 +829,7 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 	ctx context.Context,
 	in *ClientDescribeNexusOperationInput,
 ) (*ClientDescribeNexusOperationOutput, error) {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.DescribeNexusOperationExecutionRequest{
@@ -827,6 +851,8 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 		Operation: info.Operation,
 	}
 	failureConverter := converter.WithFailureConverterSerializationContext(w.client.failureConverter, nexusContext)
+	dc := WithContext(ctx, w.client.dataConverter)
+	failurePayloadVisitor := w.client.newInboundPayloadVisitor(converter.WithDataConverterSerializationContext(dc, nexusContext))
 
 	var cancellationInfo *ClientNexusOperationCancellationInfo
 	if info.CancellationInfo != nil {
@@ -841,7 +867,7 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 			Reason:                  info.CancellationInfo.Reason,
 			lastAttemptFailure:      info.CancellationInfo.LastAttemptFailure,
 			failureConverter:        failureConverter,
-			inboundPayloadVisitor:   w.inboundPayloadVisitor,
+			inboundPayloadVisitor:   failurePayloadVisitor,
 		}
 	}
 
@@ -875,9 +901,10 @@ func (w *workflowClientInterceptor) DescribeNexusOperation(
 			OperationToken:          info.OperationToken,
 			Identity:                info.Identity,
 			CancellationInfo:        cancellationInfo,
-			dc:                      WithContext(ctx, w.client.dataConverter),
+			dc:                      dc,
 			failureConverter:        failureConverter,
-			inboundPayloadVisitor:   w.inboundPayloadVisitor,
+			inboundPayloadVisitor:   w.client.newInboundPayloadVisitor(dc),
+			failurePayloadVisitor:   failurePayloadVisitor,
 		},
 	}, nil
 }
@@ -886,7 +913,7 @@ func (w *workflowClientInterceptor) CancelNexusOperation(
 	ctx context.Context,
 	in *ClientCancelNexusOperationInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.RequestCancelNexusOperationExecutionRequest{
@@ -905,7 +932,7 @@ func (w *workflowClientInterceptor) TerminateNexusOperation(
 	ctx context.Context,
 	in *ClientTerminateNexusOperationInput,
 ) error {
-	grpcCtx, cancel := newGRPCContext(ctx, defaultGrpcRetryParameters(ctx))
+	grpcCtx, cancel := newGRPCContext(ctx, w.client.rpcTimeout, defaultGrpcRetryParameters(ctx))
 	defer cancel()
 
 	request := &workflowservice.TerminateNexusOperationExecutionRequest{

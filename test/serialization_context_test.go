@@ -600,3 +600,48 @@ func (ts *IntegrationTestSuite) TestSerializationContext_StandaloneActivityEndTo
 	ts.NoError(handle.Get(ctx, &result))
 	ts.Equal("HELLO", result)
 }
+
+func (ts *IntegrationTestSuite) TestSerializationContext_ScheduleUpdateWorkflowID() {
+	// Stored, because an update only reuses a described summary and details that are references.
+	c, err := ts.newDefaultClient(func(options *client.Options) {
+		options.DataConverter = converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), &intTestSigningCodec{})
+		options.ExternalStorage = converter.ExternalStorage{
+			Drivers:              []converter.StorageDriver{newMemDriver("test")},
+			PayloadSizeThreshold: extStoreThreshold,
+		}
+	})
+	ts.NoError(err)
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	defer cancel()
+
+	handle, err := c.ScheduleClient().Create(ctx, client.ScheduleOptions{
+		ID:   "ser-ctx-schedule-" + uuid.NewString(),
+		Spec: client.ScheduleSpec{},
+		Action: &client.ScheduleWorkflowAction{
+			ID:            "ser-ctx-schedule-wf-" + uuid.NewString(),
+			Workflow:      intTestChildWorkflow,
+			Args:          []any{"input"},
+			TaskQueue:     ts.taskQueueName,
+			StaticSummary: oversized(1),
+			StaticDetails: oversized(2),
+		},
+	})
+	ts.NoError(err)
+	defer func() { _ = handle.Delete(ctx) }()
+
+	newID := "ser-ctx-schedule-wf-" + uuid.NewString()
+	ts.NoError(handle.Update(ctx, client.ScheduleUpdateOptions{
+		DoUpdate: func(input client.ScheduleUpdateInput) (*client.ScheduleUpdate, error) {
+			input.Description.Schedule.Action.(*client.ScheduleWorkflowAction).ID = newID
+			return &client.ScheduleUpdate{Schedule: &input.Description.Schedule}, nil
+		},
+	}))
+
+	description, err := handle.Describe(ctx)
+	ts.NoError(err)
+	action := description.Schedule.Action.(*client.ScheduleWorkflowAction)
+	ts.Equal(newID, action.ID)
+	ts.Equal(oversized(1), action.StaticSummary)
+	ts.Equal(oversized(2), action.StaticDetails)
+}

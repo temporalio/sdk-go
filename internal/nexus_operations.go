@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -59,6 +61,52 @@ type NexusOperationContext struct {
 	responseLinks []*commonpb.Link
 }
 
+func nexusSerializationContextToProto(ctx converter.NexusSerializationContext) *nexuspb.PropagatedSerializationContext {
+	return &nexuspb.PropagatedSerializationContext{
+		Endpoint:  ctx.Endpoint,
+		Service:   ctx.Service,
+		Operation: ctx.Operation,
+	}
+}
+
+func nexusSerializationContextFromProto(ctx *nexuspb.PropagatedSerializationContext) converter.NexusSerializationContext {
+	return converter.NexusSerializationContext{
+		Endpoint:  ctx.GetEndpoint(),
+		Service:   ctx.GetService(),
+		Operation: ctx.GetOperation(),
+	}
+}
+
+// nexusStorageTarget is the storage target for the payloads that an execution or update started
+// by a Nexus handler returns to the caller in ctx: its result and its failure.
+func nexusStorageTarget(ctx converter.NexusSerializationContext) converter.StorageDriverNexusInfo {
+	return converter.StorageDriverNexusInfo{
+		Endpoint:  ctx.Endpoint,
+		Service:   ctx.Service,
+		Operation: ctx.Operation,
+	}
+}
+
+// serializationContextFor returns propagated if set, otherwise defaultContext. Executions and updates
+// started by a Nexus handler carry the handler's context, and the results and failures they return to
+// the caller must use it on both encode and decode.
+func serializationContextFor(
+	defaultContext converter.SerializationContext,
+	propagated *nexuspb.PropagatedSerializationContext,
+) converter.SerializationContext {
+	if propagated == nil {
+		return defaultContext
+	}
+	return nexusSerializationContextFromProto(propagated)
+}
+
+func propagatedNexusSerializationContextFromGoContext(ctx context.Context) *nexuspb.PropagatedSerializationContext {
+	if nctx, ok := NexusOperationContextFromGoContext(ctx); ok {
+		return nexusSerializationContextToProto(nctx.nexusSerializationContext)
+	}
+	return nil
+}
+
 // AddResponseLink appends a response link returned by an outbound RPC the operation handler issued
 // (e.g. signal, signalWithStart). nil links are ignored. The task handler drains the accumulated
 // response links when building the operation's StartOperationResponse.
@@ -95,6 +143,63 @@ func (nc *NexusOperationContext) ResolveActivityName(activity any, args []any) (
 		return "", err
 	}
 	return at.Name, nil
+}
+
+// NewTemporalOperationClient is called by temporalnexus when it builds the NexusClient for a
+// Temporal operation handler. NexusClient.GetWorkflowClient is the only wrapped path;
+// temporalnexus.GetClient is unwrapped for every operation type.
+func NewTemporalOperationClient(c Client, requestID string) Client {
+	return &temporalOperationClient{Client: c, requestID: requestID}
+}
+
+// temporalOperationClient wraps the client for one Temporal operation invocation. Signals carry the
+// operation's request ID so a retried Nexus task doesn't deliver them twice; because they all share
+// that ID, a second signal to the same workflow would be silently dropped by the server, so any
+// second signal is rejected instead.
+type temporalOperationClient struct {
+	Client
+
+	requestID string
+	signaled  atomic.Bool
+}
+
+func (c *temporalOperationClient) claimSignal() error {
+	if !c.signaled.CompareAndSwap(false, true) {
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
+			"only one signal can be sent per Nexus operation invocation")
+	}
+	return nil
+}
+
+func (c *temporalOperationClient) SignalWorkflow(ctx context.Context, workflowID string, runID string, signalName string, arg any) error {
+	if err := c.claimSignal(); err != nil {
+		return err
+	}
+	ctx = context.WithValue(ctx, NexusOperationRequestIDKey, c.requestID)
+	err := c.Client.SignalWorkflow(ctx, workflowID, runID, signalName, arg)
+	if err != nil {
+		c.signaled.Store(false)
+	}
+	return err
+}
+
+func (c *temporalOperationClient) SignalWithStartWorkflow(ctx context.Context, workflowID string, signalName string, signalArg any,
+	options StartWorkflowOptions, workflow any, workflowArgs ...any) (WorkflowRun, error) {
+	// An empty ID is defaulted to a fresh UUID per call, so the server has no record to dedupe
+	// against and every retried Nexus task starts another workflow.
+	if workflowID == "" {
+		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal,
+			"signalWithStart from a Nexus operation handler requires a workflow ID")
+	}
+	if err := c.claimSignal(); err != nil {
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, NexusOperationRequestIDKey, c.requestID)
+	run, err := c.Client.SignalWithStartWorkflow(ctx, workflowID, signalName, signalArg, options, workflow, workflowArgs...)
+	if err != nil {
+		c.signaled.Store(false)
+	}
+	return run, err
 }
 
 type nexusOperationEnvironment struct {
@@ -239,7 +344,12 @@ func ContextWithNexusOperationContext(ctx context.Context, nctx *NexusOperationC
 }
 
 // nexusMiddleware constructs an adapter from Temporal WorkerInterceptors to a Nexus MiddlewareFunc.
-func nexusMiddleware(interceptors []WorkerInterceptor) nexus.MiddlewareFunc {
+// services are the services in the registry that uses the middleware.
+func nexusMiddleware(interceptors []WorkerInterceptor, services []*nexus.Service) nexus.MiddlewareFunc {
+	servicesByName := make(map[string]*nexus.Service, len(services))
+	for _, service := range services {
+		servicesByName[service.Name] = service
+	}
 	return func(ctx context.Context, next nexus.OperationHandler[any, any]) (nexus.OperationHandler[any, any], error) {
 		root := &nexusInterceptorToMiddlewareAdapter{handler: next}
 		var in NexusOperationInboundInterceptor = root
@@ -250,8 +360,37 @@ func nexusMiddleware(interceptors []WorkerInterceptor) nexus.MiddlewareFunc {
 		if err := in.Init(ctx, &nexusOperationEnvironment{}); err != nil {
 			return nil, err
 		}
-		return newNexusHandler(in, root.outboundInterceptor), nil
+		return &nexusMiddlewareToInterceptorAdapter{
+			inboundInterceptor:  in,
+			outboundInterceptor: root.outboundInterceptor,
+			root:                root,
+			services:            servicesByName,
+		}, nil
 	}
+}
+
+// TemporalDynamicNexusOperation wraps the handler from temporalnexus.NewDynamicTemporalOperation.
+// Inbound interceptors get converter.RawValue input for it.
+type TemporalDynamicNexusOperation struct {
+	nexus.OperationHandler[*nexus.LazyValue, any]
+}
+
+// isTemporalDynamicNexusOperation identifies whether the operation selected is the dynamic handler
+// in this Nexus service. For now, we can identify this by type reflection.
+func isTemporalDynamicNexusOperation(service *nexus.Service, operation string) bool {
+	if service == nil {
+		return false
+	}
+	op := reflect.ValueOf(service.Operation(operation))
+	if op.Kind() != reflect.Pointer || op.Elem().Kind() != reflect.Struct {
+		return false
+	}
+	handler := op.Elem().FieldByName("OperationHandler")
+	if !handler.IsValid() || !handler.CanInterface() {
+		return false
+	}
+	_, ok := handler.Interface().(*TemporalDynamicNexusOperation)
+	return ok
 }
 
 // nexusMiddlewareToInterceptorAdapter is an adapter from the Nexus Handler interface to the Temporal interceptor interface.
@@ -259,18 +398,37 @@ type nexusMiddlewareToInterceptorAdapter struct {
 	nexus.UnimplementedOperation[any, any]
 	inboundInterceptor  NexusOperationInboundInterceptor
 	outboundInterceptor NexusOperationOutboundInterceptor
-}
-
-func newNexusHandler(inbound NexusOperationInboundInterceptor, outbound NexusOperationOutboundInterceptor) nexus.OperationHandler[any, any] {
-	return &nexusMiddlewareToInterceptorAdapter{inboundInterceptor: inbound, outboundInterceptor: outbound}
+	root                *nexusInterceptorToMiddlewareAdapter
+	services            map[string]*nexus.Service
 }
 
 func (h *nexusMiddlewareToInterceptorAdapter) Start(ctx context.Context, input any, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
 	ctx = context.WithValue(ctx, nexusOperationOutboundInterceptorKey, h.outboundInterceptor)
+	// The Nexus registry decodes the input of named operations before middleware runs. A *nexus.LazyValue here means
+	// it selected the service's dynamic handler.
+	if lazy, ok := input.(*nexus.LazyValue); ok && h.temporalDynamicSelected(ctx) {
+		// Inbound interceptors get converter.RawValue for the Temporal dynamic operation.
+		var raw converter.RawValue
+		if err := lazy.Consume(&raw); err != nil {
+			return nil, err
+		}
+		input = raw
+		h.root.rawInput = true
+	}
 	return h.inboundInterceptor.StartOperation(ctx, NexusStartOperationInput{
 		Input:   input,
 		Options: options,
 	})
+}
+
+// temporalDynamicSelected reports whether the request's operation resolves to the Temporal dynamic handler.
+// The Nexus task handler sets the handler context on every request.
+func (h *nexusMiddlewareToInterceptorAdapter) temporalDynamicSelected(ctx context.Context) bool {
+	if !nexus.IsHandlerContext(ctx) {
+		return false
+	}
+	info := nexus.ExtractHandlerInfo(ctx)
+	return isTemporalDynamicNexusOperation(h.services[info.Service], info.Operation)
 }
 
 func (h *nexusMiddlewareToInterceptorAdapter) Cancel(ctx context.Context, token string, options nexus.CancelOperationOptions) error {
@@ -286,6 +444,9 @@ type nexusInterceptorToMiddlewareAdapter struct {
 	NexusOperationInboundInterceptorBase
 	handler             nexus.OperationHandler[any, any]
 	outboundInterceptor NexusOperationOutboundInterceptor
+	// rawInput is true when the middleware gave inbound interceptors converter.RawValue for a Temporal dynamic
+	// operation.
+	rawInput bool
 }
 
 // CancelOperation implements NexusOperationInboundInterceptor.
@@ -301,6 +462,17 @@ func (n *nexusInterceptorToMiddlewareAdapter) Init(ctx context.Context, outbound
 
 // StartOperation implements NexusOperationInboundInterceptor.
 func (n *nexusInterceptorToMiddlewareAdapter) StartOperation(ctx context.Context, input NexusStartOperationInput) (nexus.HandlerStartOperationResult[any], error) {
+	if n.rawInput {
+		raw, ok := input.Input.(converter.RawValue)
+		if !ok {
+			return nil, fmt.Errorf("dynamic Temporal operation input must be converter.RawValue after inbound interceptors, got %T", input.Input)
+		}
+		// The handler takes *nexus.LazyValue. Codecs already ran, so the payload is passed as is.
+		input.Input = nexus.NewLazyValue(
+			&payloadSerializer{payload: raw.Payload(), decoded: true},
+			&nexus.Reader{ReadCloser: emptyReaderNopCloser},
+		)
+	}
 	return n.handler.Start(ctx, input.Input, input.Options)
 }
 
@@ -502,19 +674,19 @@ func (t *testSuiteClientForNexusOperations) DescribeWorkflow(ctx context.Context
 
 // CancelWorkflow implements Client.
 func (t *testSuiteClientForNexusOperations) CancelWorkflow(ctx context.Context, workflowID string, runID string) error {
-	if set, ok := ctx.Value(IsWorkflowRunOpContextKey).(bool); !ok || !set {
-		panic("not implemented in the test environment")
-	}
-	doneCh := make(chan error)
-	t.env.cancelWorkflowByID(workflowID, runID, func(result *commonpb.Payloads, err error) {
-		doneCh <- err
-	})
-	return <-doneCh
+	return t.CancelWorkflowWithOptions(ctx, CancelWorkflowOptions{WorkflowID: workflowID, RunID: runID})
 }
 
 // CancelWorkflowWithOptions implements Client.
 func (t *testSuiteClientForNexusOperations) CancelWorkflowWithOptions(ctx context.Context, options CancelWorkflowOptions) error {
-	return t.CancelWorkflow(ctx, options.WorkflowID, options.RunID)
+	if set, ok := ctx.Value(IsWorkflowRunOpContextKey).(bool); !ok || !set {
+		panic("not implemented in the test environment")
+	}
+	doneCh := make(chan error)
+	t.env.cancelWorkflowByIDWithReason(options.WorkflowID, options.RunID, options.Reason, func(result *commonpb.Payloads, err error) {
+		doneCh <- err
+	})
+	return <-doneCh
 }
 
 // CheckHealth implements Client.

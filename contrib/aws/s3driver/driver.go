@@ -19,6 +19,7 @@ const (
 	defaultDriverName     = "aws.s3driver"
 	hashAlgorithm         = "sha256"
 	keyVersion            = "v0"
+	maxKeyBytes           = 1024
 	s3SafeChars           = "!-_.*'()"
 
 	claimKeyBucket        = "bucket"
@@ -133,7 +134,7 @@ func (d *s3StorageDriver) Store(
 				}
 				hexDigest := sha256Hex(data)
 				bucket := d.bucketFunc(ctx, p)
-				key := objectKey(ctx.Target, hexDigest)
+				key := objectKey(ctx.Target, ctx.Namespace, hexDigest)
 				exists, err := d.client.ObjectExists(gctx, bucket, key)
 				if err != nil {
 					return fmt.Errorf("existence check failed [bucket=%s, key=%s%s]: %w", bucket, key, describeClient(d.client), err)
@@ -200,10 +201,10 @@ func (d *s3StorageDriver) Retrieve(
 				if !ok {
 					return fmt.Errorf("claim missing field %q", claimKeyHashValue)
 				}
-				if actualHash := sha256Hex(data); actualHash != expectedHash {
+				if sha256Hex(data) != expectedHash {
 					return fmt.Errorf(
-						"integrity check failed [bucket=%s, key=%s]: expected hash %s, got %s",
-						bucket, key, expectedHash, actualHash,
+						"integrity check failed [bucket=%s, key=%s]: retrieved object does not match the hash in its claim",
+						bucket, key,
 					)
 				}
 
@@ -223,26 +224,37 @@ func (d *s3StorageDriver) Retrieve(
 	return payloads, nil
 }
 
-func objectKey(target converter.StorageDriverTargetInfo, hexDigest string) string {
+// objectKey scopes a key by the target's namespace or by a Nexus target's
+// endpoint. Without either, it uses namespace.
+func objectKey(target converter.StorageDriverTargetInfo, namespace, hexDigest string) string {
 	digestSegment := "/d/" + hashAlgorithm + "/" + hexDigest
+	prefix := keyVersion + "/ns/" + percentEncode(namespace)
+	var contextSegments string
 	switch t := target.(type) {
 	case converter.StorageDriverWorkflowInfo:
-		return keyVersion +
-			"/ns/" + percentEncode(t.Namespace) +
-			"/wt/" + percentEncode(t.WorkflowType) +
+		prefix = keyVersion + "/ns/" + percentEncode(t.Namespace)
+		contextSegments = "/wt/" + percentEncode(t.WorkflowType) +
 			"/wi/" + percentEncode(t.WorkflowID) +
-			"/ri/" + percentEncode(t.RunID) +
-			digestSegment
+			"/ri/" + percentEncode(t.RunID)
 	case converter.StorageDriverActivityInfo:
-		return keyVersion +
-			"/ns/" + percentEncode(t.Namespace) +
-			"/at/" + percentEncode(t.ActivityType) +
+		prefix = keyVersion + "/ns/" + percentEncode(t.Namespace)
+		contextSegments = "/at/" + percentEncode(t.ActivityType) +
 			"/ai/" + percentEncode(t.ActivityID) +
-			"/ri/" + percentEncode(t.RunID) +
-			digestSegment
-	default:
-		return keyVersion + digestSegment
+			"/ri/" + percentEncode(t.RunID)
+	case converter.StorageDriverNexusInfo:
+		// Without an endpoint there is no authorization scope to key by.
+		if t.Endpoint != "" {
+			prefix = keyVersion + "/ep/" + percentEncode(t.Endpoint)
+			contextSegments = "/sv/" + percentEncode(t.Service) +
+				"/op/" + percentEncode(t.Operation)
+		}
 	}
+	if key := prefix + contextSegments + digestSegment; len(key) <= maxKeyBytes {
+		return key
+	}
+	// Keep the namespace or endpoint scope for authorization policies. A key
+	// that is still too long is left for S3 to reject.
+	return prefix + digestSegment
 }
 
 // describeClient returns ", k=v, k=v" diagnostic info from the client's

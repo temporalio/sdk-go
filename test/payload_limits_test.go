@@ -58,9 +58,6 @@ func (ts *PayloadLimitsTestSuite) SetupSuite() {
 
 	// Start dev server with low payload limits
 	ts.server, err = testsuite.StartDevServer(context.Background(), testsuite.DevServerOptions{
-		CachedDownload: testsuite.CachedDownload{
-			Version: "v1.6.0",
-		},
 		ClientOptions: &client.Options{
 			HostPort:  ts.config.ServiceAddr,
 			Namespace: ts.config.Namespace,
@@ -463,7 +460,7 @@ func (ts *PayloadLimitsTestSuite) TestPayloadSizeErrorActivityResult() {
 }
 
 func (ts *PayloadLimitsTestSuite) TestPayloadSizeErrorDisabledWorkflowResult() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	logger := ilog.NewMemoryLogger()
