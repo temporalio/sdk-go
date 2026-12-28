@@ -15,13 +15,13 @@ import (
 	"strings"
 )
 
-//go:embed test-sleep-baseline.txt
-var testSleepBaseline string
+//go:embed test-sleep-exceptions.txt
+var testSleepExceptions string
 
-const testSleepBaselinePath = "internal/cmd/build/test-sleep-baseline.txt"
+const testSleepExceptionsPath = "internal/cmd/build/test-sleep-exceptions.txt"
 
-func checkTestSleeps(root fs.FS, baseline string, output io.Writer) error {
-	legacy, exceptions, err := parseTestSleepBaseline(baseline)
+func checkTestSleeps(root fs.FS, exceptionsFile string, output io.Writer) error {
+	legacy, exceptions, err := parseTestSleepExceptions(exceptionsFile)
 	if err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func checkTestSleeps(root fs.FS, baseline string, output io.Writer) error {
 				return
 			}
 			violations++
-			fmt.Fprintf(output, "%s: fixed sleep in test. Wait for an observable event or use bounded polling. If the test needs real elapsed time, add this entry with a tab and a reason under [exceptions] in %s:\n  %s\n", pos, testSleepBaselinePath, key)
+			fmt.Fprintf(output, "%s: fixed sleep in test. Wait for an observable event or use bounded polling. If the test needs real elapsed time, add this entry with a tab and a reason under [exceptions] in %s:\n  %s\n", pos, testSleepExceptionsPath, key)
 		})
 	})
 	if err != nil {
@@ -70,17 +70,17 @@ func checkTestSleeps(root fs.FS, baseline string, output io.Writer) error {
 	}
 	for _, key := range slices.Sorted(maps.Keys(exceptions)) {
 		if exceptions[key] > 0 {
-			return fmt.Errorf("%s: unused exception for %q", testSleepBaselinePath, key)
+			return fmt.Errorf("%s: unused exception for %q", testSleepExceptionsPath, key)
 		}
 	}
 	return nil
 }
 
-func parseTestSleepBaseline(baseline string) (map[string]int, map[string]int, error) {
+func parseTestSleepExceptions(exceptionsFile string) (map[string]int, map[string]int, error) {
 	legacy := make(map[string]int)
 	exceptions := make(map[string]int)
 	var section string
-	for index, line := range strings.Split(baseline, "\n") {
+	for index, line := range strings.Split(exceptionsFile, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -96,11 +96,11 @@ func parseTestSleepBaseline(baseline string) (map[string]int, map[string]int, er
 		case "[exceptions]":
 			key, reason, ok := strings.Cut(line, "\t")
 			if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(reason) == "" {
-				return nil, nil, fmt.Errorf("%s:%d: each exception requires a reason separated by a tab", testSleepBaselinePath, index+1)
+				return nil, nil, fmt.Errorf("%s:%d: each exception requires a reason separated by a tab", testSleepExceptionsPath, index+1)
 			}
 			exceptions[strings.TrimSpace(key)]++
 		default:
-			return nil, nil, fmt.Errorf("%s:%d: expected [legacy] or [exceptions]", testSleepBaselinePath, index+1)
+			return nil, nil, fmt.Errorf("%s:%d: expected [legacy] or [exceptions]", testSleepExceptionsPath, index+1)
 		}
 	}
 	return legacy, exceptions, nil

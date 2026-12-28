@@ -114,7 +114,7 @@ func (b *builder) run() error {
 }
 
 func (b *builder) check() error {
-	if err := checkTestSleeps(os.DirFS(b.rootDir), testSleepBaseline, os.Stderr); err != nil {
+	if err := checkTestSleeps(os.DirFS(b.rootDir), testSleepExceptions, os.Stderr); err != nil {
 		return err
 	}
 

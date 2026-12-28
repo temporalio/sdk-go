@@ -126,7 +126,7 @@ event. Use bounded polling when there is no direct notification.
 When elapsed time is part of the behavior under test, prefer virtual time
 with `testing/synctest` or the workflow test environment. If a fixed delay is
 needed, add the entry printed by CI under `[exceptions]` in
-`internal/cmd/build/test-sleep-baseline.txt`. Follow it with a tab and a reason
+`internal/cmd/build/test-sleep-exceptions.txt`. Follow it with a tab and a reason
 the test needs real elapsed time.
 
 ## Inactive Pull Requests
