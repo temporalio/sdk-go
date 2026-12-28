@@ -102,19 +102,13 @@ externally.
 - Avoid fixed sleeps, including `workflow.Sleep`, for synchronization. Use
   virtual time for elapsed-time assertions where possible and explain any
   real delay. Scope timeout changes to the test that needs them.
-
-#### Nexus integration tests
-
-- To force asynchronous start, hold the handler on a signal until every
-  relevant caller records `NEXUS_OPERATION_STARTED`. Accept either response
-  mode when the test only checks the result. See
-  [the Nexus update tests](test/nexus_update_op_test.go).
-- Before testing cancellation after start, query the caller for state set
-  after `GetNexusOperationExecution().Get` succeeds. Timestamps can tie, so
-  use event IDs to assert order within one history. See
-  [the Nexus cancellation tests](test/nexus_test.go).
-- Before checking a cross-workflow link, wait for the linked event in the
-  target run's history. A successful RPC can return before the event is visible.
+- In Nexus tests, distinguish handler startup from what the caller has
+  observed. To exercise async start, hold the handler until the caller’s
+  history contains `NEXUS_OPERATION_STARTED`. If the test cancels only after
+  the caller has observed start, wait for caller state set after
+  `GetNexusOperationExecution().Get` succeeds. See the
+  [update tests](test/nexus_update_op_test.go) and
+  [cancellation tests](test/nexus_test.go).
 
 ## Go SDK review and implementation focus
 
