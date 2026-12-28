@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/proxy"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/extstore"
 	"google.golang.org/protobuf/proto"
 )
@@ -364,4 +366,42 @@ func TestVisitProtoPayloads_MessageLimitAppliesOnEveryPath(t *testing.T) {
 
 	close(driver.gate)
 	require.NoError(t, <-done)
+}
+
+func TestVisitProtoPayloads_WorkflowTaskCompletionCommandsShareMessageLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		driver := &gatedStorageDriver{gate: make(chan struct{})}
+		params, err := extstore.ExternalStorageToParams(extstore.ExternalStorage{
+			Drivers:              []extstore.StorageDriver{driver},
+			PayloadSizeThreshold: 1,
+			Concurrency:          extstore.ExternalStorageConcurrency{MaxOperationsPerMessage: 2},
+		})
+		require.NoError(t, err)
+
+		dc := converter.GetDefaultDataConverter()
+		request := &workflowservice.RespondWorkflowTaskCompletedRequest{}
+		for range 3 {
+			request.Commands = append(request.Commands, &commandpb.Command{
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						Input: mustPayloads(t, dc, "first", "second"),
+					},
+				},
+			})
+		}
+		visitor := &commandAwarePayloadVisitor{
+			innerVisitor: newOutboundStorageVisitor(dc, params),
+			workflowInfo: &WorkflowInfo{Namespace: "ns"},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- visitProtoPayloads(t.Context(), visitor, request, params.MaxOperationsPerMessage())
+		}()
+		synctest.Wait()
+		close(driver.gate)
+
+		require.NoError(t, <-done)
+		require.Equal(t, 2, driver.peakValue())
+	})
 }
