@@ -1114,6 +1114,7 @@ func (w *workflowExecutionContextImpl) ProcessWorkflowTask(workflowTask *workflo
 	var replayCommands []*commandpb.Command
 	var respondEvents []*historypb.HistoryEvent
 	var partialHistory bool
+	var checkReplayAfterEarlyCompletion bool
 
 	taskMessages := workflowTask.task.GetMessages()
 	skipReplayCheck := w.skipReplayCheck()
@@ -1224,6 +1225,26 @@ ProcessEvents:
 		eventHandler.mutableSideEffectsRecorded = nil
 		// An unconsumed logical Version marker position can overlap the next task.
 		clear(eventHandler.commandsHelper.versionMarkerLookup)
+		stopOnCompletion := func() bool {
+			if !w.isWorkflowCompleted || shouldForceReplayCheck() {
+				return false
+			}
+			if isReplay {
+				_, wfPanicked := w.err.(*workflowPanicError)
+				if !wfPanicked && !skipReplayCheck {
+					eventHandler.commandsHelper.finalizeNexusElisions(true, reorderedHistory.next)
+					eventCommands := eventHandler.commandsHelper.getCommands(true)
+					replayCommands = append(replayCommands, eventCommands...)
+					replayOutbox = append(replayOutbox, eventHandler.outbox...)
+					checkReplayAfterEarlyCompletion = true
+				}
+				// Replayed protocol messages belong to an earlier workflow task
+				// and must never be sent when completing the current task.
+				eventHandler.outbox = nil
+			}
+			return true
+		}
+
 		// Markers are from the events that are produced from the current workflow task.
 		for _, m := range markers {
 			if m.GetMarkerRecordedEventAttributes().GetMarkerName() != localActivityMarkerName {
@@ -1232,7 +1253,7 @@ ProcessEvents:
 				if err != nil {
 					return nil, err
 				}
-				if w.isWorkflowCompleted && !shouldForceReplayCheck() {
+				if stopOnCompletion() {
 					break ProcessEvents
 				}
 			}
@@ -1272,7 +1293,7 @@ ProcessEvents:
 				if err != nil {
 					return nil, err
 				}
-				if w.isWorkflowCompleted && !shouldForceReplayCheck() {
+				if stopOnCompletion() {
 					break ProcessEvents
 				}
 			}
@@ -1285,7 +1306,7 @@ ProcessEvents:
 				event.GetEventId() == task.GetPreviousStartedEventId() {
 				queryReplayBoundaryReached = true
 			}
-			if w.isWorkflowCompleted && !shouldForceReplayCheck() {
+			if stopOnCompletion() {
 				break ProcessEvents
 			}
 
@@ -1294,7 +1315,7 @@ ProcessEvents:
 				if err != nil {
 					return nil, err
 				}
-				if w.isWorkflowCompleted && !shouldForceReplayCheck() {
+				if stopOnCompletion() {
 					break ProcessEvents
 				}
 			}
@@ -1307,7 +1328,7 @@ ProcessEvents:
 				if err != nil {
 					return nil, err
 				}
-				if w.isWorkflowCompleted && !shouldForceReplayCheck() {
+				if stopOnCompletion() {
 					break ProcessEvents
 				}
 			}
@@ -1350,7 +1371,7 @@ ProcessEvents:
 	// the replay of that event will panic on the command state machine and the workflow will be marked as completed
 	// with the panic error.
 	var workflowError error
-	if !skipReplayCheck && (!w.isWorkflowCompleted || shouldForceReplayCheck()) {
+	if !skipReplayCheck && (!w.isWorkflowCompleted || shouldForceReplayCheck() || checkReplayAfterEarlyCompletion) {
 		// check if commands from reply matches to the history events
 		if err := matchReplayWithHistory(replayCommands, respondEvents, replayOutbox, w.getEventHandler().sdkFlags); err != nil {
 			workflowError = err
