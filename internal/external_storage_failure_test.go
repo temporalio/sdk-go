@@ -161,7 +161,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 						WorkflowExecution: WorkflowExecution{ID: "workflow-id", RunID: "run-id"},
 						WorkflowType:      WorkflowType{Name: "workflow-type"},
 					})
-				require.NoError(t, err)
+				require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 			},
 		},
 		{
@@ -186,7 +186,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 						WorkflowExecution: WorkflowExecution{ID: "workflow-id", RunID: "run-id"},
 						WorkflowType:      WorkflowType{Name: "workflow-type"},
 					})
-				require.NoError(t, err)
+				require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 			},
 		},
 		{

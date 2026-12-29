@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golang/mock/gomock"
@@ -2064,4 +2065,148 @@ func TestCommandStorageTargetClassifiesEveryCommand(t *testing.T) {
 		target := visitor.commandStorageTarget(current, command.Interface().(*commandpb.Command))
 		require.NotNil(t, target, "commandStorageTarget does not list %s; decide where its payloads are stored", field.Name())
 	}
+}
+
+// evictionTestProcessor processes tasks of a workflow that records a side effect and then blocks,
+// on a local activity that never runs when heartbeat is set.
+func evictionTestProcessor(t *testing.T, service workflowservice.WorkflowServiceClient, heartbeat bool) (*workflowTaskProcessor, *WorkerCache) {
+	t.Helper()
+	stopCh := make(chan struct{})
+	params := workerExecutionParameters{cache: newTestWorkerCache(t), Namespace: "test-namespace"}
+	ensureRequiredParams(&params)
+	registry := newRegistry()
+	registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+		if err := SetQueryHandler(ctx, "status", func() (string, error) { return "blocked", nil }); err != nil {
+			return err
+		}
+		var value string
+		if err := SideEffect(ctx, func(Context) any { return "value" }).Get(&value); err != nil {
+			return err
+		}
+		if heartbeat {
+			ctx = WithLocalActivityOptions(ctx, LocalActivityOptions{ScheduleToCloseTimeout: time.Minute})
+			return ExecuteLocalActivity(ctx, func() error { return nil }).Get(ctx, nil)
+		}
+		return Sleep(ctx, time.Hour)
+	}, RegisterWorkflowOptions{Name: "workflow-type"})
+	taskHandler := newWorkflowTaskHandler(params, nil, registry)
+	taskHandler.(*workflowTaskHandlerImpl).laTunnel = newLocalActivityTunnel(stopCh)
+	return newWorkflowTaskProcessor(taskHandler, taskHandler, service, params, ""), params.cache
+}
+
+func evictionTestTask() *workflowservice.PollWorkflowTaskQueueResponse {
+	taskQueue := &taskqueuepb.TaskQueue{Name: "task-queue"}
+	return &workflowservice.PollWorkflowTaskQueueResponse{
+		TaskToken:         []byte("token"),
+		Attempt:           1,
+		StartedEventId:    3,
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"},
+		WorkflowType:      &commonpb.WorkflowType{Name: "workflow-type"},
+		History: &historypb.History{Events: []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+				TaskQueue:           taskQueue,
+				WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+			}),
+			createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue}),
+			createTestEventWorkflowTaskStarted(3),
+		}},
+	}
+}
+
+func TestReportedWorkflowTaskFailureEvictsWorkflow(t *testing.T) {
+	failures := []struct {
+		name  string
+		cause enumspb.WorkflowTaskFailedCause
+		setup func(t *testing.T, processor *workflowTaskProcessor, service *workflowservicemock.MockWorkflowServiceClient)
+	}{
+		{
+			name:  "completion over payload limit",
+			cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE,
+			setup: func(_ *testing.T, _ *workflowTaskProcessor, service *workflowservicemock.MockWorkflowServiceClient) {
+				service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).Return(nil, payloadSizeErrorForTest())
+			},
+		},
+		{
+			name:  "completion store failure",
+			cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+			setup: func(t *testing.T, processor *workflowTaskProcessor, _ *workflowservicemock.MockWorkflowServiceClient) {
+				processor.outboundPayloadVisitor = extstore.NewExternalStorageVisitor(unavailableStorageParams(t))
+			},
+		},
+		{
+			name:  "next task retrieve failure",
+			cause: enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE,
+			setup: func(t *testing.T, processor *workflowTaskProcessor, service *workflowservicemock.MockWorkflowServiceClient) {
+				processor.inboundPayloadVisitor = newInboundPayloadVisitor(converter.GetDefaultDataConverter(), unavailableStorageParams(t))
+				next := evictionTestTask()
+				next.History = &historypb.History{Events: []*historypb.HistoryEvent{{
+					EventId:   4,
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+						WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+							Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{encodedReference(t, passThroughCodec{})}},
+						},
+					},
+				}}}
+				service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
+					Return(&workflowservice.RespondWorkflowTaskCompletedResponse{WorkflowTask: next}, nil)
+			},
+		},
+	}
+	for _, failure := range failures {
+		for _, heartbeat := range []bool{false, true} {
+			name := failure.name + "/final"
+			if heartbeat {
+				name = failure.name + "/heartbeat"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					service := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+					processor, cache := evictionTestProcessor(t, service, heartbeat)
+					failure.setup(t, processor, service)
+					var causes []enumspb.WorkflowTaskFailedCause
+					service.EXPECT().RespondWorkflowTaskFailed(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, req *workflowservice.RespondWorkflowTaskFailedRequest, _ ...grpc.CallOption) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
+							causes = append(causes, req.Cause)
+							return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
+						}).AnyTimes()
+
+					require.NoError(t, processor.processWorkflowTask(&workflowTask{task: evictionTestTask()}))
+
+					// Clean up a run that was wrongly kept, whose goroutines would outlive the test.
+					cached := cache.getWorkflowContext("run-id")
+					if cached != nil {
+						cached.Lock()
+						cached.Unlock(errors.New("test cleanup"))
+					}
+					require.Nil(t, cached)
+					require.Equal(t, []enumspb.WorkflowTaskFailedCause{failure.cause}, causes)
+				})
+			})
+		}
+	}
+}
+
+func TestQueryAnswerStoreFailureKeepsWorkflowCached(t *testing.T) {
+	service := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+	processor, cache := evictionTestProcessor(t, service, false)
+	service.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any()).
+		Return(&workflowservice.RespondWorkflowTaskCompletedResponse{}, nil)
+	require.NoError(t, processor.processWorkflowTask(&workflowTask{task: evictionTestTask()}))
+	cached := cache.getWorkflowContext("run-id")
+	require.NotNil(t, cached)
+
+	processor.outboundPayloadVisitor = extstore.NewExternalStorageVisitor(unavailableStorageParams(t))
+	service.EXPECT().RespondQueryTaskCompleted(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *workflowservice.RespondQueryTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE, req.Cause)
+			return &workflowservice.RespondQueryTaskCompletedResponse{}, nil
+		})
+	query := evictionTestTask()
+	query.History = &historypb.History{}
+	query.StartedEventId = 0
+	query.PreviousStartedEventId = 3
+	query.Query = &querypb.WorkflowQuery{QueryType: "status"}
+	require.NoError(t, processor.processWorkflowTask(&workflowTask{task: query}))
+	require.Same(t, cached, cache.getWorkflowContext("run-id"))
 }
