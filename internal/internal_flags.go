@@ -137,10 +137,10 @@ func (f sdkFlag) isValid() bool {
 // sdkFlags represents all the flags that are currently set in a workflow execution.
 type sdkFlags struct {
 	capabilities *workflowservice.GetSystemInfoResponse_Capabilities
-	// Flags that have been received from the server
+	// Flags that have been recorded in history.
 	currentFlags map[sdkFlag]bool
-	// Flags that have been set this WFT that have not been sent to the server.
-	// Keep track of them separately so we know what to send to the server.
+	// Flags in use that have not been recorded in history. They are sent on every
+	// completion until history records them, because the server may discard a completion.
 	newFlags map[sdkFlag]bool
 }
 
@@ -174,22 +174,15 @@ func (sf *sdkFlags) tryUse(flag sdkFlag, record bool) bool {
 	return true
 }
 
-// set marks a flag as in current use regardless of replay status.
+// set marks flags as recorded in history regardless of replay status.
 func (sf *sdkFlags) set(flags ...sdkFlag) {
 	for _, flag := range flags {
 		sf.currentFlags[flag] = true
+		delete(sf.newFlags, flag)
 	}
 }
 
-// markSDKFlagsSent marks all sdk flags as sent to the server.
-func (sf *sdkFlags) markSDKFlagsSent() {
-	for flag := range sf.newFlags {
-		sf.currentFlags[flag] = true
-	}
-	sf.newFlags = make(map[sdkFlag]bool)
-}
-
-// gatherNewSDKFlags returns all sdkFlagsAllowed set since the last call to markSDKFlagsSent.
+// gatherNewSDKFlags returns all flags in use that history has not recorded yet.
 func (sf *sdkFlags) gatherNewSDKFlags() []sdkFlag {
 	flags := make([]sdkFlag, 0, len(sf.newFlags))
 	for flag := range sf.newFlags {

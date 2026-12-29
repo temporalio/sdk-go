@@ -121,6 +121,25 @@ func TestSet(t *testing.T) {
 	})
 }
 
+func TestNewFlagsArePendingUntilRecorded(t *testing.T) {
+	const flag = SDKFlagBlockedSelectorSignalReceive
+	flags := newSDKFlagSet(&metadataEnabled)
+	require.True(t, flags.tryUse(flag, true))
+	// The server may discard any number of completions that carry the flag.
+	for range 3 {
+		require.Equal(t, []sdkFlag{flag}, flags.gatherNewSDKFlags())
+		require.True(t, flags.tryUse(flag, false), "pending flags stay in use")
+	}
+
+	flags.set(SDKFlagChildWorkflowErrorExecution)
+	require.Equal(t, []sdkFlag{flag}, flags.gatherNewSDKFlags(), "recording another flag doesn't confirm this one")
+
+	flags.set(flag)
+	require.Empty(t, flags.gatherNewSDKFlags())
+	require.True(t, flags.tryUse(flag, true))
+	require.Empty(t, flags.gatherNewSDKFlags(), "recorded flags aren't sent again")
+}
+
 func TestTryUse(t *testing.T) {
 	tests := []struct {
 		name        string
