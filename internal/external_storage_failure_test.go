@@ -118,7 +118,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 		{
 			name: "task retrieve",
 			run: func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse) {
-				poller.handleInboundVisitorError(task, externalStorageFailure(t))
+				poller.handleInboundVisitorError(&workflowTask{task: task, startTime: time.Now(), downloadMetrics: &workflowTaskStorageMetrics{}}, externalStorageFailure(t))
 			},
 		},
 		{

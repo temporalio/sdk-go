@@ -224,6 +224,8 @@ type (
 		storageParams     extstore.StorageParameters
 		dataConverter     converter.DataConverter
 		referenceContexts *workflowReferenceContexts
+		// downloadMetrics accumulates the storage retrievals of fetched pages, if set.
+		downloadMetrics *workflowTaskStorageMetrics
 	}
 
 	localActivityTaskPoller struct {
@@ -589,9 +591,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	// close doneCh so local activity worker won't get blocked forever when trying to send back result to laResultCh.
 	defer close(doneCh)
 
-	downloadPayloadMetrics := &workflowTaskStorageMetrics{}
-	ctx := extstore.WithStorageOperationCallback(context.Background(), downloadPayloadMetrics)
+	ctx := context.Background()
 
+	// Begun before the context is acquired, because a sticky cache miss downloads the first
+	// history page there.
+	task.begin()
 	var taskErr error
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
@@ -599,7 +603,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		// first history page here.
 		var payloadErr *historyPayloadError
 		if errors.As(err, &payloadErr) {
-			wtp.handleInboundVisitorError(task.task, payloadErr.err)
+			wtp.handleInboundVisitorError(task, payloadErr.err)
 			return nil
 		}
 		return err
@@ -627,12 +631,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	// sets taskErr so the deferred Unlock evicts the run's context, like any other task failure.
 	if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx,
 		wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
-		wtp.handleInboundVisitorError(task.task, taskErr)
+		wtp.handleInboundVisitorError(task, taskErr)
 		return nil
 	}
 
 	for {
-		startTime := time.Now()
 		task.doneCh = doneCh
 		task.laResultCh = laResultCh
 		task.laRetryCh = laRetryCh
@@ -647,7 +650,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 					nil,
 					task.task,
 					startTime,
-					downloadPayloadMetrics,
+					task.downloadMetrics,
 					wfctx.workflowInfo)
 				if err != nil {
 					return nil, err
@@ -655,9 +658,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 				if heartbeatResponse == nil || heartbeatResponse.WorkflowTask == nil {
 					return nil, nil
 				}
-				task := wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
+				// Later responses, durations and failures belong to the task the heartbeat returned.
+				task = wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
+				task.begin()
 				if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
-					wtp.handleInboundVisitorError(task.task, err)
+					wtp.handleInboundVisitorError(task, err)
 					return nil, nil
 				}
 				task.doneCh = doneCh
@@ -676,8 +681,8 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			taskCompletion,
 			taskErr,
 			task.task,
-			startTime,
-			downloadPayloadMetrics,
+			task.startTime,
+			task.downloadMetrics,
 			wfctx.workflowInfo)
 		if err != nil {
 			// If we get an error responding to the workflow task we need to evict the execution from the cache.
@@ -695,8 +700,9 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
+		task.begin()
 		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
-			wtp.handleInboundVisitorError(task.task, err)
+			wtp.handleInboundVisitorError(task, err)
 			return nil
 		}
 	}
@@ -817,38 +823,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 
 	response, err = wtp.sendTaskCompletedRequest(taskCompletion, task)
 
-	if threshold := wftDurationWarnThreshold(); taskDuration > threshold {
-		completionEventId := task.GetStartedEventId() + 1
-		loggerDurationKeyVals := []any{
-			tagWorkflowType, task.WorkflowType.GetName(),
-			tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
-			tagRunID, task.WorkflowExecution.GetRunId(),
-			tagAttempt, task.Attempt,
-			tagEventID, completionEventId,
-			tagWorkflowTaskDuration, taskDuration,
-		}
-		if downloadPayloadMetrics.payloadCount > 0 {
-			loggerDurationKeyVals = append(loggerDurationKeyVals,
-				tagPayloadDownloadCount, downloadPayloadMetrics.payloadCount,
-				tagPayloadDownloadSize, downloadPayloadMetrics.totalSize,
-				tagPayloadDownloadDuration, downloadPayloadMetrics.TotalDuration(),
-				tagPayloadDownloadDrivers, downloadPayloadMetrics.GetDriverNames(),
-			)
-		}
-		if uploadPayloadMetrics.payloadCount > 0 {
-			loggerDurationKeyVals = append(loggerDurationKeyVals,
-				tagPayloadUploadCount, uploadPayloadMetrics.payloadCount,
-				tagPayloadUploadSize, uploadPayloadMetrics.totalSize,
-				tagPayloadUploadDuration, uploadPayloadMetrics.TotalDuration(),
-				tagPayloadUploadDrivers, uploadPayloadMetrics.GetDriverNames(),
-			)
-		}
-
-		taskID := fmt.Sprintf("%s:%d:%d", task.WorkflowExecution.GetRunId(), completionEventId, task.Attempt)
-		wtp.logger.Warn(
-			fmt.Sprintf("[TMPRL1104] %s Workflow task duration exceeded %d seconds.", taskID, int64(threshold/time.Second)),
-			loggerDurationKeyVals...)
-	}
+	wtp.warnIfWorkflowTaskSlow(task, taskDuration, downloadPayloadMetrics, uploadPayloadMetrics)
 
 	var grpcMessageTooLargeErr *retry.GrpcMessageTooLargeError
 	if errors.As(err, &grpcMessageTooLargeErr) {
@@ -1084,10 +1059,14 @@ func resolveWorkflowTaskPayloads(
 	wfctx.referenceContexts.deleteFinished(wfctx.previousStartedEventID)
 	useReferenceContexts(task.historyIterator, wfctx.referenceContexts)
 	visitor := newWorkflowTaskInboundVisitor(inboundPayloadVisitor, dataConverter, wfctx.referenceContexts)
-	return visitProtoPayloads(ctx, visitor, task.task, concurrencyLimit)
+	return visitProtoPayloads(withDownloadMetrics(ctx, task.downloadMetrics), visitor, task.task, concurrencyLimit)
 }
 
-func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservice.PollWorkflowTaskQueueResponse, visitErr error) {
+func (wtp *workflowTaskProcessor) handleInboundVisitorError(workflowTask *workflowTask, visitErr error) {
+	task := workflowTask.task
+	taskDuration := time.Since(workflowTask.startTime)
+	metricsHandler := wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName()))
+	metricsHandler.Timer(metrics.WorkflowTaskExecutionLatency).Record(taskDuration)
 	keyvals := []any{
 		tagWorkflowType, task.WorkflowType.GetName(),
 		tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
@@ -1101,15 +1080,14 @@ func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservic
 			tagPayloadSizeLimit, errPayloadSize.limit)
 	}
 	wtp.logger.Warn("Workflow task preprocess error: "+visitErr.Error(), keyvals...)
-	incrementWorkflowTaskFailureCounter(
-		wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName())),
-		workflowTaskFailureReason(visitErr))
+	incrementWorkflowTaskFailureCounter(metricsHandler, workflowTaskFailureReason(visitErr))
 	// Submit an explicit failure so the server records the error immediately
 	// rather than waiting for the task to time out.
 	failCompletion := wtp.taskFailureCompletion(task, visitErr)
 	if _, submitErr := wtp.sendTaskCompletedRequest(failCompletion, task); submitErr != nil {
 		wtp.logger.Warn("Failed to submit failure after inbound visitor error.", tagError, submitErr)
 	}
+	wtp.warnIfWorkflowTaskSlow(task, taskDuration, workflowTask.downloadMetrics, &workflowTaskStorageMetrics{})
 }
 
 func (wtp *workflowTaskProcessor) taskFailureCompletion(
@@ -1273,6 +1251,62 @@ func parseWFTDurationWarnThreshold(value string) time.Duration {
 		return defaultWFTDurationWarnThreshold
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+func (wtp *workflowTaskProcessor) warnIfWorkflowTaskSlow(
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	taskDuration time.Duration,
+	downloadPayloadMetrics *workflowTaskStorageMetrics,
+	uploadPayloadMetrics *workflowTaskStorageMetrics,
+) {
+	if threshold := wftDurationWarnThreshold(); taskDuration > threshold {
+		completionEventId := task.GetStartedEventId() + 1
+		loggerDurationKeyVals := []any{
+			tagWorkflowType, task.WorkflowType.GetName(),
+			tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
+			tagRunID, task.WorkflowExecution.GetRunId(),
+			tagAttempt, task.Attempt,
+			tagEventID, completionEventId,
+			tagWorkflowTaskDuration, taskDuration,
+		}
+		if downloadPayloadMetrics.payloadCount > 0 {
+			loggerDurationKeyVals = append(loggerDurationKeyVals,
+				tagPayloadDownloadCount, downloadPayloadMetrics.payloadCount,
+				tagPayloadDownloadSize, downloadPayloadMetrics.totalSize,
+				tagPayloadDownloadDuration, downloadPayloadMetrics.TotalDuration(),
+				tagPayloadDownloadDrivers, downloadPayloadMetrics.GetDriverNames(),
+			)
+		}
+		if uploadPayloadMetrics.payloadCount > 0 {
+			loggerDurationKeyVals = append(loggerDurationKeyVals,
+				tagPayloadUploadCount, uploadPayloadMetrics.payloadCount,
+				tagPayloadUploadSize, uploadPayloadMetrics.totalSize,
+				tagPayloadUploadDuration, uploadPayloadMetrics.TotalDuration(),
+				tagPayloadUploadDrivers, uploadPayloadMetrics.GetDriverNames(),
+			)
+		}
+
+		taskID := fmt.Sprintf("%s:%d:%d", task.WorkflowExecution.GetRunId(), completionEventId, task.Attempt)
+		wtp.logger.Warn(
+			fmt.Sprintf("[TMPRL1104] %s Workflow task duration exceeded %d seconds.", taskID, int64(threshold/time.Second)),
+			loggerDurationKeyVals...)
+	}
+}
+
+// begin starts timing the task and collecting the storage retrievals made for it.
+func (t *workflowTask) begin() {
+	t.startTime = time.Now()
+	t.downloadMetrics = &workflowTaskStorageMetrics{}
+	if r, ok := t.historyIterator.(*retrievingHistoryIterator); ok {
+		r.downloadMetrics = t.downloadMetrics
+	}
+}
+
+func withDownloadMetrics(ctx context.Context, downloadMetrics *workflowTaskStorageMetrics) context.Context {
+	if downloadMetrics == nil {
+		return ctx
+	}
+	return extstore.WithStorageOperationCallback(ctx, downloadMetrics)
 }
 
 // workflowTaskStorageMetrics implements extstore.StorageOperationCallback for a single workflow
@@ -1824,7 +1858,7 @@ func (r *retrievingHistoryIterator) GetNextPage() (*historypb.History, error) {
 	if r.referenceContexts != nil {
 		visitor = newWorkflowTaskInboundVisitor(r.inboundVisitor, r.dataConverter, r.referenceContexts)
 	}
-	if err := visitProtoPayloads(context.Background(), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
+	if err := visitProtoPayloads(withDownloadMetrics(context.Background(), r.downloadMetrics), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
 		return nil, &historyPayloadError{err: err}
 	}
 	return history, nil
