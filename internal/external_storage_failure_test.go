@@ -336,7 +336,7 @@ func TestHeartbeatStorageFailureIsReportedAndCounted(t *testing.T) {
 			sent = req
 			return &workflowservice.RespondActivityTaskFailedResponse{}, nil
 		})
-	invoker := newServiceInvoker([]byte("token"), "identity", client, metrics.NopHandler, metricsHandler,
+	invoker := newServiceInvoker([]byte("token"), "identity", client, client, metrics.NopHandler, metricsHandler,
 		func(error) {}, time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{},
 		extstore.NewExternalStorageVisitor(unavailableStorageParams(t)), nil, GetDefaultFailureConverter(), 0)
 	defer invoker.Close(t.Context(), false)

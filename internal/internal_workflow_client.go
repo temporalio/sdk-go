@@ -39,6 +39,7 @@ import (
 	"go.temporal.io/sdk/internal/common/retry"
 	"go.temporal.io/sdk/internal/common/serializer"
 	"go.temporal.io/sdk/internal/extstore"
+	"go.temporal.io/sdk/internal/payloadlimits"
 	"go.temporal.io/sdk/log"
 )
 
@@ -99,7 +100,7 @@ type (
 		unclosedClients      *int32
 		storageParams        extstore.StorageParameters
 		storageDriverTypes   []string
-		payloadWarningLimits payloadLimits
+		payloadWarningLimits payloadlimits.Limits
 	}
 
 	// namespaceData caches DescribeNamespace fields needed when workers start.
@@ -1895,17 +1896,7 @@ func (wc *WorkflowClient) newInboundPayloadVisitor(dc converter.DataConverter) P
 // context of the payloads it visits, which the references that replace them are
 // encoded with.
 func (wc *WorkflowClient) newOutboundPayloadVisitor(dc converter.DataConverter) PayloadVisitor {
-	return newCompositePayloadVisitor(wc.newStoragePayloadVisitor(dc), wc.newPayloadLimitsCheckVisitor())
-}
-
-// newStoragePayloadVisitor's dc must be bound as for newOutboundPayloadVisitor.
-func (wc *WorkflowClient) newStoragePayloadVisitor(dc converter.DataConverter) PayloadVisitor {
 	return newOutboundStorageVisitor(dc, wc.storageParams.WithLogger(wc.logger))
-}
-
-func (wc *WorkflowClient) newPayloadLimitsCheckVisitor() PayloadVisitor {
-	payloadLimitVisitor, _ := newPayloadLimitsVisitor(wc.payloadWarningLimits, wc.logger)
-	return payloadLimitVisitor
 }
 
 // Register a namespace with temporal server

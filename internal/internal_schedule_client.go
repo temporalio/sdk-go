@@ -318,7 +318,7 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 	// Payloads to reuse were stored when they were first sent, so they are restored only after the
 	// update's own payloads have been stored.
 	storagePayloadVisitor := &referenceContextVisitor{
-		inner:      scheduleHandle.client.newStoragePayloadVisitor(scheduleHandle.client.dataConverter),
+		inner:      scheduleHandle.client.newOutboundPayloadVisitor(scheduleHandle.client.dataConverter),
 		contextFor: scheduledWorkflowReferenceContext(scheduleHandle.client.namespace),
 	}
 	if err := visitProtoPayloads(storeCtx, storagePayloadVisitor, updateRequest, 0); err != nil {
@@ -326,9 +326,6 @@ func (scheduleHandle *scheduleHandleImpl) Update(ctx context.Context, options Sc
 	}
 	if newSchedulePB != nil {
 		reuse.restore(newSchedulePB.Action)
-	}
-	if err := visitProtoPayloads(ctx, scheduleHandle.client.newPayloadLimitsCheckVisitor(), updateRequest, 0); err != nil {
-		return err
 	}
 
 	_, err = scheduleHandle.client.workflowService.UpdateSchedule(grpcCtx, updateRequest)
