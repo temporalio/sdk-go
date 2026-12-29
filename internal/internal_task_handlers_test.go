@@ -4489,3 +4489,67 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_L
 		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
 	}
 }
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_StickySDKFlagsPreservedUntilPersisted() {
+	// Simulate a sticky partial-history batch starting at WorkflowTaskCompleted (event 4)
+	// followed by a new WorkflowTaskScheduled (event 5) and WorkflowTaskStarted (event 6).
+	partialHistory := []*historypb.HistoryEvent{
+		{
+			EventId:   4,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+				WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{
+					SdkMetadata: &sdk.WorkflowTaskCompletedMetadata{
+						LangUsedFlags: []uint32{uint32(SDKPriorityUpdateHandling)},
+					},
+				},
+			},
+		},
+		createTestEventWorkflowTaskScheduled(5, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(6),
+	}
+
+	eh := newHistory(3, &workflowTask{
+		task: &workflowservice.PollWorkflowTaskQueueResponse{
+			PreviousStartedEventId: 3,
+			History:                &historypb.History{Events: partialHistory},
+		},
+	}, nil)
+
+	task, err := eh.nextTask()
+	t.NoError(err)
+	t.Equal([]sdkFlag{SDKPriorityUpdateHandling}, task.flags)
+
+	// An unknown flag in the leading WorkflowTaskCompleted event must still fail the task.
+	badHistory := []*historypb.HistoryEvent{
+		{
+			EventId:   4,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+				WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{
+					SdkMetadata: &sdk.WorkflowTaskCompletedMetadata{
+						LangUsedFlags: []uint32{^uint32(0)},
+					},
+				},
+			},
+		},
+	}
+	badEh := newHistory(3, &workflowTask{
+		task: &workflowservice.PollWorkflowTaskQueueResponse{
+			PreviousStartedEventId: 3,
+			History:                &historypb.History{Events: badHistory},
+		},
+	}, nil)
+	_, err = badEh.nextTask()
+	t.ErrorAs(err, &unknownSdkFlagError{})
+
+	// Verify discarded speculative completion keeps pending flag until durable history confirms it.
+	flags := newSDKFlagSet(&workflowservice.GetSystemInfoResponse_Capabilities{SdkMetadata: true})
+	t.True(flags.tryUse(SDKPriorityUpdateHandling, true))
+	// Discarded speculative WFT: subsequent partial history has no WorkflowTaskCompleted with flag 4.
+	flags.set()
+	t.Equal([]sdkFlag{SDKPriorityUpdateHandling}, flags.gatherNewSDKFlags())
+	// Durable WFT completion observed in history: flag 4 is now recorded and no longer pending.
+	flags.set(task.flags...)
+	t.Empty(flags.gatherNewSDKFlags())
+}
