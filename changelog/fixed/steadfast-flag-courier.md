@@ -1,1 +1,1 @@
-Fixed workflow replay nondeterminism caused by SDK flags being marked as recorded before they appear in workflow history. This can occur when a speculative workflow task is discarded or when a cached query adopts a flag.
+Fixed workflow replay nondeterminism caused by SDK flags being marked as recorded before they appear in durable workflow history. This can occur when the server discards a speculative workflow task completion, such as one that only rejects an Update.
