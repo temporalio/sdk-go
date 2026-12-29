@@ -2401,7 +2401,17 @@ type commandAwarePayloadVisitor struct {
 	nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 }
 
-var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
+var (
+	_ PayloadVisitorWithContextHook  = (*commandAwarePayloadVisitor)(nil)
+	_ PayloadVisitorWithMessageLimit = (*commandAwarePayloadVisitor)(nil)
+)
+
+func (v *commandAwarePayloadVisitor) WithMessageLimit(ctx context.Context) context.Context {
+	if limited, ok := v.innerVisitor.(PayloadVisitorWithMessageLimit); ok {
+		return limited.WithMessageLimit(ctx)
+	}
+	return ctx
+}
 
 func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payload []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	if v.innerVisitor == nil {
