@@ -1302,7 +1302,7 @@ func TestLegacyQueryInboundVisitorFailureReportedAsQueryFailure(t *testing.T) {
 			return &workflowservice.RespondQueryTaskCompletedResponse{}, nil
 		})
 
-	poller.handleInboundVisitorError(task, visitorErr)
+	poller.handleInboundVisitorError(&workflowTask{task: task, startTime: time.Now(), downloadMetrics: &workflowTaskStorageMetrics{}}, visitorErr)
 }
 
 func TestErrorToFailWorkflowTaskCause(t *testing.T) {
