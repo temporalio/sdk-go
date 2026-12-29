@@ -46,7 +46,7 @@ python3 test/history-fresh.py verify .build/history-corpus/fresh-release
 ## Approved corpus replay in CI
 
 The independent `history-replay` CI job checks out
-`temporalio/sdk-history-corpus` at the exact commit in `test/history-corpus-ref`.
+`temporalio/sdk-history-corpus` at the exact commit in `.github/history-corpus-revision`.
 The pin must contain exactly one 40-character lowercase commit SHA; a missing
 or invalid pin fails the job. Moving branches/tags and empty/disabled replay
 successes are not supported.

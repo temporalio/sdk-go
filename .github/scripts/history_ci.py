@@ -208,7 +208,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     ref = sub.add_parser("ref")
     ref.add_argument("--github-output", type=Path)
-    ref.add_argument("--path", type=Path, default=ROOT / "test/history-corpus-ref")
+    ref.add_argument("--path", type=Path, default=ROOT / ".github/history-corpus-revision")
     for name in ("validate", "fetch-sources", "replay"):
         command = sub.add_parser(name)
         command.add_argument("corpus", type=Path)
