@@ -11,7 +11,6 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
-	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	querypb "go.temporal.io/api/query/v1"
@@ -69,14 +68,11 @@ func TestActivityFailureForPayloadLimit(t *testing.T) {
 	})
 }
 
-func newPayloadSizeTestProcessor(t *testing.T, service workflowservice.WorkflowServiceClient, errorLimit int64) *workflowTaskProcessor {
+func newPayloadSizeTestProcessor(t *testing.T, service workflowservice.WorkflowServiceClient) *workflowTaskProcessor {
 	t.Helper()
-	errorLimits := &atomic.Pointer[payloadlimits.Limits]{}
-	errorLimits.Store(&payloadlimits.Limits{BlobError: errorLimit, MemoError: errorLimit})
 	params := workerExecutionParameters{
-		cache:              newTestWorkerCache(t),
-		Namespace:          "test-namespace",
-		payloadErrorLimits: errorLimits,
+		cache:     newTestWorkerCache(t),
+		Namespace: "test-namespace",
 	}
 	ensureRequiredParams(&params)
 	taskHandler := newWorkflowTaskHandler(params, nil, newRegistry())
@@ -104,7 +100,7 @@ func TestWorkflowTaskCompletionOverPayloadErrorLimitFailsTask(t *testing.T) {
 			require.Equal(t, "PayloadsTooLarge", req.GetFailure().GetApplicationFailureInfo().GetType())
 			return &workflowservice.RespondWorkflowTaskFailedResponse{}, nil
 		})
-	processor := newPayloadSizeTestProcessor(t, service, 1000)
+	processor := newPayloadSizeTestProcessor(t, service)
 
 	response, err := processor.RespondTaskCompletedWithMetrics(
 		&workflowTaskCompletion{rawRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: []byte("token")}},
@@ -119,35 +115,31 @@ func TestWorkflowTaskCompletionOverPayloadErrorLimitFailsTask(t *testing.T) {
 	require.Nil(t, response)
 }
 
-func TestPaginatedCompletionOverPayloadErrorLimitSendsNoPages(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	// No RespondWorkflowTaskCompleted expectation: sending any page fails the test.
-	service := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
-	processor := newPayloadSizeTestProcessor(t, service, 2_500_000)
-	processor.workflowTaskCompletionPagination = &workflowTaskCompletionPaginationConfig{}
-	processor.workflowTaskCompletionPagination.enabled.Store(true)
-	// The first two commands fill their own pages; only the last, on the final page, is over the limit.
-	request := paginationTestRequest([]*commandpb.Command{
-		paginationTestCommand(2_000_000),
-		paginationTestCommand(2_000_000),
-		paginationTestCommand(3_000_000),
-	})
+// queryAnswerConn stands in for the gRPC connection, recording the query answer that is sent.
+type queryAnswerConn struct {
+	grpc.ClientConnInterface
+	sent *workflowservice.RespondQueryTaskCompletedRequest
+}
 
-	_, err := processor.respondWorkflowTaskCompleted(t.Context(), t.Context(), request, payloadSizeTestTask(nil))
+func (c *queryAnswerConn) Invoke(ctx context.Context, method string, req, reply any, opts ...grpc.CallOption) error {
+	return payloadlimits.Interceptor(ctx, method, req, reply, nil,
+		func(_ context.Context, _ string, req, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			c.sent = req.(*workflowservice.RespondQueryTaskCompletedRequest)
+			return nil
+		}, opts...)
+}
 
-	require.True(t, payloadlimits.IsError(err))
+func newQueryAnswerService(errorLimit int64) (*queryAnswerConn, workflowservice.WorkflowServiceClient) {
+	errorLimits := &atomic.Pointer[payloadlimits.Limits]{}
+	errorLimits.Store(&payloadlimits.Limits{BlobError: errorLimit, MemoError: errorLimit})
+	conn := &queryAnswerConn{}
+	return conn, workflowservice.NewWorkflowServiceClient(
+		payloadlimits.NewConn(conn, payloadlimits.Limits{}, errorLimits, nil))
 }
 
 func TestLegacyQueryResultOverPayloadErrorLimitFailsQuery(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
-	service.EXPECT().RespondQueryTaskCompleted(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, req *workflowservice.RespondQueryTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
-			require.Equal(t, enumspb.QUERY_RESULT_TYPE_FAILED, req.GetCompletedType())
-			require.Nil(t, req.GetQueryResult())
-			return &workflowservice.RespondQueryTaskCompletedResponse{}, nil
-		})
-	processor := newPayloadSizeTestProcessor(t, service, 500)
+	conn, service := newQueryAnswerService(500)
+	processor := newPayloadSizeTestProcessor(t, service)
 
 	_, err := processor.RespondTaskCompletedWithMetrics(
 		&workflowTaskCompletion{rawRequest: &workflowservice.RespondQueryTaskCompletedRequest{
@@ -162,18 +154,13 @@ func TestLegacyQueryResultOverPayloadErrorLimitFailsQuery(t *testing.T) {
 	)
 
 	require.NoError(t, err)
+	require.Equal(t, enumspb.QUERY_RESULT_TYPE_FAILED, conn.sent.GetCompletedType())
+	require.Nil(t, conn.sent.GetQueryResult())
 }
 
 func TestQueryResultOffloadedToExternalStorageIsMeasuredAsItsReference(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	service := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
-	service.EXPECT().RespondQueryTaskCompleted(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(_ context.Context, req *workflowservice.RespondQueryTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
-			require.Equal(t, enumspb.QUERY_RESULT_TYPE_UNSPECIFIED, req.GetCompletedType())
-			require.True(t, extstore.IsStorageReference(req.GetQueryResult().GetPayloads()[0]))
-			return &workflowservice.RespondQueryTaskCompletedResponse{}, nil
-		})
-	processor := newPayloadSizeTestProcessor(t, service, 500)
+	conn, service := newQueryAnswerService(500)
+	processor := newPayloadSizeTestProcessor(t, service)
 	driver := newCountingStorageDriver()
 	params, err := extstore.ExternalStorageToParams(extstore.ExternalStorage{
 		Drivers:              []extstore.StorageDriver{driver},
@@ -195,6 +182,8 @@ func TestQueryResultOffloadedToExternalStorageIsMeasuredAsItsReference(t *testin
 	)
 
 	require.NoError(t, err)
+	require.Equal(t, enumspb.QUERY_RESULT_TYPE_UNSPECIFIED, conn.sent.GetCompletedType())
+	require.True(t, extstore.IsStorageReference(conn.sent.GetQueryResult().GetPayloads()[0]))
 	require.Equal(t, 1, driver.storeCalls())
 }
 

@@ -184,7 +184,6 @@ type (
 		inboundPayloadVisitor  PayloadVisitor
 		outboundPayloadVisitor PayloadVisitor
 		storageParams          extstore.StorageParameters
-		payloadErrorLimits     *atomic.Pointer[payloadlimits.Limits]
 
 		workflowTaskCompletionPagination *workflowTaskCompletionPaginationConfig
 	}
@@ -515,7 +514,6 @@ func newWorkflowTaskProcessor(
 		inboundPayloadVisitor:            params.inboundPayloadVisitor,
 		outboundPayloadVisitor:           params.outboundPayloadVisitor,
 		storageParams:                    params.storageParams,
-		payloadErrorLimits:               params.payloadErrorLimits,
 		workflowTaskCompletionPagination: params.workflowTaskCompletionPagination,
 	}
 }
@@ -805,10 +803,6 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		failureReason = workflowTaskFailureReason(taskErr)
 		replacedErr = taskErr
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
-	} else if wtp.payloadErrorLimits != nil {
-		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
-			payloadlimits.FailOversizedQueryResults(taskCompletion.rawRequest, errorLimits.BlobError)
-		}
 	}
 
 	// The namespace limit governs the server's recombined page buffer, so it only applies to a
@@ -969,15 +963,6 @@ func (wtp *workflowTaskProcessor) respondWorkflowTaskCompleted(
 ) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
 	if wtp.workflowTaskCompletionPagination == nil || !wtp.workflowTaskCompletionPagination.enabled.Load() {
 		return wtp.service.RespondWorkflowTaskCompleted(grpcCtx, request)
-	}
-	// Pages are validated as they are sent, so validate a completion large enough to paginate as a
-	// whole first, rather than send pages of a completion that a later page would fail.
-	if wtp.payloadErrorLimits != nil && proto.Size(request) > maxWorkflowTaskCompletionPageBytes {
-		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
-			if err := payloadlimits.ValidateErrors(request, *errorLimits); err != nil {
-				return nil, err
-			}
-		}
 	}
 	intermediatePages, finalPage := paginateWorkflowTaskCompletion(request, maxWorkflowTaskCompletionPageBytes)
 	if len(intermediatePages) == 0 {
