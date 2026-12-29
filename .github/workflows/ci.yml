@@ -108,6 +108,41 @@ jobs:
         env:
           ARTIFACT_URL: ${{ steps.upload-test-logs.outputs.artifact-url }}
 
+  fresh-history-replay:
+    name: Export and strictly replay fresh Go histories
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout SDK under test
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+
+      - name: Setup Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate fresh gate accounting
+        run: python3 -m unittest discover -s test -p history_fresh_tools_test.py -v
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
+      - name: Export and strictly replay the full enrolled selection
+        run: python3 test/history-fresh.py run --output .build/history-corpus/fresh-pr
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+
   history-replay:
     name: Replay approved Go history corpus
     runs-on: ubuntu-latest
@@ -438,8 +473,15 @@ jobs:
       - integ-test-cache
       - cloud-test
       - features-test
+      - fresh-history-replay
     runs-on: ubuntu-latest
     steps:
+      # Cloud intentionally skips on forks. Fresh local replay must never skip.
+      - name: Require successful fresh export and replay
+        env:
+          FRESH_HISTORY_RESULT: ${{ needs.fresh-history-replay.result }}
+        run: test "$FRESH_HISTORY_RESULT" = success
+
       - name: Fail if any check failed or was cancelled
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1

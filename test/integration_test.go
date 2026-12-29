@@ -1824,7 +1824,6 @@ func (ts *IntegrationTestSuite) TestCancelTimerAfterActivity() {
 }
 
 func (ts *IntegrationTestSuite) TestCancelTimerViaDeferAfterWFTFailure() {
-	ts.exportHistory()
 	ts.startWorker(func(opts *worker.Options) {
 		opts.WorkflowPanicPolicy = worker.BlockWorkflow
 	})

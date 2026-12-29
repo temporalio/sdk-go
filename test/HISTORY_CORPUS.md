@@ -5,6 +5,44 @@ Temporal server**. Normal tests neither fetch histories nor validate factories.
 Time-skipping suites, remote servers, in-memory test environments, external
 payload stores, and secrets are not supported.
 
+## Fresh PR and release gate
+
+From a clean committed SDK checkout:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 test/history-fresh.py run \
+  --output .build/history-corpus/fresh-release
+```
+
+This is the canonical nonpublishing entrypoint intended for PR and release
+validation. The output directory must not exist. It discovers the full committed
+test-local export selection, verifies the integration module resolves to this
+checkout's SDK, exports from the canonical race-enabled real dev-server runner,
+then strictly replays **every fresh original before deduplication** against that
+same SDK build. It neither fetches a corpus nor uses a pin, comparator, publisher
+or expected-failure list. It validates the checkout build, not a published module
+zip or an older SDK release.
+
+`run.json`, `summary.json`, structured test logs, per-invocation `collection/`
+receipts and original cases remain under the ignored output directory.
+Successful selected tests require completed collection receipts, whose traversal
+and exported-file counts must reconcile. Zero-history invocations explicitly
+report no observed starts/actions or no completed workflow task; these are
+invocation evidence, not permanent source-level exclusions. Original live-test
+skips are reported separately. Empty export, missing outcomes/receipts, incomplete
+collection, corruption and any skipped, missing or failed replay case fail closed.
+No automatic reviewed-case policy is applied.
+
+The fork-safe `fresh-history-replay` CI job invokes this same command without
+secrets and does not upload raw histories, payloads or logs. `Required PR Checks`
+requires this job's result to be `success`, including failure when it is skipped
+or cancelled. The existing intentional Cloud skip on forks is unchanged.
+Existing local evidence can be rechecked without recording or publishing:
+
+```sh
+python3 test/history-fresh.py verify .build/history-corpus/fresh-release
+```
+
 ## Approved corpus replay in CI
 
 The independent `history-replay` CI job checks out

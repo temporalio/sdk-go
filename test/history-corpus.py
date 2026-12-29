@@ -374,6 +374,7 @@ def prepare(revision, factory):
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
     for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go",
+                 "test/history_corpus_collection_test.go",
                  "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:
         if git("ls-tree", "--name-only", factory, "--", path):
             (dest / path).write_bytes(subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:{path}"]))
