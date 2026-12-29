@@ -315,14 +315,21 @@ func TestRecordMarkerVisitsOnlyDetails(t *testing.T) {
 
 func TestRequestsWithOnlyNotValidatedFieldsProduceNoChecks(t *testing.T) {
 	require.Empty(t, visited(&workflowservice.TerminateWorkflowExecutionRequest{Details: payloads(5000)}))
-	// Update args are enforced on delivery, through the protocol Message body on the worker's
-	// completion.
 	require.Empty(t, visited(&workflowservice.UpdateWorkflowExecutionRequest{
 		Request: &updatepb.Request{Input: &updatepb.Input{
-			Args:   payloads(5000),
 			Header: &commonpb.Header{Fields: map[string]*commonpb.Payload{"h": payload(1)}},
 		}},
 	}))
+}
+
+func TestUpdateArgsOnlyWarn(t *testing.T) {
+	sink := &CollectingSink{Limits: workerLimits(100, 100)}
+	dispatch(sink, &workflowservice.UpdateWorkflowExecutionRequest{
+		Request: &updatepb.Request{Input: &updatepb.Input{Args: payloads(5000)}},
+	})
+	require.Empty(t, sink.Errors)
+	require.Len(t, sink.Warnings, 1)
+	require.Equal(t, "request.input.args", sink.Warnings[0].Path)
 }
 
 func TestMapKeyedFieldsRenderTheKeyInThePath(t *testing.T) {
