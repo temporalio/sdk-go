@@ -39,7 +39,7 @@ var defaultTable = decisionTable{
 		"temporal.api.command.v1.UpsertWorkflowSearchAttributesCommandAttributes.search_attributes", // indexed_fields data-sum
 		"temporal.api.common.v1.Callback.NexusHandler.source_context",
 		// Whole Any body: the server blob-checks proto.Size(body) when processing update messages
-		// and fails the workflow task when it's exceeded.
+		// and terminates the workflow when it's exceeded.
 		"temporal.api.protocol.v1.Message.body",
 		"temporal.api.query.v1.WorkflowQuery.query_args",
 		"temporal.api.workflow.v1.NewWorkflowExecutionInfo.input",
@@ -73,6 +73,10 @@ var defaultTable = decisionTable{
 		"temporal.api.workflowservice.v1.RespondWorkflowTaskFailedRequest.failure",
 		"temporal.api.query.v1.WorkflowQueryResult.answer",
 		"temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest.query_result",
+		// Update args: the server accepts them from the caller, but terminates the workflow if they
+		// are over the limit when the worker sends them back in protocol.v1.Message.body. Only the
+		// caller can make them smaller, so it gets a warning.
+		"temporal.api.update.v1.Input.args",
 	},
 	notValidatedFields: []string{
 		// Headers: the server records a HeaderSize metric only.
@@ -116,9 +120,6 @@ var defaultTable = decisionTable{
 		"temporal.api.nexus.v1.EndpointSpec.description",
 		// Event group marker label: a dedicated 400-byte server limit, not blob or memo.
 		"temporal.api.sdk.v1.EventGroupMarker.Label.label",
-		// Update args: the frontend records a metric only; the limit is enforced on delivery via
-		// protocol.v1.Message.body.
-		"temporal.api.update.v1.Input.args",
 		// Query and Nexus failures and the Nexus sync response payload: not size-checked on these
 		// paths.
 		"temporal.api.nexus.v1.StartOperationResponse.Sync.payload",
