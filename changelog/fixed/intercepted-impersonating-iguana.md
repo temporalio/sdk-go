@@ -1,0 +1,1 @@
+In the workflow test environment, worker activity interceptors now run exactly once for mocked activities: activities mocked with return values no longer skip them, and local activities mocked with a function no longer run them twice.
