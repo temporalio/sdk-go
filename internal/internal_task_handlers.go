@@ -387,6 +387,19 @@ func isCommandEvent(eventType enumspb.EventType) bool {
 	}
 }
 
+// isUpdateCommandEvent reports whether an event has a matching command only if the task
+// that produced it used SDKFlagProtocolMessageCommand.
+func isUpdateCommandEvent(eventType enumspb.EventType) bool {
+	switch eventType {
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED:
+		return true
+	default:
+		return false
+	}
+}
+
 // nextTask returns the next task to be processed.
 func (eh *history) nextTask() (*preparedTask, error) {
 	if eh.next == nil {
@@ -1215,6 +1228,9 @@ ProcessEvents:
 			}
 		}
 
+		// These events were produced by the previous task, so whether its updates have
+		// commands depends on the flags in use before this task's flags are added.
+		updatesHaveCommands := eventHandler.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, false)
 		eventHandler.sdkFlags.set(flags...)
 		if len(reorderedEvents) == 0 {
 			break ProcessEvents
@@ -1257,7 +1273,8 @@ ProcessEvents:
 			}
 
 			isLast := !isInReplay && i == len(reorderedEvents)-1
-			if !skipReplayCheck && isCommandEvent(event.GetEventType()) {
+			if !skipReplayCheck && isCommandEvent(event.GetEventType()) &&
+				(updatesHaveCommands || !isUpdateCommandEvent(event.GetEventType())) {
 				respondEvents = append(respondEvents, event)
 			}
 
@@ -1363,7 +1380,7 @@ ProcessEvents:
 	var workflowError error
 	if !skipReplayCheck && (!w.isWorkflowCompleted || shouldForceReplayCheck()) {
 		// check if commands from reply matches to the history events
-		if err := matchReplayWithHistory(replayCommands, respondEvents, replayOutbox, w.getEventHandler().sdkFlags); err != nil {
+		if err := matchReplayWithHistory(replayCommands, respondEvents, replayOutbox); err != nil {
 			workflowError = err
 			w.err = err
 		}
@@ -1647,7 +1664,7 @@ func (w *workflowExecutionContextImpl) ResetIfStale(task *workflowservice.PollWo
 	return nil
 }
 
-func skipDeterministicCheckForCommand(d *commandpb.Command, _ *sdkFlags) bool {
+func skipDeterministicCheckForCommand(d *commandpb.Command) bool {
 	switch d.GetCommandType() {
 	case enumspb.COMMAND_TYPE_RECORD_MARKER:
 		markerName := d.GetRecordMarkerCommandAttributes().GetMarkerName()
@@ -1658,7 +1675,7 @@ func skipDeterministicCheckForCommand(d *commandpb.Command, _ *sdkFlags) bool {
 	return false
 }
 
-func skipDeterministicCheckForEvent(e *historypb.HistoryEvent, sdkFlags *sdkFlags) bool {
+func skipDeterministicCheckForEvent(e *historypb.HistoryEvent) bool {
 	switch e.GetEventType() {
 	case enumspb.EVENT_TYPE_MARKER_RECORDED:
 		markerName := e.GetMarkerRecordedEventAttributes().GetMarkerName()
@@ -1677,11 +1694,6 @@ func skipDeterministicCheckForEvent(e *historypb.HistoryEvent, sdkFlags *sdkFlag
 		return true
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
 		return true
-	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
-		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_REJECTED,
-		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED:
-		protocolMsgCommandInUse := sdkFlags.tryUse(SDKFlagProtocolMessageCommand, false)
-		return !protocolMsgCommandInUse
 	}
 	return false
 }
@@ -1704,7 +1716,6 @@ func matchReplayWithHistory(
 	replayCommands []*commandpb.Command,
 	historyEvents []*historypb.HistoryEvent,
 	msgs []outboxEntry,
-	sdkFlags *sdkFlags,
 ) error {
 	di := 0
 	hi := 0
@@ -1719,7 +1730,7 @@ matchLoop:
 				hi += 2
 				continue matchLoop
 			}
-			if skipDeterministicCheckForEvent(e, sdkFlags) {
+			if skipDeterministicCheckForEvent(e) {
 				hi++
 				continue matchLoop
 			}
@@ -1728,7 +1739,7 @@ matchLoop:
 		var d *commandpb.Command
 		if di < dSize {
 			d = replayCommands[di]
-			if skipDeterministicCheckForCommand(d, sdkFlags) {
+			if skipDeterministicCheckForCommand(d) {
 				di++
 				continue matchLoop
 			}

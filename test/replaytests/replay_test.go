@@ -431,6 +431,9 @@ func (s *replayTestSuite) TestUpdateWorkflow() {
 		"update_accept_and_complete_and_exit",
 		// accept in wft then complete both update and workflow in next wft
 		"update_complete_and_exit",
+		// started before the flag existed, then upgraded to a worker that recorded the flag in a later wft
+		"update_before_and_after_protocol_message_command",
+		"update_complete_and_exit_after_upgrade",
 	} {
 		s.Run(name, func() {
 			err := replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), name+".json")
