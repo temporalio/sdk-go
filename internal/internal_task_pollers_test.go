@@ -1065,6 +1065,84 @@ func TestWFTReset(t *testing.T) {
 	require.True(t, originalCachedExecution == cachedExecution)
 }
 
+func TestSDKFlagsResentUntilRecorded(t *testing.T) {
+	cache := newTestWorkerCache(t)
+	params := workerExecutionParameters{cache: cache, capabilities: &metadataEnabled}
+	ensureRequiredParams(&params)
+	wfType := commonpb.WorkflowType{Name: t.Name() + "-workflow-type"}
+	reg := newRegistry()
+	reg.RegisterWorkflowWithOptions(func(ctx Context) error {
+		signals := GetSignalChannel(ctx, "signal")
+		signals.Receive(ctx, nil)
+		signals.Receive(ctx, nil)
+		signals.Receive(ctx, nil)
+		return nil
+	}, RegisterWorkflowOptions{Name: wfType.Name})
+
+	const flag = uint32(SDKPriorityUpdateHandling)
+	taskQueue := &taskqueuepb.TaskQueue{Name: t.Name() + "task-queue"}
+	scheduled := func(eventID int64) *historypb.HistoryEvent {
+		return createTestEventWorkflowTaskScheduled(eventID, &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: taskQueue})
+	}
+	completed := func(eventID int64, flags []uint32) *historypb.HistoryEvent {
+		return createTestEventWorkflowTaskCompleted(eventID, &historypb.WorkflowTaskCompletedEventAttributes{
+			ScheduledEventId: eventID - 2,
+			StartedEventId:   eventID - 1,
+			SdkMetadata:      &sdkpb.WorkflowTaskCompletedMetadata{LangUsedFlags: flags},
+		})
+	}
+	ctrl := gomock.NewController(t)
+	client := workflowservicemock.NewMockWorkflowServiceClient(ctrl)
+	taskHandler := newWorkflowTaskHandler(params, nil, reg)
+	poller := newWorkflowTaskProcessor(taskHandler, taskHandler, client, params, uuid.NewString())
+	runID := t.Name() + "-run-id"
+
+	// process runs a workflow task and returns the flags sent on its completion.
+	process := func(previousStarted, resetEventID int64, messages []*protocolpb.Message, events ...*historypb.HistoryEvent) (flags []uint32) {
+		client.EXPECT().RespondWorkflowTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
+				flags = req.GetSdkMetadata().GetLangUsedFlags()
+				return &workflowservice.RespondWorkflowTaskCompletedResponse{ResetHistoryEventId: resetEventID}, nil
+			})
+		require.NoError(t, poller.processWorkflowTask(&workflowTask{task: &workflowservice.PollWorkflowTaskQueueResponse{
+			Attempt:                1,
+			WorkflowExecution:      &commonpb.WorkflowExecution{RunId: runID, WorkflowId: t.Name()},
+			WorkflowType:           &wfType,
+			History:                &historypb.History{Events: events},
+			Messages:               messages,
+			PreviousStartedEventId: previousStarted,
+			StartedEventId:         events[len(events)-1].GetEventId(),
+		}}))
+		return flags
+	}
+
+	first := process(0, 0, nil,
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{TaskQueue: taskQueue}),
+		scheduled(2),
+		createTestEventWorkflowTaskStarted(3))
+	require.NotContains(t, first, flag)
+	execution := cache.getWorkflowContext(runID)
+	require.NotNil(t, execution)
+
+	// The update has no handler, so each completion is only a rejection, which the server discards.
+	for range 2 {
+		rejected := createTestProtocolMessageUpdateRequest("update", 5, &update.Request{
+			Meta: &update.Meta{UpdateId: "update"}, Input: &update.Input{Name: "missing"},
+		})
+		require.Contains(t, process(3, 3, []*protocolpb.Message{rejected},
+			completed(4, first), scheduled(5), createTestEventWorkflowTaskStarted(6)), flag)
+	}
+
+	recorded := process(3, 0, nil,
+		completed(4, first), createTestEventWorkflowExecutionSignaled(5, "signal"), scheduled(6), createTestEventWorkflowTaskStarted(7))
+	require.Contains(t, recorded, flag, "the discarded completions didn't record the flag")
+
+	require.Empty(t, process(7, 0, nil,
+		completed(8, recorded), createTestEventWorkflowExecutionSignaled(9, "signal"), scheduled(10), createTestEventWorkflowTaskStarted(11)),
+		"flags recorded in history aren't sent again")
+	require.Same(t, execution, cache.getWorkflowContext(runID), "every task must use the same cached execution")
+}
+
 type panickingTaskHandler struct {
 	WorkflowTaskHandler
 }

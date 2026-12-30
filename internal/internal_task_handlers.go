@@ -325,15 +325,9 @@ func (eh *history) isNextWorkflowTaskFailed() (task finishedTask, err error) {
 			completedAttrs := nextEvent.GetWorkflowTaskCompletedEventAttributes()
 			//lint:ignore SA1019 ignore deprecated versioning APIs
 			binaryChecksum = completedAttrs.BinaryChecksum
-			for _, flag := range completedAttrs.GetSdkMetadata().GetLangUsedFlags() {
-				f := sdkFlagFromUint(flag)
-				if !f.isValid() {
-					// If a flag is not recognized (value is too high or not defined), it must fail the workflow task
-					return finishedTask{}, unknownSdkFlagError{
-						message: fmt.Sprintf("unknown SDK flag: %d", flag),
-					}
-				}
-				flags = append(flags, f)
+			flags, err = recordedSDKFlags(completedAttrs)
+			if err != nil {
+				return finishedTask{}, err
 			}
 		}
 		return finishedTask{
@@ -346,6 +340,22 @@ func (eh *history) isNextWorkflowTaskFailed() (task finishedTask, err error) {
 		}, nil
 	}
 	return finishedTask{}, nil
+}
+
+// recordedSDKFlags returns the SDK flags that a workflow task completion recorded in history.
+func recordedSDKFlags(attrs *historypb.WorkflowTaskCompletedEventAttributes) ([]sdkFlag, error) {
+	var flags []sdkFlag
+	for _, flag := range attrs.GetSdkMetadata().GetLangUsedFlags() {
+		f := sdkFlagFromUint(flag)
+		if !f.isValid() {
+			// If a flag is not recognized (value is too high or not defined), it must fail the workflow task
+			return nil, unknownSdkFlagError{
+				message: fmt.Sprintf("unknown SDK flag: %d", flag),
+			}
+		}
+		flags = append(flags, f)
+	}
+	return flags, nil
 }
 
 func (eh *history) loadMoreEvents() error {
@@ -397,6 +407,15 @@ func (eh *history) nextTask() (*preparedTask, error) {
 		eh.next = firstTask.events
 		eh.nextMessages = firstTask.admittedMsgs
 		eh.nextFlags = firstTask.flags
+		// Flags are normally read ahead with the started event. A sticky task's history
+		// starts after that event, with the completion of the last cached task.
+		if len(firstTask.events) > 0 {
+			flags, err := recordedSDKFlags(firstTask.events[0].GetWorkflowTaskCompletedEventAttributes())
+			if err != nil {
+				return nil, err
+			}
+			eh.nextFlags = append(eh.nextFlags, flags...)
+		}
 		eh.sdkName = firstTask.sdkName
 		eh.sdkVersion = firstTask.sdkVersion
 	}
@@ -1144,7 +1163,6 @@ func (w *workflowExecutionContextImpl) ProcessWorkflowTask(workflowTask *workflo
 	metricsTimer := metricsHandler.Timer(metrics.WorkflowTaskReplayLatency)
 
 	eventHandler.ResetLAWFTAttemptCounts()
-	eventHandler.sdkFlags.markSDKFlagsSent()
 
 	w.workflowInfo.currentTaskBuildID = w.wth.workerBuildID
 	// Cache-hit queries already have state; reconstructed queries must reach the advertised completed task.
