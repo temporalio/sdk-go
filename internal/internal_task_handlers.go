@@ -1235,6 +1235,7 @@ ProcessEvents:
 		eventHandler.mutableSideEffectsRecorded = nil
 		// An unconsumed logical Version marker position can overlap the next task.
 		clear(eventHandler.commandsHelper.versionMarkerLookup)
+		clear(eventHandler.pendingChangeVersionSA)
 		// Markers are from the events that are produced from the current workflow task.
 		for _, m := range markers {
 			if m.GetMarkerRecordedEventAttributes().GetMarkerName() != localActivityMarkerName {

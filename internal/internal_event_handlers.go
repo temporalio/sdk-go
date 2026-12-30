@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -120,6 +121,7 @@ type (
 		outbox                     []outboxEntry
 		sideEffectResult           map[int64]*commonpb.Payloads
 		changeVersions             map[string]Version
+		pendingChangeVersionSA     map[string]Version
 		pendingLaTasks             map[string]*localActivityTask
 		completedLaAttemptsThisWFT uint32
 		// mutableSideEffect is a map for each mutable side effect ID where each key is the
@@ -257,6 +259,7 @@ func newWorkflowExecutionEventHandler(
 		sideEffectResult:             make(map[int64]*commonpb.Payloads),
 		mutableSideEffect:            make(map[string]map[int]*commonpb.Payloads),
 		changeVersions:               make(map[string]Version),
+		pendingChangeVersionSA:       make(map[string]Version),
 		pendingLaTasks:               make(map[string]*localActivityTask),
 		unstartedLaTasks:             make(map[string]struct{}),
 		openSessions:                 make(map[string]*SessionInfo),
@@ -980,6 +983,10 @@ func validateVersion(changeID string, version, minSupported, maxSupported Versio
 func (wc *workflowEnvironmentImpl) GetVersion(changeID string, minSupported, maxSupported Version, eventGroupMarkers []*sdk.EventGroupMarker) Version {
 	if version, ok := wc.changeVersions[changeID]; ok {
 		validateVersion(changeID, version, minSupported, maxSupported)
+		if pendingVersion, pending := wc.pendingChangeVersionSA[changeID]; pending {
+			delete(wc.pendingChangeVersionSA, changeID)
+			wc.applyChangeVersionSearchAttribute(changeID, pendingVersion)
+		}
 		return version
 	}
 
@@ -1059,6 +1066,31 @@ func createSearchAttributesForChangeVersion(changeID string, version Version, ex
 	return map[string]any{
 		TemporalChangeVersion: getChangeVersions(changeID, version, existingChangeVersions),
 	}
+}
+
+func (wc *workflowEnvironmentImpl) applyChangeVersionSearchAttribute(changeID string, version Version) {
+	entry := getChangeVersion(changeID, version)
+	var existingVersions []string
+	if existingPayload := wc.workflowInfo.SearchAttributes.GetIndexedFields()[TemporalChangeVersion]; existingPayload != nil && existingPayload.Data != nil {
+		if err := converter.GetDefaultDataConverter().FromPayload(existingPayload, &existingVersions); err != nil {
+			wc.logger.Warn(fmt.Sprintf("Failed to decode %s search attribute with: %v", TemporalChangeVersion, err))
+			return
+		}
+		if slices.Contains(existingVersions, entry) {
+			return
+		}
+	}
+	versions := make([]string, 0, len(existingVersions)+1)
+	versions = append(versions, entry)
+	versions = append(versions, existingVersions...)
+	attr, err := validateAndSerializeSearchAttributes(map[string]any{
+		TemporalChangeVersion: versions,
+	})
+	if err != nil {
+		wc.logger.Warn(fmt.Sprintf("Failed to serialize %s search attribute with: %v", TemporalChangeVersion, err))
+		return
+	}
+	wc.updateWorkflowInfoWithSearchAttributes(attr)
 }
 
 func getChangeVersions(changeID string, version Version, existingChangeVersions map[string]Version) []string {
@@ -1775,6 +1807,9 @@ func (weh *workflowExecutionEventHandlerImpl) handleMarkerRecorded(
 					}
 					weh.changeVersions[changeID] = version
 					weh.commandsHelper.handleVersionMarker(logicalEventID, changeID, searchAttrUpdated)
+					if searchAttrUpdated {
+						weh.pendingChangeVersionSA[changeID] = version
+					}
 				}
 			}
 		case localActivityMarkerName:
