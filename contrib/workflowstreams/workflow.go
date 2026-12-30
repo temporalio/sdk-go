@@ -24,8 +24,9 @@ type internalEntry struct {
 // Construct it once at the start of your workflow function with NewWorkflowStream. The
 // constructor registers all three handlers on the current workflow.
 type WorkflowStream struct {
-	ctx workflow.Context
-	dc  converter.DataConverter
+	ctx       workflow.Context
+	dc        converter.DataConverter
+	publishCh workflow.ReceiveChannel
 
 	log               []internalEntry
 	baseOffset        int64
@@ -79,6 +80,7 @@ func NewWorkflowStream(ctx workflow.Context, priorState *WorkflowStreamState, op
 	s := &WorkflowStream{
 		ctx:               ctx,
 		dc:                dc,
+		publishCh:         workflow.GetSignalChannel(ctx, PublishSignalName),
 		publisherSeqs:     map[string]int64{},
 		publisherLastSeen: map[string]float64{},
 		topicHandles:      map[string]*WorkflowTopicHandle{},
@@ -98,15 +100,17 @@ func NewWorkflowStream(ctx workflow.Context, priorState *WorkflowStreamState, op
 	}
 
 	// Signals are modeled as channels in Go; drain the publish channel from a
-	// dedicated workflow coroutine.
-	workflow.Go(ctx, func(ctx workflow.Context) {
-		ch := workflow.GetSignalChannel(ctx, PublishSignalName)
+	// dedicated workflow coroutine. The coroutine waits without receiving, so a
+	// signal stays in the channel, where GetState can drain it, until it is
+	// appended to the log.
+	drainCtx, _ := workflow.NewDisconnectedContext(ctx)
+	workflow.Go(drainCtx, func(ctx workflow.Context) {
+		pending := workflow.NewSelector(ctx).AddReceive(s.publishCh, func(workflow.ReceiveChannel, bool) {})
 		for {
-			var input PublishInput
-			if !ch.Receive(ctx, &input) {
-				return // channel closed (workflow completing)
+			if err := workflow.Await(ctx, pending.HasPending); err != nil {
+				return
 			}
-			s.onPublish(input)
+			s.drainPublishSignals()
 		}
 	})
 
@@ -152,6 +156,10 @@ func (s *WorkflowStream) DetachPollers() {
 // It drops per-publisher sequence tracking for publishers that have not sent a
 // batch within publisherTTL.
 func (s *WorkflowStream) GetState(publisherTTL time.Duration) (*WorkflowStreamState, error) {
+	// A publish signal from the current workflow task may not have reached the
+	// log yet.
+	s.drainPublishSignals()
+
 	now := float64(workflow.Now(s.ctx).Unix())
 	ttlSeconds := publisherTTL.Seconds()
 
@@ -249,6 +257,16 @@ func (s *WorkflowStream) Truncate(upToOffset int64) error {
 	s.log = append([]internalEntry(nil), s.log[logIndex:]...)
 	s.baseOffset = upToOffset
 	return nil
+}
+
+func (s *WorkflowStream) drainPublishSignals() {
+	for {
+		var input PublishInput
+		if !s.publishCh.ReceiveAsync(&input) {
+			return
+		}
+		s.onPublish(input)
+	}
 }
 
 func (s *WorkflowStream) onPublish(input PublishInput) {
