@@ -23,5 +23,6 @@ go.work
 go.work.sum
 *~
 internal/cmd/build/*.sqlite*
+/test/__pycache__/
 .claude
 doclink

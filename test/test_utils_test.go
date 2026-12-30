@@ -45,9 +45,10 @@ type (
 		// When set, envConfigClientOptions is the authoritative source for clients.
 		// config is only its initial projection for test setup and lifecycle logic.
 		// Later changes to config do not affect clients in this mode.
-		envConfigClientOptions *client.Options
-		client                 client.Client
-		taskQueueName          string
+		envConfigClientOptions     *client.Options
+		client                     client.Client
+		taskQueueName              string
+		historyCorpusClientOptions ConfigureClientOptions
 	}
 	ConfigureConfigCallback func(*Config)
 	ConfigureClientOptions  func(*client.Options)
@@ -412,6 +413,9 @@ func (ts *ConfigAndClientSuiteBase) newDefaultClientOptions(clientOpts ...Config
 	}
 	for _, opt := range clientOpts {
 		opt(&options)
+	}
+	if ts.historyCorpusClientOptions != nil {
+		ts.historyCorpusClientOptions(&options)
 	}
 	return options
 }

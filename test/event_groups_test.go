@@ -49,6 +49,7 @@ import (
 //     child context still requests cancel and inherits the start command's groups.
 
 func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -83,6 +84,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Commands() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -111,6 +113,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityBackoff() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -133,6 +136,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LocalActivityCancel() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -153,6 +157,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_CancelInherits() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Child() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -175,6 +180,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Child() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_External() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -193,6 +199,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_External() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -220,6 +227,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeAndAggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -252,6 +260,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_UpdateImplicit() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -276,6 +285,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ContinueAsNew() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -300,6 +310,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayload() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConverter() {
+	ts.exportHistory(historyCorpusEventGroupCustomFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -314,11 +325,15 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConvert
 		customStringPayloadConverter{},
 		converter.NewJSONPayloadConverter(),
 	)
-	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
+	var c client.Client
+	var err error
+	c, err = ts.newIntegrationTestClient(func(options *client.Options) {
 		options.DataConverter = customDC
+		ts.configureOwnedHistoryClient(options, func() client.Client { return c })
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)
+	ts.T().Cleanup(ts.stageHistoryCorpus)
 
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(c, taskQueue, worker.Options{})
@@ -363,6 +378,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadIgnoresCustomConvert
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -381,6 +397,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeBaseline() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -410,6 +427,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeNesting() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -431,6 +449,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeReenter() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -463,6 +482,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_ScopeConcurrent() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -496,6 +516,7 @@ func (ts *IntegrationTestSuite) TestEventGroups_Aggregation() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
+	ts.exportHistory()
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
@@ -522,16 +543,21 @@ func (ts *IntegrationTestSuite) TestEventGroups_LabelIDs() {
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_LabelPayloadCodec() {
+	ts.exportHistory(historyCorpusEventGroupCodecFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}
 	codec := converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true})
 	codecDC := converter.NewCodecDataConverter(converter.GetDefaultDataConverter(), codec)
-	c, err := ts.newIntegrationTestClient(func(options *client.Options) {
+	var c client.Client
+	var err error
+	c, err = ts.newIntegrationTestClient(func(options *client.Options) {
 		options.DataConverter = codecDC
+		ts.configureOwnedHistoryClient(options, func() client.Client { return c })
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)
+	ts.T().Cleanup(ts.stageHistoryCorpus)
 
 	taskQueue := ts.taskQueueName + "-eg-" + uuid.NewString()
 	w := worker.New(c, taskQueue, worker.Options{})
@@ -1286,6 +1312,7 @@ func eventGroupLabelPayload(event *historypb.HistoryEvent, id string) *commonpb.
 }
 
 func (ts *IntegrationTestSuite) TestEventGroups_InterceptorCanAdjustGroups() {
+	ts.exportHistory(historyCorpusEventGroupInterceptorFactory)
 	if os.Getenv("DISABLE_EVENT_GROUPS_TESTS") != "" {
 		ts.T().Skip("event-groups-capable temporal server required")
 	}

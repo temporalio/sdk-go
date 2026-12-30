@@ -34,7 +34,8 @@ type WorkerHeartbeatTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	worker worker.Worker
+	worker        worker.Worker
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestWorkerHeartbeatSuite(t *testing.T) {
@@ -51,6 +52,7 @@ func (ts *WorkerHeartbeatTestSuite) SetupSuite() {
 		options.ConnectionOptions.GetSystemInfoTimeout = ctxTimeout
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "WorkerHeartbeatTest"
+		ts.historyCorpus = newHistoryCorpusSuiteObserver(options, ts.T, func() client.Client { return ts.client })
 	})
 	ts.NoError(err)
 }
@@ -66,6 +68,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownSuite() {
 func (ts *WorkerHeartbeatTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
 }
 
 func (ts *WorkerHeartbeatTestSuite) TearDownTest() {
@@ -74,6 +77,7 @@ func (ts *WorkerHeartbeatTestSuite) TearDownTest() {
 		ts.worker = nil
 	}
 	worker.SetStickyWorkflowCacheSize(ts.config.maxWorkflowCacheSize)
+	ts.historyCorpus.finish(ts.T())
 }
 
 // assertRecentTimestamp asserts the timestamp is within maxAge of now
@@ -86,6 +90,7 @@ func (ts *WorkerHeartbeatTestSuite) assertRecentTimestamp(timestamp *timestamppb
 // TestWorkerHeartbeat verifies that worker heartbeats are sent to the server
 // and can be queried via ListWorkers and DescribeWorker APIs
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatBasic() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	workerStartTime := time.Now()
 
 	worker.SetStickyWorkflowCacheSize(5)
@@ -517,6 +522,7 @@ func failingWorkflow(ctx workflow.Context) (string, error) {
 // TestWorkerHeartbeatWithActivityInFlight verifies that activity slots are tracked
 // correctly when activities are in flight
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWithActivityInFlight() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	blockingActivityStarted = make(chan struct{}, 10)
@@ -648,6 +654,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStickyCacheMiss() {
 // TestWorkerHeartbeatMultipleWorkers verifies that multiple workers can heartbeat
 // simultaneously and be tracked separately
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatMultipleWorkers() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	taskQueue1 := ts.taskQueueName + "-worker1"
@@ -705,6 +712,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatMultipleWorkers() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatFailureMetrics() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	// Reset call counter
@@ -747,6 +755,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatFailureMetrics() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskFailureMetrics() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	failingWorkflowShouldFail.Store(true)
@@ -792,6 +801,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskFailureMetric
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatWorkflowTaskProcessed() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	ts.worker = worker.New(ts.client, ts.taskQueueName, worker.Options{})
@@ -950,6 +960,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatSysInfoProviderWithoutRes
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
+	ts.exportHistory(historyCorpusHeartbeatPluginsFactory)
 	ctx := context.Background()
 
 	clientPlugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
@@ -975,6 +986,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatPlugins() {
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "PluginTest"
 		options.Plugins = []client.Plugin{clientPlugin}
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	defer pluginClient.Close()
@@ -1117,6 +1129,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerPollCompleteOnShutdown() {
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestActivityCancelDeliveredWithoutHeartbeat() {
+	ts.exportHistory(historyCorpusWorkerCommandFactory)
 	ctx, cancel := context.WithTimeout(ts.T().Context(), ctxTimeout)
 	defer cancel()
 	c := ts.newWorkerCommandClient(ctx)
@@ -1217,6 +1230,7 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
 				return invoker(ctx, method, req, reply, cc, opts...)
 			}),
 		}
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	ts.T().Cleanup(c.Close)
@@ -1235,6 +1249,7 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
 }
 
 func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {
+	ts.exportHistory(historyCorpusHeartbeatFactory)
 	ctx := context.Background()
 
 	driver1 := newMemDriver("test-driver1")
@@ -1251,6 +1266,7 @@ func (ts *WorkerHeartbeatTestSuite) TestWorkerHeartbeatStorageDrivers() {
 		}
 		options.WorkerHeartbeatInterval = time.Second
 		options.Identity = "StorageDriverTest"
+		ts.observeHistoryClient(options)
 	})
 	ts.NoError(err)
 	defer storageClient.Close()

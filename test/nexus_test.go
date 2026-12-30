@@ -89,13 +89,16 @@ func newTestContext(t *testing.T, ctx context.Context, optionFuncs ...testContex
 
 	metricsHandler := metrics.NewCapturingHandler()
 	logger := ilog.NewMemoryLogger()
+	var historyClient client.Client
 	c, err := clientBase.newDefaultClientContext(ctx, func(clientOptions *client.Options) {
 		clientOptions.Logger = logger
 		clientOptions.MetricsHandler = metricsHandler
 		clientOptions.Interceptors = options.clientInterceptors
 		clientOptions.DataConverter = options.dataConverter
+		observeNexusHistoryClient(t, clientOptions, func() client.Client { return historyClient })
 	})
 	require.NoError(t, err)
+	historyClient = c
 
 	taskQueue := "sdk-go-nexus-test-tq-" + uuid.NewString()
 	endpoint := "sdk-go-nexus-test-ep-" + uuid.NewString()
@@ -420,6 +423,7 @@ func TestNexusSyncOperation(t *testing.T) {
 }
 
 func TestNexusWorkflowRunOperation(t *testing.T) {
+	exportHistory(t, historyCorpusNexusRunFactory)
 	skipOnCloud(t, cloudRequiresLocalServer, "creates Nexus endpoints through Operator Service and uses the local HTTP frontend")
 	ctx, cancel := context.WithTimeout(context.Background(), defaultNexusTestTimeout)
 	defer cancel()

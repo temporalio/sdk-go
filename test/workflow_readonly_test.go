@@ -110,7 +110,8 @@ type WorkflowReadOnlyTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	worker worker.Worker
+	worker        worker.Worker
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestWorkflowReadOnlyTestSuite(t *testing.T) {
@@ -118,6 +119,7 @@ func TestWorkflowReadOnlyTestSuite(t *testing.T) {
 }
 
 func (ts *WorkflowReadOnlyTestSuite) SetupSuite() {
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.Assertions = require.New(ts.T())
 	ts.NoError(ts.InitConfigAndNamespace())
 	ts.NoError(ts.InitClient())
@@ -131,6 +133,7 @@ func (ts *WorkflowReadOnlyTestSuite) TearDownSuite() {
 func (ts *WorkflowReadOnlyTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
 
 	isReadOnlyRec = &isReadOnlyRecorder{calls: map[string]bool{}}
 	plugin, err := temporal.NewSimplePlugin(temporal.SimplePluginOptions{
@@ -149,10 +152,12 @@ func (ts *WorkflowReadOnlyTestSuite) SetupTest() {
 }
 
 func (ts *WorkflowReadOnlyTestSuite) TearDownTest() {
+	defer ts.historyCorpus.finish(ts.T())
 	ts.worker.Stop()
 }
 
 func (ts *WorkflowReadOnlyTestSuite) TestIsReadOnly() {
+	ts.exportHistory()
 	ctx := context.Background()
 	run, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(ts.T().Name()), isReadOnlyWorkflow)
 	ts.NoError(err)

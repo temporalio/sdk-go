@@ -25,7 +25,8 @@ type WorkflowRandomTestSuite struct {
 	*require.Assertions
 	suite.Suite
 	ConfigAndClientSuiteBase
-	worker worker.Worker
+	worker        worker.Worker
+	historyCorpus *historyCorpusSuiteObserver
 }
 
 func TestWorkflowRandomTestSuite(t *testing.T) {
@@ -33,6 +34,7 @@ func TestWorkflowRandomTestSuite(t *testing.T) {
 }
 
 func (ts *WorkflowRandomTestSuite) SetupSuite() {
+	ts.configureHistoryCorpusSuite(ts.T, &ts.historyCorpus)
 	ts.Assertions = require.New(ts.T())
 	ts.NoError(ts.InitConfigAndNamespace())
 	ts.NoError(ts.InitClient())
@@ -46,6 +48,7 @@ func (ts *WorkflowRandomTestSuite) TearDownSuite() {
 func (ts *WorkflowRandomTestSuite) SetupTest() {
 	ts.Assertions = require.New(ts.T())
 	ts.taskQueueName = taskQueuePrefix + "-" + ts.T().Name()
+	ts.historyCorpus.begin(ts.T())
 
 	ts.worker = worker.New(ts.client, ts.taskQueueName, worker.Options{})
 	ts.worker.RegisterWorkflow(workflowRandomSimpleWorkflow)
@@ -58,6 +61,7 @@ func (ts *WorkflowRandomTestSuite) SetupTest() {
 }
 
 func (ts *WorkflowRandomTestSuite) TearDownTest() {
+	defer ts.historyCorpus.finish(ts.T())
 	ts.worker.Stop()
 }
 
@@ -140,6 +144,7 @@ func workflowRandomContinueAsNewWorkflow(ctx workflow.Context, prev int) ([]int,
 }
 
 func (ts *WorkflowRandomTestSuite) TestNoCollisionAcrossRuns() {
+	ts.exportHistory()
 	var a, b int
 	ts.NoError(ts.executeWorkflow(ts.T().Name(), workflowRandomSimpleWorkflow, &a))
 	ts.NoError(ts.executeWorkflow(ts.T().Name(), workflowRandomSimpleWorkflow, &b))
@@ -147,6 +152,7 @@ func (ts *WorkflowRandomTestSuite) TestNoCollisionAcrossRuns() {
 }
 
 func (ts *WorkflowRandomTestSuite) TestDeterministicReplay() {
+	ts.exportHistory()
 	ctx := context.Background()
 	wfID := ts.T().Name()
 
@@ -164,6 +170,7 @@ func (ts *WorkflowRandomTestSuite) TestDeterministicReplay() {
 }
 
 func (ts *WorkflowRandomTestSuite) TestResetReproducesValues() {
+	ts.exportHistory()
 	ctx := context.Background()
 	wfID := ts.T().Name()
 
@@ -203,6 +210,7 @@ func (ts *WorkflowRandomTestSuite) TestResetReproducesValues() {
 }
 
 func (ts *WorkflowRandomTestSuite) TestResetReseedsSourceCreatedAfterResetPoint() {
+	ts.exportHistory()
 	ctx := context.Background()
 	wfID := ts.T().Name()
 
@@ -242,6 +250,7 @@ func (ts *WorkflowRandomTestSuite) TestResetReseedsSourceCreatedAfterResetPoint(
 }
 
 func (ts *WorkflowRandomTestSuite) TestContinueAsNewDrawsNewValues() {
+	ts.exportHistory()
 	var values []int
 	ts.NoError(ts.executeWorkflow(ts.T().Name(), workflowRandomContinueAsNewWorkflow, &values, 0))
 
