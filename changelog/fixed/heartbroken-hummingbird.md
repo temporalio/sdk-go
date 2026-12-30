@@ -1,0 +1,1 @@
+**Experimental**: The worker does not fail an activity when external storage cannot store the heartbeat details because the context is done. Before this change, the worker could report a canceled activity as failed, and the server could start the activity again.

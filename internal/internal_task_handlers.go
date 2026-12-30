@@ -2400,6 +2400,7 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 	// Therefore, we'll make sure not to timeout the context faster than the
 	// minimum RPC timeout.
 	recordTimeout := max(i.heartbeatThrottleInterval, minRPCTimeout)
+	callerCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, recordTimeout)
 	defer cancel()
 
@@ -2417,6 +2418,10 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		if payloadlimits.IsError(err) {
 			failErr = err
 		}
+	} else if callerErr := callerCtx.Err(); callerErr != nil {
+		// The heartbeat can't be sent once the caller's context is done, so failing to store its
+		// details must not replace the activity's own outcome.
+		err, failErr = callerErr, nil
 	}
 	if failErr != nil {
 		// Proactively fail the task so the server can retry immediately rather than
