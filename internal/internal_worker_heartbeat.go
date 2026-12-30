@@ -10,16 +10,17 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
+	"go.temporal.io/api/proxy"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	ilog "go.temporal.io/sdk/internal/log"
 
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/log"
 	"golang.org/x/sync/semaphore"
@@ -455,12 +456,13 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 		}
 	}
 
-	responsePayload, err := proto.Marshal(&workerservicepb.ExecuteCommandsResponse{Results: results})
+	responsePayload, err := converter.NewProtoPayloadConverter().ToPayload(&workerservicepb.ExecuteCommandsResponse{Results: results})
 	workerMetrics.WithTags(metrics.NexusTags(startOp.GetService(), startOp.GetOperation(), hw.workerControlTaskQueue)).
 		Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStart))
 	if err != nil {
 		return fmt.Errorf("encode ExecuteCommandsResponse: %w", err)
 	}
+	responsePayload.Metadata[proxy.SystemPayloadMetadataKey] = []byte("true")
 
 	grpcCtx, cancel := newGRPCContext(
 		context.Background(),
@@ -480,7 +482,7 @@ func (hw *sharedNamespaceWorker) handleWorkerCommandTask(task *workflowservice.P
 				StartOperation: &nexuspb.StartOperationResponse{
 					Variant: &nexuspb.StartOperationResponse_SyncSuccess{
 						SyncSuccess: &nexuspb.StartOperationResponse_Sync{
-							Payload: &commonpb.Payload{Data: responsePayload},
+							Payload: responsePayload,
 						},
 					},
 				},

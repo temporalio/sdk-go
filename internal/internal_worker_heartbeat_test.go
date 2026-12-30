@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
+	"go.temporal.io/api/proxy"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -353,6 +355,7 @@ func checkWorkerCommandFailureDiagnostics(t *testing.T, workerMetricsEnabled boo
 			}).AnyTimes()
 		mockService.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
 			DoAndReturn(func(ctx context.Context, req *workflowservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskCompletedResponse, error) {
+				assertWorkerCommandSystemPayload(t, req)
 				err := runRPC(ctx, "RespondNexusTaskCompleted", req, func() error {
 					replyAttempts.Add(1)
 					if bytes.Equal(req.GetTaskToken(), []byte{4}) {
@@ -805,6 +808,7 @@ func TestWorkerCommandCancelActivity(t *testing.T) {
 			if req.PollerGroupId != "poller-group" {
 				t.Fatalf("poller group = %q, want poller-group", req.PollerGroupId)
 			}
+			assertWorkerCommandSystemPayload(t, req)
 			var execResp workerservicepb.ExecuteCommandsResponse
 			if err := proto.Unmarshal(req.GetResponse().GetStartOperation().GetSyncSuccess().GetPayload().GetData(), &execResp); err != nil {
 				t.Fatal(err)
@@ -847,6 +851,20 @@ func TestWorkerCommandCancelActivity(t *testing.T) {
 	if !IsCanceledError(context.Cause(activityCtx)) {
 		t.Fatalf("activity context cause = %v, want canceled error", context.Cause(activityCtx))
 	}
+}
+
+func assertWorkerCommandSystemPayload(t *testing.T, req *workflowservice.RespondNexusTaskCompletedRequest) {
+	t.Helper()
+	payload := req.GetResponse().GetStartOperation().GetSyncSuccess().GetPayload()
+	assert.Equal(t, "binary/protobuf", string(payload.GetMetadata()["encoding"]))
+	assert.Equal(t, "temporal.api.nexusservices.workerservice.v1.ExecuteCommandsResponse", string(payload.GetMetadata()["messageType"]))
+	assert.Equal(t, "true", string(payload.GetMetadata()[proxy.SystemPayloadMetadataKey]))
+	assert.NoError(t, proxy.VisitPayloads(t.Context(), req, proxy.VisitPayloadsOptions{
+		Visitor: func(_ *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+			t.Error("worker command response envelope was passed to the payload visitor")
+			return payloads, nil
+		},
+	}))
 }
 
 func TestWorkerCommandsDisabledDoesNotPoll(t *testing.T) {
