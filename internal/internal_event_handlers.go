@@ -1604,10 +1604,9 @@ func (weh *workflowExecutionEventHandlerImpl) handleWorkflowExecutionStarted(
 		return err
 	}
 
-	// We set this flag at workflow start because changing it on a mid-workflow
-	// WFT results in inconsistent values for SDKFlags during replay (i.e.
-	// replay sees the _final_ value of applied flags, not intermediate values
-	// as the value varies by WFT)
+	// We set this flag at workflow start so that it applies to the whole workflow.
+	// A workflow that started without the flag can still record it in a later WFT,
+	// so replay must use the value that was in effect for each WFT.
 	weh.sdkFlags.tryUse(SDKFlagProtocolMessageCommand, !weh.IsReplaying())
 
 	// Invoke the workflow.

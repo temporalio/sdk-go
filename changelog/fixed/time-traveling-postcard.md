@@ -1,0 +1,1 @@
+Fixed a `[TMPRL1100] nondeterministic workflow` error for workflows that handled an update on an SDK older than v1.23.0 and received another update after the worker was upgraded. Histories already affected by this problem can be replayed again.

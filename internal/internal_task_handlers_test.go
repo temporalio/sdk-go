@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -4488,4 +4489,209 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_L
 			&matchDecodeFailCodec{match: "local-activity-result", decodeErr: converter.NewWorkflowTaskFailureError(cause)})
 		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
 	}
+}
+
+// updateRun plays the server for one workflow run. It writes each completed task to
+// history, so a run can move between workers that do and don't use SDK flags.
+type updateRun struct {
+	t           *testing.T
+	runID       string
+	events      []*historypb.HistoryEvent
+	prevStarted int64
+	updates     int
+	sticky      bool // the last task was delivered to a worker that had the run cached
+}
+
+// updateRunWorker returns a worker with its own empty cache, unlike workers in one
+// process, which share it. A worker without SDK flags sends updates the way SDKs did
+// before SDKFlagProtocolMessageCommand.
+func updateRunWorker(t *testing.T, useFlags bool, workflow any) *workflowTaskHandlerImpl {
+	cache, lease := newWorkerCache(&sharedWorkerCache{}, &sync.Mutex{}, 10)
+	t.Cleanup(lease.release)
+	params := workerExecutionParameters{
+		cache:        cache,
+		capabilities: &workflowservice.GetSystemInfoResponse_Capabilities{SdkMetadata: useFlags},
+	}
+	ensureRequiredParams(&params)
+	reg := newRegistry()
+	reg.RegisterWorkflowWithOptions(workflow, RegisterWorkflowOptions{Name: "UpdateRun"})
+	return newWorkflowTaskHandler(params, nil, reg).(*workflowTaskHandlerImpl)
+}
+
+func (r *updateRun) add(event *historypb.HistoryEvent) {
+	event.EventId = int64(len(r.events)) + 1
+	r.events = append(r.events, event)
+}
+
+// task runs one workflow task that delivers a signal and, if update is set, an update with that name.
+func (r *updateRun) task(worker *workflowTaskHandlerImpl, update string) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+	if len(r.events) == 0 {
+		r.runID = uuid.NewString()
+		r.add(createTestEventWorkflowExecutionStarted(0, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: "tq"},
+		}))
+	}
+	r.add(createTestEventWorkflowExecutionSignaled(0, "unrelated"))
+	r.add(createTestEventWorkflowTaskScheduled(0, &historypb.WorkflowTaskScheduledEventAttributes{}))
+	scheduled := int64(len(r.events))
+	r.add(createTestEventWorkflowTaskStarted(0))
+
+	var messages []*protocolpb.Message
+	if update != "" {
+		r.updates++
+		id := fmt.Sprintf("update-%d", r.updates)
+		messages = append(messages, createTestProtocolMessageUpdateRequest(id, scheduled, &updatepb.Request{
+			Meta: &updatepb.Meta{UpdateId: id}, Input: &updatepb.Input{Name: update},
+		}))
+	}
+	events := r.events
+	if r.sticky = worker.cache.getWorkflowContext(r.runID) != nil; r.sticky {
+		events = events[r.prevStarted:]
+	}
+	task := &workflowTask{task: &workflowservice.PollWorkflowTaskQueueResponse{
+		Attempt:                1,
+		WorkflowExecution:      &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: r.runID},
+		WorkflowType:           &commonpb.WorkflowType{Name: "UpdateRun"},
+		History:                &historypb.History{Events: events},
+		Messages:               messages,
+		PreviousStartedEventId: r.prevStarted,
+		StartedEventId:         scheduled + 1,
+	}}
+	wfctx, err := worker.GetOrCreateWorkflowContext(task.task, nil)
+	require.NoError(r.t, err)
+	completion, err := worker.ProcessWorkflowTask(task, wfctx, nil)
+	wfctx.Unlock(err)
+	if err != nil {
+		return nil, err
+	}
+
+	request := completion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	r.prevStarted = scheduled + 1
+	r.add(createTestEventWorkflowTaskCompleted(0, &historypb.WorkflowTaskCompletedEventAttributes{SdkMetadata: request.GetSdkMetadata()}))
+	for _, message := range request.GetMessages() {
+		var accepted updatepb.Acceptance
+		var completed updatepb.Response
+		if message.GetBody().UnmarshalTo(&accepted) == nil {
+			r.add(createTestEventWorkflowExecutionUpdateAccepted(0, &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+				ProtocolInstanceId:               message.GetProtocolInstanceId(),
+				AcceptedRequestMessageId:         accepted.GetAcceptedRequestMessageId(),
+				AcceptedRequestSequencingEventId: accepted.GetAcceptedRequestSequencingEventId(),
+				AcceptedRequest:                  accepted.GetAcceptedRequest(),
+			}))
+		} else if message.GetBody().UnmarshalTo(&completed) == nil {
+			r.add(&historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{
+					WorkflowExecutionUpdateCompletedEventAttributes: &historypb.WorkflowExecutionUpdateCompletedEventAttributes{Meta: completed.GetMeta()},
+				},
+			})
+		}
+	}
+	return request, nil
+}
+
+func TestProtocolMessageCommandFlagAcrossUpgrade(t *testing.T) {
+	workflow := func(ctx Context) error {
+		if err := SetUpdateHandler(ctx, "update", func(Context) error { return nil }, UpdateHandlerOptions{}); err != nil {
+			return err
+		}
+		GetSignalChannel(ctx, "done").Receive(ctx, nil)
+		return nil
+	}
+	const update, rejected, noUpdate, evict = "update", "no such handler", "", "evict"
+
+	for _, tc := range []struct {
+		name string
+		// Tasks run by a worker without SDK flags, then by an upgraded one.
+		legacy, upgraded []string
+		// Protocol message commands sent by each upgraded task.
+		commands []int
+		// Task whose completion records the flag, counting from the start of the run. Zero is never.
+		recordedBy int
+	}{
+		{name: "NoUpdateAfterUpgrade", legacy: []string{update}, upgraded: []string{noUpdate, evict, noUpdate}, commands: []int{0, 0}},
+		{name: "UpdateOnColdTask", legacy: []string{update}, upgraded: []string{update, evict, noUpdate}, commands: []int{2, 0}, recordedBy: 2},
+		{name: "RejectedUpdateOnColdTask", legacy: []string{update}, upgraded: []string{rejected, evict, noUpdate}, commands: []int{0, 0}, recordedBy: 2},
+		{name: "UpdateOnCachedTask", legacy: []string{update}, upgraded: []string{noUpdate, update, evict, noUpdate}, commands: []int{0, 2, 0}, recordedBy: 3},
+		{
+			name:   "SeveralUpdates",
+			legacy: []string{update, noUpdate, update}, upgraded: []string{update, update, evict, update, evict, noUpdate},
+			commands: []int{2, 2, 2, 0}, recordedBy: 4,
+		},
+		{name: "NewWorkflow", upgraded: []string{update, noUpdate, evict, update, evict, noUpdate}, commands: []int{2, 0, 2, 0}, recordedBy: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &updateRun{t: t}
+			worker := updateRunWorker(t, false, workflow)
+			for _, step := range tc.legacy {
+				request, err := run.task(worker, step)
+				require.NoError(t, err)
+				require.Empty(t, request.GetCommands())
+			}
+
+			worker = updateRunWorker(t, true, workflow)
+			var commands []int
+			cold := true
+			for i, step := range tc.upgraded {
+				if step == evict {
+					worker, cold = updateRunWorker(t, true, workflow), true
+					continue
+				}
+				request, err := run.task(worker, step)
+				require.NoError(t, err, "upgraded task %d", i)
+				require.Equal(t, cold, !run.sticky, "upgraded task %d", i)
+				cold = false
+				commands = append(commands, len(request.GetCommands()))
+			}
+			require.Equal(t, tc.commands, commands)
+
+			var recordedBy, tasks int
+			for _, event := range run.events {
+				if attrs := event.GetWorkflowTaskCompletedEventAttributes(); attrs != nil {
+					tasks++
+					if slices.Contains(attrs.GetSdkMetadata().GetLangUsedFlags(), SDKFlagProtocolMessageCommand) {
+						require.Zero(t, recordedBy, "the flag is recorded once")
+						recordedBy = tasks
+					}
+				}
+			}
+			require.Equal(t, tc.recordedBy, recordedBy)
+		})
+	}
+
+	t.Run("FlagNotSupported", func(t *testing.T) {
+		run := &updateRun{t: t}
+		for range 3 {
+			request, err := run.task(updateRunWorker(t, false, workflow), update)
+			require.NoError(t, err)
+			require.Empty(t, request.GetCommands())
+			require.Len(t, request.GetMessages(), 2)
+		}
+	})
+
+	// Updates handled after the flag was recorded are still checked against history.
+	t.Run("ChangedHandler", func(t *testing.T) {
+		run := &updateRun{t: t}
+		_, err := run.task(updateRunWorker(t, false, workflow), update)
+		require.NoError(t, err)
+		upgraded := updateRunWorker(t, true, workflow)
+		for _, step := range []string{noUpdate, update} {
+			_, err = run.task(upgraded, step)
+			require.NoError(t, err)
+		}
+
+		_, err = run.task(updateRunWorker(t, true, func(ctx Context) error {
+			if err := SetUpdateHandler(ctx, "update", func(ctx Context) error {
+				return Await(ctx, func() bool { return false })
+			}, UpdateHandlerOptions{}); err != nil {
+				return err
+			}
+			GetSignalChannel(ctx, "done").Receive(ctx, nil)
+			return nil
+		}), noUpdate)
+		var mismatch historyMismatchError
+		require.ErrorAs(t, err, &mismatch)
+		require.ErrorContains(t, err, "missing replay command for WorkflowExecutionUpdateCompleted")
+		require.ErrorContains(t, err, "update-2")
+	})
 }
