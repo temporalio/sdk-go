@@ -53,18 +53,9 @@ class HistoryCITests(unittest.TestCase):
     def save_index(self):
         (self.root / "index.json").write_text(json.dumps(self.index))
 
-    def test_valid_original_bytes_and_pin(self):
+    def test_valid_original_bytes(self):
         _, cases = CI.validate(self.root)
         self.assertEqual(1, len(cases))
-        ref = self.root / "ref"
-        ref.write_text("c" * 40 + "\n")
-        self.assertEqual("c" * 40, CI.read_ref(ref))
-        ref.write_text("main\n")
-        with self.assertRaisesRegex(ValueError, "pin a reviewed corpus commit"):
-            CI.read_ref(ref)
-        ref.unlink()
-        with self.assertRaisesRegex(ValueError, "corpus import/pin is not ready"):
-            CI.read_ref(ref)
 
     def test_corruption_is_fatal(self):
         (self.case / "history.json").write_text("{}")

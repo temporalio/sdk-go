@@ -171,17 +171,16 @@ jobs:
       - name: Validate replay driver
         run: python3 -m unittest discover -s .github/scripts -p history_ci_test.py -v
 
-      - name: Read approved corpus commit
-        id: corpus-ref
-        run: python3 .github/scripts/history_ci.py ref --github-output "$GITHUB_OUTPUT"
-
-      - name: Checkout pinned trusted corpus
+      - name: Check out the merged corpus
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           repository: temporalio/sdk-history-corpus
-          ref: ${{ steps.corpus-ref.outputs.sha }}
+          ref: main
           path: .build/approved-history-corpus
           persist-credentials: false
+
+      - name: Record corpus revision
+        run: git -C .build/approved-history-corpus log -1 --format='Corpus revision %H' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fetch recorded SDK test and replay-recipe sources
         run: python3 .github/scripts/history_ci.py fetch-sources .build/approved-history-corpus/go

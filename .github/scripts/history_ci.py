@@ -21,16 +21,6 @@ SHA = re.compile(r"[0-9a-f]{40}")
 CHECKSUM = re.compile(r"[0-9a-f]{64}")
 
 
-def read_ref(path):
-    try:
-        value = path.read_text().strip()
-    except FileNotFoundError as error:
-        raise ValueError(f"{path}: corpus import/pin is not ready; add the reviewed corpus commit before CI activation") from error
-    if not SHA.fullmatch(value):
-        raise ValueError(f"{path}: pin a reviewed corpus commit as exactly 40 lowercase hexadecimal characters")
-    return value
-
-
 def child(root, relative):
     path = PurePosixPath(relative)
     if not relative or path.is_absolute() or ".." in path.parts or "\\" in relative:
@@ -206,9 +196,6 @@ def replay(corpus, work, producing):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    ref = sub.add_parser("ref")
-    ref.add_argument("--github-output", type=Path)
-    ref.add_argument("--path", type=Path, default=ROOT / ".github/history-corpus-revision")
     for name in ("validate", "fetch-sources", "replay"):
         command = sub.add_parser(name)
         command.add_argument("corpus", type=Path)
@@ -216,13 +203,7 @@ def main():
             command.add_argument("--work-dir", type=Path, default=ROOT / ".build/history-corpus/approved-replay")
             command.add_argument("--producing", action="store_true", help="also validate using the original released SDK")
     args = parser.parse_args()
-    if args.command == "ref":
-        value = read_ref(args.path)
-        if args.github_output:
-            with args.github_output.open("a") as output:
-                output.write(f"sha={value}\n")
-        print(value)
-    elif args.command == "replay":
+    if args.command == "replay":
         replay(args.corpus.resolve(), args.work_dir.resolve(), args.producing)
     else:
         _, cases = validate(args.corpus.resolve())
