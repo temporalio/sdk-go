@@ -4533,3 +4533,78 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_L
 		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
 	}
 }
+
+func (t *TaskHandlersTestSuite) TestWorkflowTask_ReplayEarlyCompletionDropsReplayedMessages() {
+	wfName := "ReplayEarlyCompletion_Workflow"
+	t.registry.RegisterWorkflowWithOptions(func(ctx Context) error {
+		return SetUpdateHandler(ctx, updateType, func(ctx Context) error {
+			return nil
+		}, UpdateHandlerOptions{})
+	}, RegisterWorkflowOptions{Name: wfName})
+
+	testEvents := []*historypb.HistoryEvent{
+		createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+			TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+		}),
+		createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{}),
+		createTestEventWorkflowTaskStarted(3),
+		createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{
+			ScheduledEventId: 2,
+			StartedEventId:   3,
+			SdkMetadata:      &sdk.WorkflowTaskCompletedMetadata{LangUsedFlags: []uint32{3}},
+		}),
+		createTestEventWorkflowExecutionUpdateAccepted(5, &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+			AcceptedRequestSequencingEventId: 2,
+			ProtocolInstanceId:               "update-a",
+			AcceptedRequest: &updatepb.Request{
+				Meta:  &updatepb.Meta{UpdateId: "update-a"},
+				Input: &updatepb.Input{Name: updateType},
+			},
+		}),
+		createTestEventTimerStarted(6, 6),
+		{
+			EventId:   7,
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateCompletedEventAttributes{
+				WorkflowExecutionUpdateCompletedEventAttributes: &historypb.WorkflowExecutionUpdateCompletedEventAttributes{
+					AcceptedEventId: 5,
+					Meta:            &updatepb.Meta{UpdateId: "update-a"},
+				},
+			},
+		},
+	}
+
+	t.Run("BlockWorkflow", func() {
+		task := createWorkflowTask(testEvents, 3, wfName)
+		params := t.getTestWorkerExecutionParams()
+		taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+		wftask := workflowTask{task: task}
+		wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+		request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+		wfctx.Unlock(err)
+
+		t.Error(err)
+		t.Nil(request)
+		t.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR, workflowTaskFailureCause(err))
+	})
+
+	t.Run("FailWorkflow", func() {
+		task := createWorkflowTask(testEvents, 3, wfName)
+		params := t.getTestWorkerExecutionParams()
+		params.WorkflowPanicPolicy = FailWorkflow
+		taskHandler := newWorkflowTaskHandler(params, nil, t.registry)
+		wftask := workflowTask{task: task}
+		wfctx := t.mustWorkflowContextImpl(&wftask, taskHandler)
+		request, err := taskHandler.ProcessWorkflowTask(&wftask, wfctx, nil)
+		wfctx.Unlock(err)
+
+		t.NoError(err)
+		t.NotNil(request)
+		resp, ok := request.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+		t.True(ok)
+		t.Empty(resp.Messages)
+		t.Require().NotEmpty(resp.Commands)
+		last := resp.Commands[len(resp.Commands)-1]
+		t.Equal(enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION, last.GetCommandType())
+	})
+}
