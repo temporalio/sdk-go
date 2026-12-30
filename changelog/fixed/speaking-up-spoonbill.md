@@ -1,0 +1,1 @@
+An activity attempt now fails right away when a `ContextPropagator` returns an error from `Extract` or an interceptor returns an error from `ActivityInboundInterceptor.Init`. The worker used to only log the error, which left the attempt open until it timed out.
