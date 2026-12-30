@@ -24,16 +24,10 @@ quick reference for coding-agent work and pull requests.
   - `go run . generate` (assumes you have [nexgen](https://github.com/temporalio/nexgen) installed)
 - If you need integration tests against an already-running server on
   `localhost:7233`, omit `-dev-server`. Otherwise prefer `-dev-server`.
-- Extend the closest existing test when a new case fits its setup and assertions.
-  Add a separate test when the behavior needs distinct setup or would make the
-  existing test harder to understand. Keep subtests runnable in isolation.
-- Synchronize on observable events. Prefer existing test helpers, channels or
-  callbacks for in-process work, workflow signals to coordinate execution, and
-  history or event polling to confirm server-visible transitions.
-- Use bounded `require.Eventually` when there is no direct notification. Identify
-  what can race and poll a condition that demonstrates the expected state.
-- Do not use fixed sleeps to guess whether work has started or finished. When
-  elapsed time is part of the behavior under test, explain why the delay is needed.
+- Before writing a new test, look for the closest existing coverage. Extend
+  that test when the new case covers the same behavior and fits its setup and
+  assertions. Add a separate test when the case needs distinct setup or would
+  blur the existing test's purpose. Keep subtests runnable in isolation.
 - Keep comments sparse. Comments should explain non-obvious reasons or
   invariants, not restate what the code already says.
 - Error messages should be actionable and specific. Include the operation,
@@ -92,6 +86,29 @@ right tool, but prefer the build tool before considering a change verified.
 Prefer tests through exported APIs when feasible, especially for public SDK
 behavior. Use internal hooks only when the behavior cannot be observed
 externally.
+
+### Test synchronization and isolation
+
+- Ask what proves the next step is safe. Before stopping a worker, wait for
+  the activity or poll to start. Before asserting on history, wait for the
+  matching event in the specific run. Use channels, callbacks, workflow
+  signals, or `waitForHistoryEvent` where applicable.
+- If there is no direct notification, use bounded `Eventually` or
+  `EventuallyWithT` to read the exact state you need. For example, wait for
+  `DescribeVersion` to succeed before using the version. Trigger the change
+  outside the retry loop.
+- Start workers explicitly after test prerequisites are in place. Use unique
+  workflow IDs in shared namespaces and isolate counters and metrics per test.
+- Avoid fixed sleeps, including `workflow.Sleep`, for synchronization. Use
+  virtual time for elapsed-time assertions where possible and explain any
+  real delay. Scope timeout changes to the test that needs them.
+- In Nexus tests, distinguish handler startup from what the caller has
+  observed. To exercise async start, hold the handler until the caller’s
+  history contains `NEXUS_OPERATION_STARTED`. If the test cancels only after
+  the caller has observed start, wait for caller state set after
+  `GetNexusOperationExecution().Get` succeeds. See the
+  [update tests](test/nexus_update_op_test.go) and
+  [cancellation tests](test/nexus_test.go).
 
 ## Go SDK review and implementation focus
 
