@@ -358,6 +358,113 @@ func TestHeartbeatStorageFailureIsReportedAndCounted(t *testing.T) {
 	require.Equal(t, int64(1), failures)
 }
 
+// contextCheckingStoreDriver fails a store only when its context is done.
+type contextCheckingStoreDriver struct {
+	unavailableStorageDriver
+	cancelledStores atomic.Int32
+}
+
+func (d *contextCheckingStoreDriver) Store(ctx converter.StorageDriverStoreContext, payloads []*commonpb.Payload) ([]converter.StorageDriverClaim, error) {
+	if err := ctx.Context.Err(); err != nil {
+		d.cancelledStores.Add(1)
+		return nil, err
+	}
+	return make([]converter.StorageDriverClaim, len(payloads)), nil
+}
+
+func (t *TaskHandlersTestSuite) TestHeartbeatStoreAfterActivityContextIsDoneKeepsActivityOutcome() {
+	for _, tc := range []struct {
+		name           string
+		serverCancels  bool
+		expectedResult any
+	}{
+		{"activity cancelled", true, &workflowservice.RespondActivityTaskCanceledRequest{}},
+		{"worker shutdown", false, &workflowservice.RespondActivityTaskCompletedRequest{}},
+	} {
+		t.Run(tc.name, func() {
+			backgroundCtx, shutdown := context.WithCancelCause(context.Background())
+			defer shutdown(nil)
+			driver := &contextCheckingStoreDriver{}
+			params, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
+				Drivers:              []converter.StorageDriver{driver},
+				PayloadSizeThreshold: 1,
+			})
+			t.Require().NoError(err)
+			metricsHandler := metrics.NewCapturingHandler()
+			// The mock rejects any RespondActivityTaskFailed call.
+			service := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t.T()))
+			service.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(&workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: tc.serverCancels}, nil)
+
+			wep := t.getTestWorkerExecutionParams()
+			wep.workflowService = service
+			wep.MetricsHandler = metricsHandler
+			wep.BackgroundContext = backgroundCtx
+			wep.BackgroundContextCancel = shutdown
+			wep.outboundPayloadVisitor = extstore.NewExternalStorageVisitor(params)
+
+			activityName := "heartbeatAfterContextDone"
+			// Not the suite's registry, where this closure's short name can shadow another test's.
+			activities := newRegistry()
+			activities.RegisterActivityWithOptions(func(ctx context.Context) error {
+				RecordActivityHeartbeat(ctx, "sent")
+				if !tc.serverCancels {
+					shutdown(ErrWorkerShutdown)
+				}
+				<-ctx.Done()
+				RecordActivityHeartbeat(ctx, "buffered")
+				// Skips the heartbeat batching, so the details are stored with a done context.
+				_ = getActivityEnv(ctx).serviceInvoker.Heartbeat(ctx, &commonpb.Payloads{
+					Payloads: []*commonpb.Payload{{Data: []byte("immediate")}},
+				}, true)
+				if tc.serverCancels {
+					return ctx.Err()
+				}
+				return nil
+			}, RegisterActivityOptions{Name: activityName})
+
+			now := time.Now()
+			client := WorkflowClient{workflowService: service}
+			res, err := newActivityTaskHandler(&client, wep, activities).Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
+				Attempt:                1,
+				TaskToken:              []byte("token"),
+				WorkflowExecution:      &commonpb.WorkflowExecution{WorkflowId: "wID", RunId: "rID"},
+				ActivityType:           &commonpb.ActivityType{Name: activityName},
+				ActivityId:             uuid.NewString(),
+				ScheduledTime:          timestamppb.New(now),
+				ScheduleToCloseTimeout: durationpb.New(time.Minute),
+				StartedTime:            timestamppb.New(now),
+				StartToCloseTimeout:    durationpb.New(time.Minute),
+				HeartbeatTimeout:       durationpb.New(time.Minute),
+				WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+				WorkflowNamespace:      "namespace",
+			})
+
+			t.NoError(err)
+			t.IsType(tc.expectedResult, res.response)
+			t.Positive(driver.cancelledStores.Load())
+			for _, counter := range metricsHandler.Counters() {
+				t.NotEqual(metrics.ActivityExecutionFailedCounter, counter.Name)
+			}
+		})
+	}
+}
+
+func TestHeartbeatStoreFailureWithDoneCallerContextDoesNotCancelActivity(t *testing.T) {
+	client := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+	invoker := newServiceInvoker([]byte("token"), "identity", client, client, metrics.NopHandler, metrics.NopHandler,
+		func(err error) { t.Errorf("activity cancelled: %v", err) }, time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{},
+		extstore.NewExternalStorageVisitor(unavailableStorageParams(t)), nil, GetDefaultFailureConverter(), 0)
+	defer invoker.Close(t.Context(), false)
+	activityCtx, _ := newActivityContext(t.Context(), nil, &activityEnvironment{serviceInvoker: invoker, logger: getLogger()})
+	heartbeatCtx, cancel := context.WithCancel(activityCtx)
+	cancel()
+
+	err := invoker.Heartbeat(heartbeatCtx, &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("details")}}}, false)
+
+	require.Equal(t, context.Canceled, err)
+}
+
 // Later pages and stale cached contexts fail the task through the task's
 // completion, which names the failure after the error it reports.
 func (t *TaskHandlersTestSuite) TestHistoryPayloadErrorsAreUnwrappedInsideTheTask() {
