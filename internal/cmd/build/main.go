@@ -114,6 +114,10 @@ func (b *builder) run() error {
 }
 
 func (b *builder) check() error {
+	if err := checkTestSleeps(os.DirFS(b.rootDir), testSleepExceptions, os.Stderr); err != nil {
+		return err
+	}
+
 	moduleDirs, err := b.checkModuleDirs()
 	if err != nil {
 		return fmt.Errorf("failed finding modules to check: %w", err)
