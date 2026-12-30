@@ -28,7 +28,7 @@ type nexusTaskPoller struct {
 	numPollerMetric        *numPollerMetric
 	storageParams          extstore.StorageParameters
 	outboundPayloadVisitor PayloadVisitor
-	backgroundContext      context.Context
+	taskResponseContext    context.Context
 	pollerGroups           *pollerGroupManager
 }
 
@@ -44,9 +44,9 @@ func newNexusTaskPoller(
 	params workerExecutionParameters,
 	pollerGroups *pollerGroupManager,
 ) *nexusTaskPoller {
-	backgroundContext := params.BackgroundContext
-	if backgroundContext == nil {
-		backgroundContext = context.Background()
+	taskResponseContext := params.taskResponseContext
+	if taskResponseContext == nil {
+		taskResponseContext = context.Background()
 	}
 	return &nexusTaskPoller{
 		basePoller: basePoller{
@@ -72,7 +72,7 @@ func newNexusTaskPoller(
 
 		storageParams:          params.storageParams,
 		outboundPayloadVisitor: params.outboundPayloadVisitor,
-		backgroundContext:      backgroundContext,
+		taskResponseContext:    taskResponseContext,
 		pollerGroups:           pollerGroups,
 	}
 }
@@ -176,8 +176,8 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	inboundPayloadVisitor := newInboundPayloadVisitor(
 		converter.WithDataConverterSerializationContext(ntp.taskHandler.dataConverter, nctx.nexusSerializationContext),
 		ntp.storageParams)
-	// Worker shutdown is left to the handler, so it doesn't turn into a failed retrieval.
-	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.backgroundContext), inboundPayloadVisitor, response, 0); visitErr != nil {
+	// Cancellation is left to the handler, so it doesn't turn into a failed retrieval.
+	if visitErr := visitProtoPayloads(context.WithoutCancel(ntp.taskResponseContext), inboundPayloadVisitor, response, 0); visitErr != nil {
 		// A task that fails before its handler runs counts as processed and failed.
 		nctx.metricsHandler.Timer(metrics.NexusTaskExecutionLatency).Record(time.Since(executionStartTime))
 		var systemPayloadErr *proxy.SystemPayloadError
@@ -202,7 +202,7 @@ func (ntp *nexusTaskPoller) ProcessTask(task any) error {
 	// Offload any large result or failure payloads to external storage before the failure count below. A storage
 	// failure replaces the task outcome, so the task counts as failed only once.
 	if err == nil {
-		storeCtx := extstore.WithStorageTarget(ntp.backgroundContext, converter.StorageDriverNexusInfo{
+		storeCtx := extstore.WithStorageTarget(ntp.taskResponseContext, converter.StorageDriverNexusInfo{
 			Endpoint:  nctx.nexusSerializationContext.Endpoint,
 			Service:   nctx.nexusSerializationContext.Service,
 			Operation: nctx.nexusSerializationContext.Operation,

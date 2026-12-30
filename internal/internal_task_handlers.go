@@ -173,7 +173,7 @@ type (
 		metricsHandler                   metrics.Handler
 		logger                           log.Logger
 		backgroundContext                context.Context
-		activityResponseContext          context.Context
+		taskResponseContext              context.Context
 		registry                         *registry
 		activityProvider                 activityProvider
 		dataConverter                    converter.DataConverter
@@ -2242,7 +2242,7 @@ func newActivityTaskHandlerWithCustomProvider(
 		logger:                           params.Logger,
 		metricsHandler:                   params.MetricsHandler,
 		backgroundContext:                params.BackgroundContext,
-		activityResponseContext:          params.activityResponseContext,
+		taskResponseContext:              params.taskResponseContext,
 		registry:                         registry,
 		activityProvider:                 activityProvider,
 		dataConverter:                    params.DataConverter,
@@ -2715,7 +2715,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	if msg, ok := response.(proto.Message); ok {
 		// Preserve caller cancellation and deadlines, but do not let activity
 		// cancellation or worker shutdown replace the activity response.
-		outboundBase := ath.activityResponseContext
+		outboundBase := ath.taskResponseContext
 		if outboundBase == nil {
 			outboundBase = context.Background()
 		}

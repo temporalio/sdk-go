@@ -3763,7 +3763,7 @@ func (t *TaskHandlersTestSuite) testActivityPostprocessContext(cancelCallerDurin
 	wep := t.getTestWorkerExecutionParams()
 	wep.BackgroundContext = ctx
 	wep.BackgroundContextCancel = cancelWorker
-	wep.activityResponseContext = callerCtx
+	wep.taskResponseContext = callerCtx
 	var visited atomic.Bool
 	// Behaves like a visitor doing I/O: it fails if its context is already canceled.
 	wep.outboundPayloadVisitor = visitorFunc(

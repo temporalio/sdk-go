@@ -183,14 +183,17 @@ type (
 		// Enable logging in replay mode
 		EnableLoggingInReplay bool
 
-		// Context to store user provided key/value pairs
+		// Parent context for running activities and local activities. Derived from
+		// WorkerOptions.BackgroundActivityContext, and also cancelled when the activity worker stops.
 		BackgroundContext context.Context
 
-		// Context cancel function to cancel user context
+		// Cancels BackgroundContext. The activity worker calls it at the end of its graceful stop.
 		BackgroundContextCancel context.CancelCauseFunc
 
-		// Caller context before worker shutdown cancellation is added.
-		activityResponseContext context.Context
+		// WorkerOptions.BackgroundActivityContext as the user provided it. Unlike BackgroundContext,
+		// worker shutdown does not cancel it. Use it for work that must still complete after a task's
+		// user code returns, such as preparing its response.
+		taskResponseContext context.Context
 
 		StickyScheduleToStartTimeout time.Duration
 
@@ -2590,7 +2593,7 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		EnableLoggingInReplay:            options.EnableLoggingInReplay,
 		BackgroundContext:                backgroundActivityContext,
 		BackgroundContextCancel:          backgroundActivityContextCancel,
-		activityResponseContext:          ctx,
+		taskResponseContext:              ctx,
 		StickyScheduleToStartTimeout:     options.StickyScheduleToStartTimeout,
 		TaskQueueActivitiesPerSecond:     options.TaskQueueActivitiesPerSecond,
 		WorkflowPanicPolicy:              options.WorkflowPanicPolicy,
