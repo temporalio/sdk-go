@@ -1,6 +1,8 @@
-import copy
+import hashlib
 import importlib.util
+import json
 from pathlib import Path
+import tempfile
 import unittest
 
 
@@ -9,96 +11,78 @@ FRESH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FRESH)
 
 
-class FreshSelectionTests(unittest.TestCase):
-    def test_selection_uses_declared_runners_and_methods(self):
-        declarations = [
-            {"runner": "TestSuite", "method": "TestZulu"},
-            {"runner": "TestStandalone", "method": "TestStandalone"},
-            {"runner": "TestSuite", "method": "TestAlpha"},
-        ]
-        self.assertEqual("^(TestStandalone|TestSuite)$/^(TestAlpha|TestStandalone|TestZulu)$",
-                         FRESH.declaration_selection(declarations))
-
-    def test_empty_selection_fails_instead_of_matching_every_test(self):
-        with self.assertRaisesRegex(ValueError, "No committed export declarations"):
-            FRESH.declaration_selection([])
-
-
-class FreshAccountingTests(unittest.TestCase):
+class FreshReplayTests(unittest.TestCase):
     def setUp(self):
-        self.definitions = ["Suite/TestProducer", "Suite/TestNoStarts", "Suite/TestSkipped"]
-        self.cases = [{"test_id": "Suite/TestProducer/nested"}]
-        self.outcomes = {name: "pass" for name in self.definitions}
-        self.outcomes["Suite/TestSkipped"] = "skip"
-        empty = dict(starts=0, schedules=0, schedule_actions=0, executions=0,
-                     without_completed_task=0, histories=0)
-        self.receipts = [
-            dict(empty, test_id="Suite/TestProducer", starts=1, executions=2,
-                 without_completed_task=1, histories=1),
-            dict(empty, test_id="Suite/TestNoStarts"),
-        ]
+        self.output = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.record = {"source_revision": "source", "sdk_version": "sdk", "duration_seconds": 1,
+                       "capture": {"returncode": 0}, "replay": {"returncode": 0}}
+        self.write_record()
 
-    def check(self):
-        return FRESH.validate_collection(self.definitions, self.cases, self.receipts, self.outcomes)
+    def write_record(self):
+        (self.output / "run.json").write_text(json.dumps(self.record))
 
-    def test_explicit_nonproducing_invocations_and_original_skips(self):
-        result = self.check()
-        self.assertEqual(result["histories"], 1)
-        self.assertEqual(result["nonproducing_invocations"], [
-            {"test_id": "Suite/TestNoStarts", "invocation_reasons": ["no-start-or-schedule-observed"]},
-        ])
-        self.assertEqual(result["original_test_skips"], ["Suite/TestSkipped"])
+    def export_case(self):
+        history = b'{"events":[{"eventType":"EVENT_TYPE_WORKFLOW_TASK_COMPLETED"}]}'
+        manifest = json.dumps({
+            "schema_version": 1, "workflow_environment": "local", "source_revision": "source",
+            "replay_factory_revision": "source", "sdk_version": "sdk",
+            "history_sha256": hashlib.sha256(history).hexdigest(),
+        }).encode()
+        case = hashlib.sha256(manifest + history).hexdigest()
+        directory = self.output / "cases" / case
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_bytes(manifest)
+        (directory / "history.json").write_bytes(history)
+        return case
+
+    def replay_outcomes(self, *cases):
+        replay = self.output / "replay"
+        replay.mkdir(exist_ok=True)
+        rows = [dict(Package=FRESH.PACKAGE, Test=f"TestHistoryCorpusReplay/{case}", Action=action)
+                for case, action in cases]
+        rows += [dict(Package=FRESH.PACKAGE, Test="TestHistoryCorpusReplay", Action="pass"),
+                 dict(Package=FRESH.PACKAGE, Action="pass")]
+        (replay / "go-test.json").write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def test_verify_accepts_complete_strict_replay_without_collection_receipts(self):
+        self.replay_outcomes((self.export_case(), "pass"))
+        self.assertEqual(FRESH.verify(self.output)["histories"], 1)
 
     def test_empty_export_fails(self):
-        self.cases.clear()
         with self.assertRaisesRegex(ValueError, "No fresh histories"):
-            self.check()
+            FRESH.verify(self.output)
 
-    def test_missing_outcome_or_receipt_fails(self):
-        for missing in ("outcome", "receipt"):
-            with self.subTest(missing=missing):
-                outcomes, receipts = copy.deepcopy(self.outcomes), copy.deepcopy(self.receipts)
-                if missing == "outcome":
-                    del outcomes["Suite/TestNoStarts"]
-                else:
-                    receipts.pop()
+    def test_capture_or_replay_command_failure_is_fatal(self):
+        self.replay_outcomes((self.export_case(), "pass"))
+        for phase in ("capture", "replay"):
+            with self.subTest(phase=phase):
+                self.record[phase]["returncode"] = 1
+                self.write_record()
+                with self.assertRaisesRegex(ValueError, "Capture or replay command failed"):
+                    FRESH.verify(self.output)
+                self.record[phase]["returncode"] = 0
+
+    def test_replay_requires_exactly_one_pass_per_export(self):
+        case = self.export_case()
+        for outcomes in ([], [(case, "skip")], [(case, "fail")], [(case, "pass"), ("extra", "pass")],
+                         [(case, "pass"), (case, "pass")]):
+            with self.subTest(outcomes=outcomes):
+                self.replay_outcomes(*outcomes)
                 with self.assertRaises(ValueError):
-                    FRESH.validate_collection(self.definitions, self.cases, receipts, outcomes)
+                    FRESH.verify(self.output)
 
-    def test_missing_export_and_incomplete_traversal_fail(self):
-        for field in ("histories", "executions"):
-            with self.subTest(field=field):
-                receipts = copy.deepcopy(self.receipts)
-                receipts[0][field] += 1
-                with self.assertRaises(ValueError):
-                    FRESH.validate_collection(self.definitions, self.cases, receipts, self.outcomes)
-
-    def test_no_completed_task_and_zero_action_schedule_are_explicit(self):
-        for overrides, reason in [
-            (dict(starts=1, executions=1, without_completed_task=1), "no-completed-workflow-task"),
-            (dict(schedules=1), "schedule-no-action-observed"),
-        ]:
-            with self.subTest(reason=reason):
-                receipts = copy.deepcopy(self.receipts)
-                receipts[1].update(overrides)
-                result = FRESH.validate_collection(self.definitions, self.cases, receipts, self.outcomes)
-                self.assertEqual(result["nonproducing_invocations"][0]["invocation_reasons"], [reason])
-
-    def test_strict_replay_requires_every_case_without_skips(self):
-        FRESH.validate_replay(["case"], {"TestHistoryCorpusReplay": "pass",
-                                        "TestHistoryCorpusReplay/case": "pass"})
-        for outcome in (None, "skip", "fail"):
-            with self.subTest(outcome=outcome):
-                results = {"TestHistoryCorpusReplay": "pass"}
-                if outcome is not None:
-                    results["TestHistoryCorpusReplay/case"] = outcome
-                with self.assertRaises(ValueError):
-                    FRESH.validate_replay(["case"], results)
+    def test_corrupt_history_fails(self):
+        case = self.export_case()
+        self.replay_outcomes((case, "pass"))
+        (self.output / "cases" / case / "history.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Fresh history checksum mismatch"):
+            FRESH.verify(self.output)
 
     def test_ci_is_fork_safe_required_and_does_not_upload_raw_data(self):
         workflow = (FRESH.ROOT / ".github/workflows/ci.yml").read_text()
         job = workflow.split("  fresh-history-replay:\n", 1)[1].split("  history-replay:\n", 1)[0]
         self.assertIn("python3 test/history-fresh.py run", job)
+        self.assertIn("go-version: stable", job)
         for forbidden in ("secrets.", "upload-artifact", "history_ci.py", "pull_request_target", "\n    if:"):
             self.assertNotIn(forbidden, job)
         aggregate = workflow.split("  required-pr-checks:\n", 1)[1]

@@ -322,6 +322,7 @@ def prepare(revision, factory):
     # Capture plumbing only; workflow/test bodies remain the producing release's originals.
     plumbing = subprocess.check_output(["git", "-C", str(ROOT), "show", f"{factory}:test/history_corpus_test.go"])
     (dest / "test/history_corpus_test.go").write_bytes(plumbing)
+    # Older factories still reference the collection receipt type removed from current capture.
     for path in ["test/history_corpus_schedule_test.go", "test/history_corpus_registry_test.go",
                  "test/history_corpus_collection_test.go",
                  "test/history_corpus_declarations_test.go", "test/history_corpus_fixtures_test.go"]:

@@ -2,10 +2,7 @@ package test_test
 
 import (
 	"context"
-	"encoding/json"
-	"os/exec"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +10,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
@@ -99,45 +97,6 @@ func TestHistoryCorpusSharedClientOptionsPreserveOriginalConfiguration(t *testin
 	require.Nil(t, observer.owner, "namespace/bootstrap setup must not acquire a test owner")
 }
 
-func TestHistoryCorpusSelectionHasNoUnselectedCrossProduct(t *testing.T) {
-	root := historyCorpusGit(t, "rev-parse", "--show-toplevel")
-	command := exec.Command("go", "run", "./internal/cmd/history-inventory", "-declarations")
-	command.Dir = root
-	output, err := command.CombinedOutput()
-	require.NoError(t, err, "%s", output)
-	var declarations []struct{ ID string }
-	require.NoError(t, json.Unmarshal(output, &declarations))
-	require.NotEmpty(t, declarations)
-	methods := map[string]bool{}
-	selectedIDs := map[string]bool{}
-	for _, declaration := range declarations {
-		parts := strings.Split(declaration.ID, "/")
-		require.True(t, len(parts) == 1 || len(parts) == 2, "unsupported declared test hierarchy: %s", declaration.ID)
-		methods[parts[len(parts)-1]] = true
-		selectedIDs[declaration.ID] = true
-	}
-	for runner, fixture := range map[string]interface{}{
-		"TestIntegrationSuite":          &IntegrationTestSuite{},
-		"TestWorkerHeartbeatSuite":      &WorkerHeartbeatTestSuite{},
-		"TestDynamicWorkflowTestSuite":  &DynamicWorkflowTestSuite{},
-		"TestAsyncBindingsTestSuite":    &AsyncBindingsTestSuite{},
-		"TestExternalStorageSuite":      &ExternalStorageTestSuite{},
-		"TestWorkflowRandomTestSuite":   &WorkflowRandomTestSuite{},
-		"TestWorkflowReadOnlyTestSuite": &WorkflowReadOnlyTestSuite{},
-		"TestWorkerTunerTestSuite":      &WorkerTunerTestSuite{},
-		"TestWorkerVersioningTestSuite": &WorkerVersioningTestSuite{},
-		"TestWorkerDeploymentTestSuite": &WorkerDeploymentTestSuite{},
-	} {
-		typ := reflect.TypeOf(fixture)
-		for i := 0; i < typ.NumMethod(); i++ {
-			name := typ.Method(i).Name
-			if methods[name] {
-				require.True(t, selectedIDs[runner+"/"+name], "combined -run expression would also execute unselected %s/%s", runner, name)
-			}
-		}
-	}
-}
-
 func TestHistoryCorpusLocalDeclarationDisabled(t *testing.T) {
 	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", "")
 	fixture := &IntegrationTestSuite{}
@@ -152,11 +111,17 @@ func TestHistoryCorpusLocalDeclarationDisabled(t *testing.T) {
 
 func TestHistoryCorpusLocalDeclarationIdentityAndRecipe(t *testing.T) {
 	t.Setenv("TEMPORAL_TEST_HISTORY_DIR", t.TempDir())
+	t.Setenv("TEMPORAL_HISTORY_SOURCE_REVISION", "original-source")
+	t.Setenv("TEMPORAL_HISTORY_FACTORY_REVISION", "original-factory")
+	t.Setenv("TEMPORAL_HISTORY_SDK_VERSION", temporal.SDKVersion)
 	fixture := &IntegrationTestSuite{}
 	fixture.SetT(t)
+	fixture.configureHistoryCorpus(&client.Options{})
+	defer fixture.stageHistoryCorpus()
 	fixture.exportHistory(historyCorpusHeartbeatFactory)
 	declaration, declared := historyCorpusDeclarationFor(t)
 	require.True(t, declared)
+	require.True(t, declaration.capturing.Load())
 	require.Same(t, t, declaration.owner)
 	require.Equal(t, historyCorpusHeartbeatFactory, declaration.recipe)
 	t.Run("nested-instance", func(child *testing.T) {

@@ -306,6 +306,7 @@ func (o *historyCorpusSuiteObserver) activate(t *testing.T) {
 	}
 	if o.active == nil {
 		o.active = newHistoryCorpusBatch(o.owner, o.currentTest, o.getClient, &o.options, declaration.recipe)
+		declaration.capturing.Store(true)
 	}
 }
 

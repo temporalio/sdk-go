@@ -217,26 +217,19 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 	}
 
 	var staged []historyCorpusCase
-	collection := historyCorpusCollection{TestID: t.Name(), SourceRevision: source, FactoryRevision: factoryRevision, SDKVersion: version}
 	stagedCompletely := false
 	// Registered before client cleanups so failures there suppress publication too.
 	t.Cleanup(func() {
 		if t.Failed() || t.Skipped() {
 			return
 		}
-		for _, c := range staged {
-			if err := historyCorpusWrite(dir, c); err != nil {
-				t.Errorf("publish history %s/%s: %v", c.manifest.WorkflowID, c.manifest.RunID, err)
-			}
-		}
 		if !stagedCompletely {
 			t.Error("history collection did not finish before client cleanup")
 			return
 		}
-		collection.Histories = len(staged)
-		if !t.Failed() {
-			if err := historyCorpusWriteCollection(dir, collection); err != nil {
-				t.Errorf("write history collection receipt for %s: %v", t.Name(), err)
+		for _, c := range staged {
+			if err := historyCorpusWrite(dir, c); err != nil {
+				t.Errorf("publish history %s/%s: %v", c.manifest.WorkflowID, c.manifest.RunID, err)
 			}
 		}
 		t.Logf("history corpus: retained %d histories for %s", len(staged), t.Name())
@@ -248,7 +241,6 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 		mu.Lock()
 		pending := append([]historyCorpusExecution(nil), starts...)
 		mu.Unlock()
-		collection.Starts = len(pending)
 		seen := map[historyCorpusExecution]bool{}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -260,7 +252,6 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 			scheduleCopies = append(scheduleCopies, copy)
 		}
 		mu.Unlock()
-		collection.Schedules = len(scheduleCopies)
 		scheduleReceipts := map[historyCorpusExecution]*historyCorpusScheduleReceipt{}
 		for _, record := range scheduleCopies {
 			executions, receipt, err := historyCorpusScheduleExecutions(ctx, record, func(ctx context.Context, request *workflowservice.ListWorkflowExecutionsRequest) (*workflowservice.ListWorkflowExecutionsResponse, error) {
@@ -271,7 +262,6 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 				return
 			}
 			t.Logf("history corpus schedule %s: reconciled %d actions across %d pages (RecentActions %d)", record.ID, receipt.VisibilityCount, receipt.Pages, receipt.RecentCount)
-			collection.ScheduleActions += receipt.VisibilityCount
 			for _, execution := range executions {
 				pending = append(pending, execution)
 				scheduleReceipts[execution] = &receipt
@@ -284,7 +274,6 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 				continue
 			}
 			seen[e] = true
-			collection.Executions++
 			h := &historypb.History{}
 			iter := getClient().GetWorkflowHistory(ctx, e.WorkflowID, e.RunID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 			for iter.HasNext() {
@@ -298,7 +287,6 @@ func newHistoryCorpusBatch(t *testing.T, currentTest func() *testing.T, getClien
 			refs, completed, closed := historyCorpusLinks(e, h)
 			pending = append(pending, refs...)
 			if !completed {
-				collection.WithoutCompletedTask++
 				t.Logf("history corpus: omit %s/%s: no completed workflow task", e.WorkflowID, e.RunID)
 				continue
 			}

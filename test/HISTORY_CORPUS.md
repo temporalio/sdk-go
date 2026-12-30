@@ -11,18 +11,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 test/history-fresh.py run \
 ```
 
 This is the same nonpublishing check that runs in `fresh-history-replay` CI.
-The output directory must not exist. The check discovers committed
-first-statement `exportHistory` declarations, uses the canonical race-enabled
-integration runner with a real local Temporal dev server, then strictly replays
-every exported history against the checkout SDK. It does not fetch the approved
-corpus or upload raw histories, payloads or logs.
+It runs the normal race-enabled integration tests with export enabled and a
+real local Temporal dev server, then strictly replays every exported history
+against the checkout SDK. In CI this serves as the cached Ubuntu stable
+integration lane. The output directory must not exist. The check does not
+fetch the approved corpus or upload raw histories, payloads or logs.
 
 Keep the output local. It contains raw cases, test logs, `run.json`,
-`summary.json`, and collection receipts. Successful selected tests must supply
-receipts that reconcile with the exported files. A test can legitimately
-produce no history, for example if no execution completed a workflow task.
-Empty aggregate export, missing or inconsistent receipts, corruption, and any
-missing, skipped or failed replay are fatal. Recheck existing output with:
+and `summary.json`. A test can legitimately produce no history, for example if
+no execution completed a workflow task. Capture failures, empty aggregate
+export, corruption, and any missing, skipped or failed replay are fatal.
+Recheck existing output with:
 
 ```sh
 python3 test/history-fresh.py verify .build/history-corpus/fresh-local
@@ -42,11 +41,10 @@ func (ts *IntegrationTestSuite) TestExample() {
 The declaration is a no-op without `TEMPORAL_TEST_HISTORY_DIR`. Use the
 standard integration fixture's default recipe or pass an explicit named recipe
 for a nonstandard fixture. An eligible standalone test passes its `testing.T`
-and an explicit recipe to `exportHistory`; standalone tests with nested
-subtests are not supported by the current selector. The recipe must reconstruct
-the original registered workflows, aliases, converters, interceptors and
-context propagators needed for replay. See the declarations and resolved recipes
-at a committed revision with:
+and an explicit recipe to `exportHistory`. The recipe must reconstruct the
+original registered workflows, aliases, converters, interceptors and context
+propagators needed for replay. The approved replay archive builder resolves
+declarations from the recorded factory revision; inspect them with:
 
 ```sh
 go run ./internal/cmd/history-inventory -declarations -revision HEAD

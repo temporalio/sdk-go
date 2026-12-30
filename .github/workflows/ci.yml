@@ -125,7 +125,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: go.mod
+          go-version: stable
           cache-dependency-path: '**/go.sum'
 
       - name: Setup Python
@@ -133,12 +133,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Validate fresh gate accounting
+      - name: Validate strict fresh replay checks
         run: python3 -m unittest discover -s test -p history_fresh_tools_test.py -v
         env:
           PYTHONDONTWRITEBYTECODE: "1"
 
-      - name: Export and strictly replay the full enrolled selection
+      - name: Run integration tests with export enabled and strictly replay all cases
         run: python3 test/history-fresh.py run --output .build/history-corpus/fresh-pr
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -253,6 +253,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-arm, windows-latest]
         go-version: ["oldstable", "stable"]
+        exclude:
+          # The fresh-history-replay job runs this lane with export enabled.
+          - os: ubuntu-latest
+            go-version: stable
         include:
           - os: macos-arm
             runsOn: macos-15

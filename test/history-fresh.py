@@ -2,7 +2,6 @@
 """Release-intended, nonpublishing fresh history gate against the checkout SDK."""
 
 import argparse
-from collections import Counter
 import hashlib
 import json
 import os
@@ -39,54 +38,6 @@ def terminal_results(directory):
     return results
 
 
-def owner(test, definitions):
-    matches = [name for name in definitions if test == name or test.startswith(name + "/")]
-    require(len(matches) == 1, f"Unexpected or ambiguous test identity: {test}")
-    return matches[0]
-
-
-def validate_collection(definitions, cases, receipts, outcomes):
-    require(definitions and len(set(definitions)) == len(definitions), "Empty or duplicate export selection")
-    require(cases, "No fresh histories exported")
-    counts = Counter(owner(case["test_id"], definitions) for case in cases)
-    batches = {}
-    for receipt in receipts:
-        name = receipt["test_id"]
-        require(name in definitions, f"Unexpected collection owner: {name}")
-        for field in ("starts", "schedules", "schedule_actions", "executions", "without_completed_task", "histories"):
-            require(type(receipt[field]) is int and receipt[field] >= 0, f"Invalid collection count: {name}/{field}")
-        require(receipt["executions"] == receipt["histories"] + receipt["without_completed_task"],
-                f"Incomplete execution accounting: {name}")
-        batches.setdefault(name, []).append(receipt)
-    nonproducers, skips = [], []
-    for name in definitions:
-        result = outcomes.get(name)
-        require(result in ("pass", "skip"), f"Missing or unsuccessful selected-test outcome: {name}")
-        rows = batches.get(name, [])
-        if result == "skip":
-            require(not rows and not counts[name], f"Skipped definition exported histories: {name}")
-            skips.append(name)
-            continue
-        require(rows, f"Passed definition has no completed collection receipt: {name}")
-        require(sum(row["histories"] for row in rows) == counts[name],
-                f"Exported-file/collection count mismatch: {name}")
-        if not counts[name]:
-            reasons = []
-            for row in rows:
-                if row["executions"]:
-                    reasons.append("no-completed-workflow-task")
-                elif row["schedules"]:
-                    require(row["schedule_actions"] == 0, f"Uncaptured schedule actions: {name}")
-                    reasons.append("schedule-no-action-observed")
-                else:
-                    require(row["starts"] == 0, f"Uncaptured workflow starts: {name}")
-                    reasons.append("no-start-or-schedule-observed")
-            nonproducers.append({"test_id": name, "invocation_reasons": reasons})
-    return {"definitions": len(definitions), "histories": len(cases),
-            "producing_definitions": len(counts), "nonproducing_invocations": nonproducers,
-            "original_test_skips": skips}
-
-
 def validate_replay(case_ids, outcomes):
     require(case_ids and len(set(case_ids)) == len(case_ids), "Empty or duplicate replay cases")
     prefix = "TestHistoryCorpusReplay/"
@@ -100,7 +51,7 @@ def verify(output):
     run = json.loads((output / "run.json").read_text())
     require(all(run.get(phase, {}).get("returncode") == 0 for phase in ("capture", "replay")),
             "Capture or replay command failed or has no completion receipt")
-    cases, ids = [], []
+    ids = []
     for path in sorted((output / "cases").rglob("manifest.json")):
         manifest_bytes = path.read_bytes()
         manifest = json.loads(manifest_bytes)
@@ -114,36 +65,22 @@ def verify(output):
                 "Fresh manifest/history bytes no longer match the replay case identity")
         require(any(event.get("eventType") == "EVENT_TYPE_WORKFLOW_TASK_COMPLETED"
                     for event in json.loads(history)["events"]), "Export lacks a completed workflow task")
-        cases.append(manifest)
         ids.append(path.parent.name)
-    receipts = [json.loads(path.read_text()) for path in (output / "cases/collection").glob("*.json")]
-    for receipt in receipts:
-        require(receipt["source_revision"] == run["source_revision"]
-                and receipt["factory_revision"] == run["source_revision"]
-                and receipt["sdk_version"] == run["sdk_version"], "Collection provenance/SDK mismatch")
-    summary = validate_collection(run["definitions"], cases, receipts, terminal_results(output / "capture"))
+    require(ids, "No fresh histories exported")
     validate_replay(ids, terminal_results(output / "replay"))
-    return dict(summary, status="passed", source_revision=run["source_revision"],
-                sdk_version=run["sdk_version"], duration_seconds=run["duration_seconds"])
+    return {"status": "passed", "histories": len(ids), "source_revision": run["source_revision"],
+            "sdk_version": run["sdk_version"], "duration_seconds": run["duration_seconds"]}
 
 
 def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
-def declaration_selection(declarations):
-    require(declarations, "No committed export declarations")
-    suites = sorted({d["runner"] for d in declarations})
-    methods = sorted({d["method"] for d in declarations})
-    return "^(" + "|".join(suites) + ")$/^(" + "|".join(methods) + ")$"
-
-
 def run_phase(output, phase, arguments, env):
     started = time.monotonic()
     with (output / f"{phase}.log").open("w") as log:
         result = subprocess.run(
-            ["go", "run", ".", "integration-test", "-module", "test", "-packages", ".",
-             "-log-dir", str(output / phase), *arguments],
+            ["go", "run", ".", "integration-test", "-log-dir", str(output / phase), *arguments],
             cwd=ROOT / "internal/cmd/build", env=env, stdout=log, stderr=subprocess.STDOUT,
         )
     return {"returncode": result.returncode, "duration_seconds": round(time.monotonic() - started, 3)}
@@ -162,24 +99,19 @@ def run(output):
     identity = json.loads(subprocess.check_output(
         ["go", "list", "-m", "-json", "go.temporal.io/sdk"], cwd=ROOT / "test", env=env, text=True))
     require(Path(identity["Dir"]).resolve() == ROOT, "Integration module is not using the checkout SDK")
-    declarations = json.loads(subprocess.check_output(
-        ["go", "run", "./internal/cmd/history-inventory", "-declarations", "-revision", "HEAD"],
-        cwd=ROOT, env=env, text=True))
-    selection = declaration_selection(declarations)
     version = re.search(r'SDKVersion\s*=\s*"([^"]+)"', (ROOT / "internal/version.go").read_text())
     require(version is not None, "Cannot identify checkout SDK version")
     record = {"source_revision": git("rev-parse", "HEAD"), "sdk_version": version.group(1),
-              "definitions": [row["id"] for row in declarations], "selection": selection,
               "sdk_module_is_checkout": True}
     try:
         record["capture"] = run_phase(
-            output, "capture", ["-dev-server", "-run", selection],
+            output, "capture", ["-dev-server"],
             dict(env, TEMPORAL_TEST_HISTORY_DIR=str(output / "cases")),
         )
         require(record["capture"]["returncode"] == 0, "Fresh capture failed; inspect local capture.log")
         require(list((output / "cases").rglob("manifest.json")), "No fresh histories exported")
         record["replay"] = run_phase(
-            output, "replay", ["-run", "^TestHistoryCorpusReplay$"],
+            output, "replay", ["-module", "test", "-packages", ".", "-run", "^TestHistoryCorpusReplay$"],
             dict(env, TEMPORAL_REPLAY_HISTORY_DIR=str(output / "cases"),
                  TEMPORAL_HISTORY_REPLAY_SDK_VERSION=record["sdk_version"]),
         )
@@ -193,7 +125,7 @@ def run(output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    fresh = commands.add_parser("run", help="Export the full committed selection and strictly replay every original")
+    fresh = commands.add_parser("run", help="Run integration tests with export enabled and strictly replay every original")
     fresh.add_argument("--output", type=Path)
     check = commands.add_parser("verify", help="Recheck exact local files and complete capture/replay outcomes")
     check.add_argument("output", type=Path)
