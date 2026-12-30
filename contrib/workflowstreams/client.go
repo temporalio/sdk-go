@@ -8,6 +8,7 @@ import (
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -211,6 +212,19 @@ func (c *Client) Subscribe(ctx context.Context, opts SubscribeOptions) iter.Seq2
 							yield(WorkflowStreamItem{}, ctx.Err())
 							return
 						}
+					}
+				}
+				var notReady *serviceerror.WorkflowNotReady
+				if errors.As(err, &notReady) {
+					// The workflow task is temporarily in a failed/retrying
+					// state; back off and retry until it recovers or the
+					// caller cancels ctx.
+					select {
+					case <-time.After(pollCooldown):
+						continue
+					case <-ctx.Done():
+						yield(WorkflowStreamItem{}, ctx.Err())
+						return
 					}
 				}
 				// The workflow may have continued-as-new or completed between
