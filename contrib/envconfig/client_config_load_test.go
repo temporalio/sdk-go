@@ -1,6 +1,9 @@
 package envconfig_test
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"testing"
@@ -206,4 +209,25 @@ func (e EnvLookupMap) Environ() []string {
 func (e EnvLookupMap) LookupEnv(key string) (string, bool) {
 	v, ok := e[key]
 	return v, ok
+}
+
+func TestCodecNamespaceHeader(t *testing.T) {
+	for namespace, expected := range map[string]string{"": "default", "my-namespace": "my-namespace"} {
+		var header string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			header = r.Header.Get("X-Namespace")
+			_, _ = io.Copy(w, r.Body)
+		}))
+		defer server.Close()
+
+		profile := envconfig.ClientConfigProfile{
+			Namespace: namespace,
+			Codec:     &envconfig.ClientConfigCodec{Endpoint: server.URL},
+		}
+		options, err := profile.ToClientOptions(envconfig.ToClientOptionsRequest{IncludeRemoteCodec: true})
+		require.NoError(t, err)
+		_, err = options.DataConverter.ToPayload("value")
+		require.NoError(t, err)
+		require.Equal(t, expected, header)
+	}
 }

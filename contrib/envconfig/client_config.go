@@ -116,8 +116,13 @@ func (c *ClientConfigProfile) ToClientOptions(options ToClientOptionsRequest) (c
 		opts.ConnectionOptions.TLS = &tls.Config{}
 	}
 	if c.Codec != nil && options.IncludeRemoteCodec {
+		// The codec needs the namespace the client will actually use.
+		namespace := c.Namespace
+		if namespace == "" {
+			namespace = client.DefaultNamespace
+		}
 		var err error
-		if opts.DataConverter, err = c.Codec.toDataConverter(c.Namespace); err != nil {
+		if opts.DataConverter, err = c.Codec.toDataConverter(namespace); err != nil {
 			return client.Options{}, fmt.Errorf("invalid codec: %w", err)
 		}
 	}
