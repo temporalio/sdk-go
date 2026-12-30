@@ -3730,35 +3730,8 @@ func (env *testWorkflowEnvironmentImpl) updateWorkflowByID(workflowID, name, id 
 		if workflowHandle.handled {
 			return serviceerror.NewNotFound(fmt.Sprintf("Workflow %v already completed", workflowID))
 		}
-		data, err := encodeArgs(env.GetDataConverter(), args)
-		if err != nil {
-			panic(err)
-		}
-
-		if env.updateMap == nil {
-			env.updateMap = make(map[string]*updateResult)
-		}
-
-		var ucWrapper = updateCallbacksWrapper{uc: uc, env: env, updateID: id}
-
-		// Check for duplicate update ID
-		if result, ok := env.updateMap[id]; ok {
-			if result.completed {
-				env.postCallback(func() {
-					ucWrapper.uc.Accept()
-					ucWrapper.uc.Complete(result.success, result.err)
-				}, false)
-			} else {
-				result.callbacks = append(result.callbacks, ucWrapper)
-			}
-			env.updateMap[id] = result
-		} else {
-			env.updateMap[id] = &updateResult{nil, nil, id, []updateCallbacksWrapper{}, false}
-			workflowHandle.env.postCallback(func() {
-				workflowHandle.env.updateHandler(name, id, data, nil, ucWrapper)
-			}, true)
-		}
-
+		// Update IDs are scoped to a workflow, so the target deduplicates them.
+		workflowHandle.env.updateWorkflow(name, id, uc, args...)
 		return nil
 	}
 
