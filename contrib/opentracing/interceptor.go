@@ -9,6 +9,7 @@ import (
 	"github.com/opentracing/opentracing-go"
 
 	"go.temporal.io/sdk/interceptor"
+	"go.temporal.io/sdk/workflow"
 )
 
 // TracerOptions are options provided to NewInterceptor or NewTracer.
@@ -169,7 +170,8 @@ type tracerSpanRef struct{ opentracing.SpanContext }
 type tracerSpan struct{ opentracing.Span }
 
 func (t *tracerSpan) Finish(opts *interceptor.TracerFinishSpanOptions) {
-	if opts.Error != nil {
+	// Continue-as-new ends a run successfully, so it is not a span error.
+	if opts.Error != nil && !workflow.IsContinueAsNewError(opts.Error) {
 		// Standard tag that can be bridged to OpenTelemetry
 		t.SetTag("error", "true")
 	}

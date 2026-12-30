@@ -272,10 +272,12 @@ type tracerSpan struct {
 }
 
 func (t *tracerSpan) Finish(opts *interceptor.TracerFinishSpanOptions) {
-	t.RecordError(opts.Error)
-
-	if opts.Error != nil && !isBenignApplicationError(opts.Error) {
-		t.SetStatus(codes.Error, opts.Error.Error())
+	// Continue-as-new ends a run successfully, so it is not a span error.
+	if opts.Error != nil && !workflow.IsContinueAsNewError(opts.Error) {
+		t.RecordError(opts.Error)
+		if !isBenignApplicationError(opts.Error) {
+			t.SetStatus(codes.Error, opts.Error.Error())
+		}
 	}
 	t.End()
 }

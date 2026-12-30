@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/sdk/contrib/opentracing"
 	"go.temporal.io/sdk/interceptor"
 	"go.temporal.io/sdk/internal/interceptortest"
+	"go.temporal.io/sdk/workflow"
 )
 
 func TestSpanPropagation(t *testing.T) {
@@ -37,4 +38,17 @@ func spanChildren(spans []*mocktracer.MockSpan, parentID int) (ret []*intercepto
 		}
 	}
 	return
+}
+
+func TestContinueAsNewIsNotSpanError(t *testing.T) {
+	mock := mocktracer.New()
+	tracer, err := opentracing.NewTracer(opentracing.TracerOptions{Tracer: mock})
+	require.NoError(t, err)
+
+	span, err := tracer.StartSpan(&interceptor.TracerStartSpanOptions{Operation: "RunWorkflow", Name: "wf"})
+	require.NoError(t, err)
+	span.Finish(&interceptor.TracerFinishSpanOptions{Error: &workflow.ContinueAsNewError{}})
+
+	require.Len(t, mock.FinishedSpans(), 1)
+	require.Nil(t, mock.FinishedSpans()[0].Tag("error"))
 }
