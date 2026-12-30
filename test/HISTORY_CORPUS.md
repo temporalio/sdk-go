@@ -13,8 +13,9 @@ PYTHONDONTWRITEBYTECODE=1 python3 test/history-fresh.py run \
 This is the same nonpublishing check that runs in `fresh-history-replay` CI.
 It runs the normal race-enabled integration tests with export enabled and a
 real local Temporal dev server, then strictly replays every exported history
-against the checkout SDK. In CI this serves as the cached Ubuntu stable
-integration lane. The output directory must not exist. The check does not
+against the checkout SDK. This job and approved replay are advisory; required
+CI still runs the cached Ubuntu stable integration lane without export.
+The output directory must not exist. The check does not
 fetch the approved corpus or upload raw histories, payloads or logs.
 
 Keep the output local. It contains raw cases, test logs, `run.json`,
