@@ -41,7 +41,11 @@ const (
 	// SDKFlagOrderedChildCancel preserves child-context creation order when
 	// propagating cancellation.
 	SDKFlagOrderedChildCancel = 9
-	SDKFlagUnknown            = math.MaxUint32
+	// SDKFlagChildWorkflowEncodingError reports memo and search attribute encoding errors to the child workflow
+	// execution future instead of ChildWorkflowExecutionAlreadyStartedError. It only has an effect when
+	// SDKFlagChildWorkflowErrorExecution is also in use.
+	SDKFlagChildWorkflowEncodingError = 10
+	SDKFlagUnknown                    = math.MaxUint32
 )
 
 type sdkReleaseLine struct {
@@ -81,6 +85,7 @@ var sdkFlagsAllowed = sdkFlagDefaults(SDKVersion, map[sdkFlag]sdkFlagPolicy{
 	SDKFlagMemoUserDCEncode:               sdkFlagEnabled{},
 	SDKFlagWorkflowNewChannelLostMessages: sdkFlagEnabled{},
 	SDKFlagOrderedChildCancel:             sdkFlagEnabled{},
+	SDKFlagChildWorkflowEncodingError:     nil,
 })
 
 func init() {

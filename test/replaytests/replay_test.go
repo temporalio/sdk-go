@@ -388,6 +388,42 @@ func (s *replayTestSuite) TestDuplciateChildWorkflow() {
 	require.NoError(s.T(), err)
 }
 
+func (s *replayTestSuite) TestChildWorkflowEncodingError() {
+	for _, tc := range []struct {
+		name            string
+		historyFile     string
+		executionErrors []string
+	}{
+		{
+			// This history has SDKFlagChildWorkflowErrorExecution but not SDKFlagChildWorkflowEncodingError.
+			name:        "child error flag only",
+			historyFile: "child-workflow-encoding-error-legacy.json",
+			executionErrors: []string{
+				"child workflow execution already started",
+				"child workflow execution already started",
+			},
+		},
+		{
+			name:        "encoding error flag",
+			historyFile: "child-workflow-encoding-error.json",
+			executionErrors: []string{
+				"encode workflow memo error: unable to encode: json: unsupported type: chan int",
+				"encode search attribute [bad] error: unable to encode: json: unsupported type: chan int",
+			},
+		},
+	} {
+		s.Run(tc.name, func() {
+			replayer := worker.NewWorkflowReplayer()
+			replayer.RegisterWorkflow(ChildWorkflowEncodingErrorWorkflow)
+			s.Require().NoError(replayer.ReplayWorkflowHistoryFromJSONFile(ilog.NewDefaultLogger(), tc.historyFile))
+
+			var executionErrors []string
+			s.Require().NoError(replayer.(*internal.WorkflowReplayer).GetWorkflowResult("ReplayId", &executionErrors))
+			s.Equal(tc.executionErrors, executionErrors)
+		})
+	}
+}
+
 func (s *replayTestSuite) TestVersionLoopWorkflow() {
 	replayer := worker.NewWorkflowReplayer()
 	replayer.RegisterWorkflow(VersionLoopWorkflow)

@@ -105,6 +105,10 @@ func TestLoadFlagOverridesFromEnv(t *testing.T) {
 	}
 }
 
+func TestChildWorkflowEncodingErrorFlagDisabled(t *testing.T) {
+	require.False(t, sdkFlagsAllowed[SDKFlagChildWorkflowEncodingError])
+}
+
 func TestSet(t *testing.T) {
 	t.Run("metadata disabled keeps flags from history", func(t *testing.T) {
 		flags := newSDKFlagSet(&metadataDisabled)

@@ -124,6 +124,134 @@ func Test_ExecuteChildWorkflowVersioningOverride(t *testing.T) {
 	}
 }
 
+// Covers https://github.com/temporalio/sdk-go/issues/2761.
+func Test_ExecuteChildWorkflowEncodingError(t *testing.T) {
+	encodingFailures := []struct {
+		name    string
+		options WorkflowOptions
+		wantErr string
+	}{
+		{
+			name:    "memo",
+			options: WorkflowOptions{Memo: map[string]any{"bad": make(chan int)}},
+			wantErr: "encode workflow memo error",
+		},
+		{
+			name:    "search attributes",
+			options: WorkflowOptions{SearchAttributes: map[string]any{"bad": make(chan int)}},
+			wantErr: "encode search attribute [bad] error",
+		},
+		{
+			name: "conflicting typed and untyped search attributes",
+			options: WorkflowOptions{
+				SearchAttributes:      map[string]any{"a": "b"},
+				TypedSearchAttributes: NewSearchAttributes(NewSearchAttributeKeyString("c").ValueSet("d")),
+			},
+			wantErr: "cannot specify both SearchAttributes and TypedSearchAttributes",
+		},
+	}
+
+	const (
+		notCalled = iota
+		alreadyStartedError
+		encodingError
+	)
+	behaviors := []struct {
+		name          string
+		replay        bool
+		historyFlags  []sdkFlag
+		newFlagOn     bool
+		wantStarted   int
+		wantRecording bool
+	}{
+		{
+			name:        "replay without flags",
+			replay:      true,
+			wantStarted: notCalled,
+		},
+		{
+			name:         "replay with only the child error flag",
+			replay:       true,
+			historyFlags: []sdkFlag{SDKFlagChildWorkflowErrorExecution},
+			wantStarted:  alreadyStartedError,
+		},
+		{
+			name:         "replay with only the child error flag after the new flag is enabled",
+			replay:       true,
+			historyFlags: []sdkFlag{SDKFlagChildWorkflowErrorExecution},
+			newFlagOn:    true,
+			wantStarted:  alreadyStartedError,
+		},
+		{
+			name:         "replay with both flags",
+			replay:       true,
+			historyFlags: []sdkFlag{SDKFlagChildWorkflowErrorExecution, SDKFlagChildWorkflowEncodingError},
+			wantStarted:  encodingError,
+		},
+		{
+			name:        "new execution with the new flag disabled",
+			wantStarted: alreadyStartedError,
+		},
+		{
+			name:          "new execution with the new flag enabled",
+			newFlagOn:     true,
+			wantStarted:   encodingError,
+			wantRecording: true,
+		},
+	}
+
+	for _, behavior := range behaviors {
+		for _, failure := range encodingFailures {
+			t.Run(behavior.name+"/"+failure.name, func(t *testing.T) {
+				orig := sdkFlagsAllowed[SDKFlagChildWorkflowEncodingError]
+				defer func() { sdkFlagsAllowed[SDKFlagChildWorkflowEncodingError] = orig }()
+				sdkFlagsAllowed[SDKFlagChildWorkflowEncodingError] = behavior.newFlagOn
+
+				helper := newCommandsHelper()
+				_, ctx := createRootTestContext()
+				env := &workflowEnvironmentImpl{
+					commandsHelper: helper,
+					workflowInfo:   GetWorkflowInfo(ctx),
+					sdkFlags:       newSDKFlagSet(&metadataEnabled),
+					dataConverter:  converter.GetDefaultDataConverter(),
+					logger:         ilog.NewNopLogger(),
+				}
+				env.isReplay.Store(behavior.replay)
+				env.sdkFlags.set(behavior.historyFlags...)
+
+				options := failure.options
+				options.WorkflowID = "child-workflow-id"
+				options.TaskQueueName = "task-queue"
+
+				var resultErr, startedErr error
+				startedCalled := false
+				env.ExecuteChildWorkflow(
+					ExecuteWorkflowParams{
+						WorkflowOptions: options,
+						WorkflowType:    &WorkflowType{Name: "child-workflow"},
+					},
+					func(_ *commonpb.Payloads, err error) { resultErr = err },
+					func(_ WorkflowExecution, err error) { startedCalled, startedErr = true, err },
+				)
+
+				require.Empty(t, helper.getCommands(false))
+				require.ErrorContains(t, resultErr, failure.wantErr)
+
+				switch behavior.wantStarted {
+				case notCalled:
+					require.False(t, startedCalled)
+				case alreadyStartedError:
+					var alreadyStarted *ChildWorkflowExecutionAlreadyStartedError
+					require.ErrorAs(t, startedErr, &alreadyStarted)
+				case encodingError:
+					require.Equal(t, resultErr, startedErr)
+				}
+				require.Equal(t, behavior.wantRecording, env.sdkFlags.newFlags[SDKFlagChildWorkflowEncodingError])
+			})
+		}
+	}
+}
+
 func TestDecodedValueWithDataConverter(t *testing.T) {
 	t.Parallel()
 	env := &workflowEnvironmentImpl{
