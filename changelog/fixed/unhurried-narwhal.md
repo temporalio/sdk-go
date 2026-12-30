@@ -1,0 +1,1 @@
+**Experimental**: The worker does not replace the response of a Nexus operation with an external storage failure when the worker shuts down. Before this change, the shutdown could cancel the storage of the response.

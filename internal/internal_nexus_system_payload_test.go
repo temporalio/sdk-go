@@ -191,9 +191,9 @@ func TestNexusPollerInvalidSystemPayload(t *testing.T) {
 				newRegistry(),
 			)
 			poller := &nexusTaskPoller{
-				basePoller:        basePoller{metricsHandler: metrics.NopHandler},
-				taskHandler:       handler,
-				backgroundContext: t.Context(),
+				basePoller:          basePoller{metricsHandler: metrics.NopHandler},
+				taskHandler:         handler,
+				taskResponseContext: t.Context(),
 			}
 			if test.visitErr != nil {
 				params, err := extstore.ExternalStorageToParams(converter.ExternalStorage{
@@ -340,9 +340,9 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 				newRegistry(),
 			)
 			poller := &nexusTaskPoller{
-				basePoller:        basePoller{metricsHandler: metrics.NopHandler},
-				taskHandler:       handler,
-				backgroundContext: t.Context(),
+				basePoller:          basePoller{metricsHandler: metrics.NopHandler},
+				taskHandler:         handler,
+				taskResponseContext: t.Context(),
 				outboundPayloadVisitor: visitorFunc(func(*proxy.VisitPayloadsContext, []*commonpb.Payload) ([]*commonpb.Payload, error) {
 					return nil, errors.New("driver unavailable")
 				}),
@@ -390,6 +390,85 @@ func TestNexusPollerOutboundStorageFailure(t *testing.T) {
 				expected[i] = conversion
 			}
 			require.Equal(t, expected, failureConverter.captured())
+		})
+	}
+}
+
+func TestNexusPollerStoresResponseDuringWorkerShutdown(t *testing.T) {
+	type contextKey struct{}
+	for _, test := range []struct {
+		name  string
+		opErr error
+	}{
+		{name: "result"},
+		{name: "failure", opErr: &nexus.HandlerError{
+			Type:  nexus.HandlerErrorTypeBadRequest,
+			Cause: NewApplicationError("operation failed", "", false, nil, "details"),
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			callerCtx := context.WithValue(t.Context(), contextKey{}, "caller")
+			backgroundCtx, shutdown := context.WithCancelCause(callerCtx)
+			defer shutdown(nil)
+
+			service := nexus.NewService("service")
+			require.NoError(t, service.Register(nexus.NewSyncOperation(
+				"operation",
+				func(context.Context, string, nexus.StartOperationOptions) (string, error) {
+					shutdown(ErrWorkerShutdown)
+					return "result", test.opErr
+				},
+			)))
+			reg := nexus.NewServiceRegistry()
+			require.NoError(t, reg.Register(service))
+			reg.Use(nexusMiddleware(nil, nil))
+			nexusHandler, err := reg.NewHandler()
+			require.NoError(t, err)
+
+			rpc := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t))
+			handler := newNexusTaskHandler(nexusHandler, "identity", "namespace", "task-queue",
+				&WorkflowClient{workflowService: rpc}, converter.GetDefaultDataConverter(),
+				GetDefaultFailureConverter(), ilog.NewNopLogger(), metrics.NopHandler, newRegistry())
+			stored := false
+			poller := newNexusTaskPoller(handler, rpc, workerExecutionParameters{
+				MetricsHandler:      metrics.NopHandler,
+				Logger:              ilog.NewNopLogger(),
+				BackgroundContext:   backgroundCtx,
+				taskResponseContext: callerCtx,
+				outboundPayloadVisitor: visitorFunc(func(ctx *proxy.VisitPayloadsContext, payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+					stored = true
+					require.Equal(t, "caller", ctx.Value(contextKey{}))
+					return payloads, ctx.Err()
+				}),
+			}, nil)
+
+			if test.opErr == nil {
+				rpc.EXPECT().RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(&workflowservice.RespondNexusTaskCompletedResponse{}, nil)
+			} else {
+				rpc.EXPECT().RespondNexusTaskFailed(gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ context.Context, req *workflowservice.RespondNexusTaskFailedRequest, _ ...grpc.CallOption) (*workflowservice.RespondNexusTaskFailedResponse, error) {
+						var handlerErr *nexus.HandlerError
+						require.ErrorAs(t, GetDefaultFailureConverter().FailureToError(req.Failure), &handlerErr)
+						require.Equal(t, nexus.HandlerErrorTypeBadRequest, handlerErr.Type)
+						return &workflowservice.RespondNexusTaskFailedResponse{}, nil
+					})
+			}
+			input, err := converter.GetDefaultDataConverter().ToPayload("input")
+			require.NoError(t, err)
+			require.NoError(t, poller.ProcessTask(&nexusTask{task: &workflowservice.PollNexusTaskQueueResponse{
+				TaskToken: []byte("token"),
+				Request: &nexuspb.Request{
+					Endpoint:      "endpoint",
+					ScheduledTime: timestamppb.Now(),
+					Capabilities:  &nexuspb.Request_Capabilities{TemporalFailureResponses: true},
+					Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{
+						Service: "service", Operation: "operation", Payload: input,
+					}},
+				},
+			}}))
+			require.ErrorIs(t, context.Cause(backgroundCtx), ErrWorkerShutdown)
+			require.True(t, stored)
 		})
 	}
 }
