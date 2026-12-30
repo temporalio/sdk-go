@@ -108,37 +108,6 @@ jobs:
         env:
           ARTIFACT_URL: ${{ steps.upload-test-logs.outputs.artifact-url }}
 
-  fresh-history-replay:
-    name: Export and strictly replay fresh Go histories
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout SDK under test
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          fetch-depth: 0
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: stable
-          cache-dependency-path: '**/go.sum'
-
-      - name: Setup Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: "3.12"
-
-      - name: Run integration tests with export enabled and strictly replay all cases
-        run: python3 test/history-fresh.py run --output .build/history-corpus/fresh-pr
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-
   history-replay:
     name: Replay approved Go history corpus
     continue-on-error: true
@@ -248,6 +217,9 @@ jobs:
         os: [ubuntu-latest, macos-arm, windows-latest]
         go-version: ["oldstable", "stable"]
         include:
+          - os: ubuntu-latest
+            go-version: stable
+            historyTarget: true
           - os: macos-arm
             runsOn: macos-15
     permissions:
@@ -271,6 +243,23 @@ jobs:
         working-directory: ./internal/cmd/build
         env:
           TEST_LOG_ARTIFACT_NAME: ${{ github.job }}-${{ matrix.os }}-${{ matrix.go-version }}
+          TEMPORAL_TEST_HISTORY_DIR: ${{ matrix.historyTarget && format('{0}/.build/history-corpus/fresh-pr/cases', github.workspace) || '' }}
+
+      - name: Set up Python for fresh replay
+        if: matrix.historyTarget
+        id: fresh-python
+        continue-on-error: true
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Strictly replay fresh Go histories
+        if: matrix.historyTarget && steps.fresh-python.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: python3 test/history-fresh.py replay .build/history-corpus/fresh-pr --capture-logs .build/test-logs
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
 
       - name: Upload full test logs
         id: upload-test-logs

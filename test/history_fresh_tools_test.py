@@ -78,18 +78,18 @@ class FreshReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Fresh history checksum mismatch"):
             FRESH.verify(self.output)
 
-    def test_ci_is_fork_safe_required_and_does_not_upload_raw_data(self):
+    def test_ci_reuses_the_required_integration_run_without_gating_on_replay(self):
         workflow = (FRESH.ROOT / ".github/workflows/ci.yml").read_text()
-        job = workflow.split("  fresh-history-replay:\n", 1)[1].split("  history-replay:\n", 1)[0]
-        self.assertIn("python3 test/history-fresh.py run", job)
-        self.assertIn("go-version: stable", job)
-        for forbidden in ("secrets.", "upload-artifact", "history_ci.py", "pull_request_target", "\n    if:"):
-            self.assertNotIn(forbidden, job)
+        job = workflow.split("  integ-test-cache:\n", 1)[1].split("\n  cloud-test:", 1)[0]
+        self.assertEqual(job.count("go run . integration-test -dev-server"), 1)
+        self.assertIn("TEMPORAL_TEST_HISTORY_DIR:", job)
+        step = job.split("      - name: Strictly replay fresh Go histories", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("continue-on-error: true", step)
+        self.assertIn("python3 test/history-fresh.py replay", step)
+        self.assertNotIn("path: .build/history-corpus", job)
         aggregate = workflow.split("  required-pr-checks:\n", 1)[1]
-        self.assertIn("- fresh-history-replay", aggregate)
-        self.assertIn("always()", aggregate)
-        self.assertIn("needs.fresh-history-replay.result", aggregate)
-        self.assertIn('test "$FRESH_HISTORY_RESULT" = success', aggregate)
+        self.assertIn("- integ-test-cache", aggregate)
+        self.assertNotIn("history-replay", aggregate)
 
 
 if __name__ == "__main__":

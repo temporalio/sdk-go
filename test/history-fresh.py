@@ -86,12 +86,7 @@ def run_phase(output, phase, arguments, env):
     return {"returncode": result.returncode, "duration_seconds": round(time.monotonic() - started, 3)}
 
 
-def run(output):
-    started = time.monotonic()
-    require(not git("status", "--porcelain", "--untracked-files=normal"),
-            "Commit checkout sources and recipes before fresh capture")
-    require(not output.exists(), "Fresh output directory already exists; choose a new directory")
-    output.mkdir(parents=True)
+def checkout_identity():
     env = dict(os.environ, GOWORK="off")
     forbidden = [name for name in env if name.startswith(("TEMPORAL_HISTORY_", "TEMPORAL_TEST_HISTORY_",
                                                          "TEMPORAL_REPLAY_HISTORY_"))]
@@ -101,21 +96,49 @@ def run(output):
     require(Path(identity["Dir"]).resolve() == ROOT, "Integration module is not using the checkout SDK")
     version = re.search(r'SDKVersion\s*=\s*"([^"]+)"', (ROOT / "internal/version.go").read_text())
     require(version is not None, "Cannot identify checkout SDK version")
-    record = {"source_revision": git("rev-parse", "HEAD"), "sdk_version": version.group(1),
-              "sdk_module_is_checkout": True}
+    return env, {"source_revision": git("rev-parse", "HEAD"), "sdk_version": version.group(1),
+                 "sdk_module_is_checkout": True}
+
+
+def replay(output, record, env):
+    require(list((output / "cases").rglob("manifest.json")), "No fresh histories exported")
+    record["replay"] = run_phase(
+        output, "replay", ["-module", "test", "-packages", ".", "-run", "^TestHistoryCorpusReplay$"],
+        dict(env, TEMPORAL_REPLAY_HISTORY_DIR=str(output / "cases"),
+             TEMPORAL_HISTORY_REPLAY_SDK_VERSION=record["sdk_version"]),
+    )
+    require(record["replay"]["returncode"] == 0, "Strict fresh replay failed; inspect local replay.log")
+
+
+def replay_existing(output, capture_logs):
+    started = time.monotonic()
+    env, record = checkout_identity()
+    terminal_results(capture_logs)
+    record["capture"] = {"returncode": 0}
+    require(output.is_dir(), "No fresh histories exported")
+    require(not (output / "run.json").exists(), "Fresh histories already have a replay receipt")
+    try:
+        replay(output, record, env)
+    finally:
+        record["duration_seconds"] = round(time.monotonic() - started, 3)
+        (output / "run.json").write_text(json.dumps(record, indent=2) + "\n")
+    return verify(output)
+
+
+def run(output):
+    started = time.monotonic()
+    require(not git("status", "--porcelain", "--untracked-files=normal"),
+            "Commit checkout sources and recipes before fresh capture")
+    require(not output.exists(), "Fresh output directory already exists; choose a new directory")
+    output.mkdir(parents=True)
+    env, record = checkout_identity()
     try:
         record["capture"] = run_phase(
             output, "capture", ["-dev-server"],
             dict(env, TEMPORAL_TEST_HISTORY_DIR=str(output / "cases")),
         )
         require(record["capture"]["returncode"] == 0, "Fresh capture failed; inspect local capture.log")
-        require(list((output / "cases").rglob("manifest.json")), "No fresh histories exported")
-        record["replay"] = run_phase(
-            output, "replay", ["-module", "test", "-packages", ".", "-run", "^TestHistoryCorpusReplay$"],
-            dict(env, TEMPORAL_REPLAY_HISTORY_DIR=str(output / "cases"),
-                 TEMPORAL_HISTORY_REPLAY_SDK_VERSION=record["sdk_version"]),
-        )
-        require(record["replay"]["returncode"] == 0, "Strict fresh replay failed; inspect local replay.log")
+        replay(output, record, env)
     finally:
         record["duration_seconds"] = round(time.monotonic() - started, 3)
         (output / "run.json").write_text(json.dumps(record, indent=2) + "\n")
@@ -127,6 +150,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     fresh = commands.add_parser("run", help="Run integration tests with export enabled and strictly replay every original")
     fresh.add_argument("--output", type=Path)
+    existing = commands.add_parser("replay", help="Replay histories exported by a successful integration test run")
+    existing.add_argument("output", type=Path)
+    existing.add_argument("--capture-logs", type=Path, required=True)
     check = commands.add_parser("verify", help="Recheck exact local files and complete capture/replay outcomes")
     check.add_argument("output", type=Path)
     args = parser.parse_args()
@@ -140,7 +166,12 @@ def main():
     output = output.resolve()
     existed = output.exists()
     try:
-        summary = run(output) if args.command == "run" else verify(output)
+        if args.command == "run":
+            summary = run(output)
+        elif args.command == "replay":
+            summary = replay_existing(output, args.capture_logs)
+        else:
+            summary = verify(output)
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         summary = {"status": "failed", "error": str(error)}
     if args.command == "run" and not existed and output.exists():
