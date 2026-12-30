@@ -4533,3 +4533,214 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_L
 		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
 	}
 }
+
+func (t *TaskHandlersTestSuite) TestReplayGetVersionUpdatesChangeVersionSearchAttribute() {
+	changeKey := NewSearchAttributeKeyKeywordList(TemporalChangeVersion)
+	customKey := NewSearchAttributeKeyKeyword("CustomKeywordField")
+	readChangeVersions := func(ctx Context) ([]string, bool, []string, bool) {
+		var untyped []string
+		untypedOK := false
+		if p := GetWorkflowInfo(ctx).SearchAttributes.GetIndexedFields()[TemporalChangeVersion]; p != nil {
+			t.Require().NoError(converter.GetDefaultDataConverter().FromPayload(p, &untyped))
+			untypedOK = true
+		}
+		typed, typedOK := GetTypedSearchAttributes(ctx).GetKeywordList(changeKey)
+		return untyped, untypedOK, typed, typedOK
+	}
+	assertChangeVersions := func(ctx Context, want ...string) {
+		untyped, untypedOK, typed, typedOK := readChangeVersions(ctx)
+		if len(want) == 0 {
+			t.False(untypedOK, "expected untyped %s to be absent", TemporalChangeVersion)
+			t.False(typedOK, "expected typed %s to be absent", TemporalChangeVersion)
+			return
+		}
+		t.True(untypedOK, "expected untyped %s to be present", TemporalChangeVersion)
+		t.Equal(want, untyped)
+		t.True(typedOK, "expected typed %s to be present", TemporalChangeVersion)
+		t.Equal(want, typed)
+	}
+	createSkippedVersionMarker := func(eventID, completedID int64, changeID string, version Version) *historypb.HistoryEvent {
+		ev := createTestEventVersionMarker(eventID, completedID, changeID, version)
+		p, err := converter.GetDefaultDataConverter().ToPayloads(false)
+		t.Require().NoError(err)
+		ev.GetMarkerRecordedEventAttributes().Details[versionSearchAttributeUpdatedName] = p
+		return ev
+	}
+	startTask := func(wfType string) []*historypb.HistoryEvent {
+		return []*historypb.HistoryEvent{
+			createTestEventWorkflowExecutionStarted(1, &historypb.WorkflowExecutionStartedEventAttributes{
+				WorkflowType: &commonpb.WorkflowType{Name: wfType},
+				TaskQueue:    &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+			createTestEventWorkflowTaskScheduled(2, &historypb.WorkflowTaskScheduledEventAttributes{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+			createTestEventWorkflowTaskStarted(3),
+			createTestEventWorkflowTaskCompleted(4, &historypb.WorkflowTaskCompletedEventAttributes{
+				ScheduledEventId: 2,
+				StartedEventId:   3,
+			}),
+		}
+	}
+
+	t.Run("single_task_immediate_read_and_custom_upsert", func() {
+		const wfName = "ReplayGetVersionImmediateRead"
+		replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{DisableDeadlockDetection: true})
+		t.Require().NoError(err)
+		replayer.RegisterWorkflowWithOptions(func(ctx Context) error {
+			assertChangeVersions(ctx)
+			v := GetVersion(ctx, "some-id-1", DefaultVersion, 0)
+			if v != 0 {
+				return fmt.Errorf("unexpected version %d", v)
+			}
+			// Must be visible immediately without yielding.
+			assertChangeVersions(ctx, "some-id-1-0")
+			if err := UpsertTypedSearchAttributes(ctx, customKey.ValueSet("v")); err != nil {
+				return err
+			}
+			return UpsertTypedSearchAttributes(ctx, customKey.ValueUnset())
+		}, RegisterWorkflowOptions{Name: wfName})
+
+		setSA, err := serializeTypedSearchAttributes(NewSearchAttributes(customKey.ValueSet("v")).untypedValue)
+		t.Require().NoError(err)
+		unsetSA, err := serializeTypedSearchAttributes(NewSearchAttributes(customKey.ValueUnset()).untypedValue)
+		t.Require().NoError(err)
+		events := append(startTask(wfName),
+			createTestEventVersionMarker(5, 4, "some-id-1", 0),
+			createTestUpsertWorkflowSearchAttributesForChangeVersion(6, 4, "some-id-1", 0),
+			&historypb.HistoryEvent{
+				EventId:   7,
+				EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+				Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{
+					UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
+						SearchAttributes:             setSA,
+						WorkflowTaskCompletedEventId: 4,
+					},
+				},
+			},
+			&historypb.HistoryEvent{
+				EventId:   8,
+				EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+				Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{
+					UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
+						SearchAttributes:             unsetSA,
+						WorkflowTaskCompletedEventId: 4,
+					},
+				},
+			},
+			createTestEventWorkflowExecutionCompleted(9, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 4,
+			}),
+		)
+		t.NoError(replayer.ReplayWorkflowHistory(nil, &historypb.History{Events: events}))
+	})
+
+	t.Run("multiple_calls_same_task_do_not_leak_future_marker", func() {
+		const wfName = "ReplayGetVersionMultipleSameTask"
+		replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{DisableDeadlockDetection: true})
+		t.Require().NoError(err)
+		replayer.RegisterWorkflowWithOptions(func(ctx Context) error {
+			assertChangeVersions(ctx)
+			t.Equal(Version(1), GetVersion(ctx, "first", DefaultVersion, 1))
+			assertChangeVersions(ctx, "first-1")
+			t.Equal(Version(2), GetVersion(ctx, "second", DefaultVersion, 2))
+			assertChangeVersions(ctx, "second-2", "first-1")
+			return nil
+		}, RegisterWorkflowOptions{Name: wfName})
+
+		bothSA, err := validateAndSerializeSearchAttributes(map[string]any{
+			TemporalChangeVersion: []string{"second-2", "first-1"},
+		})
+		t.Require().NoError(err)
+		events := append(startTask(wfName),
+			createTestEventVersionMarker(5, 4, "first", 1),
+			createTestUpsertWorkflowSearchAttributesForChangeVersion(6, 4, "first", 1),
+			createTestEventVersionMarker(7, 4, "second", 2),
+			&historypb.HistoryEvent{
+				EventId:   8,
+				EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+				Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{
+					UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
+						SearchAttributes:             bothSA,
+						WorkflowTaskCompletedEventId: 4,
+					},
+				},
+			},
+			createTestEventWorkflowExecutionCompleted(9, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 4,
+			}),
+		)
+		t.NoError(replayer.ReplayWorkflowHistory(nil, &historypb.History{Events: events}))
+	})
+
+	t.Run("skipped_search_attribute_marker_stays_absent", func() {
+		const wfName = "ReplayGetVersionSkippedSA"
+		replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{DisableDeadlockDetection: true})
+		t.Require().NoError(err)
+		replayer.RegisterWorkflowWithOptions(func(ctx Context) error {
+			assertChangeVersions(ctx)
+			t.Equal(Version(0), GetVersion(ctx, "skipped", DefaultVersion, 0))
+			assertChangeVersions(ctx)
+			return nil
+		}, RegisterWorkflowOptions{Name: wfName})
+
+		events := append(startTask(wfName),
+			createSkippedVersionMarker(5, 4, "skipped", 0),
+			createTestEventWorkflowExecutionCompleted(6, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 4,
+			}),
+		)
+		t.NoError(replayer.ReplayWorkflowHistory(nil, &historypb.History{Events: events}))
+	})
+
+	t.Run("multi_task_does_not_duplicate_and_prepends_new_version", func() {
+		const wfName = "ReplayGetVersionMultiTask"
+		replayer, err := NewWorkflowReplayer(WorkflowReplayerOptions{DisableDeadlockDetection: true})
+		t.Require().NoError(err)
+		replayer.RegisterWorkflowWithOptions(func(ctx Context) error {
+			assertChangeVersions(ctx)
+			t.Equal(Version(1), GetVersion(ctx, "first", DefaultVersion, 1))
+			assertChangeVersions(ctx, "first-1")
+			t.NoError(NewTimer(ctx, time.Minute).Get(ctx, nil))
+			t.Equal(Version(1), GetVersion(ctx, "first", DefaultVersion, 1))
+			assertChangeVersions(ctx, "first-1")
+			t.Equal(Version(2), GetVersion(ctx, "second", DefaultVersion, 2))
+			assertChangeVersions(ctx, "second-2", "first-1")
+			return nil
+		}, RegisterWorkflowOptions{Name: wfName})
+
+		bothSA, err := validateAndSerializeSearchAttributes(map[string]any{
+			TemporalChangeVersion: []string{"second-2", "first-1"},
+		})
+		t.Require().NoError(err)
+		events := append(startTask(wfName),
+			createTestEventVersionMarker(5, 4, "first", 1),
+			createTestUpsertWorkflowSearchAttributesForChangeVersion(6, 4, "first", 1),
+			createTestEventTimerStarted(7, 7),
+			createTestEventTimerFired(8, 7),
+			createTestEventWorkflowTaskScheduled(9, &historypb.WorkflowTaskScheduledEventAttributes{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: testWorkflowTaskTaskqueue},
+			}),
+			createTestEventWorkflowTaskStarted(10),
+			createTestEventWorkflowTaskCompleted(11, &historypb.WorkflowTaskCompletedEventAttributes{
+				ScheduledEventId: 9,
+				StartedEventId:   10,
+			}),
+			createTestEventVersionMarker(12, 11, "second", 2),
+			&historypb.HistoryEvent{
+				EventId:   13,
+				EventType: enumspb.EVENT_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES,
+				Attributes: &historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes{
+					UpsertWorkflowSearchAttributesEventAttributes: &historypb.UpsertWorkflowSearchAttributesEventAttributes{
+						SearchAttributes:             bothSA,
+						WorkflowTaskCompletedEventId: 11,
+					},
+				},
+			},
+			createTestEventWorkflowExecutionCompleted(14, &historypb.WorkflowExecutionCompletedEventAttributes{
+				WorkflowTaskCompletedEventId: 11,
+			}),
+		)
+		t.NoError(replayer.ReplayWorkflowHistory(nil, &historypb.History{Events: events}))
+	})
+}
