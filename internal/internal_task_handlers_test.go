@@ -3404,7 +3404,7 @@ func TestHeartBeat_NoError(t *testing.T) {
 			Times(2)
 
 		temporalInvoker := newServiceInvoker(
-			nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
+			nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, func(error) {}, heartbeatThrottleInterval,
 			make(chan struct{}), testNamespace, &atomic.Bool{}, nil, nil, nil, 0,
 		)
 		defer temporalInvoker.Close(t.Context(), false)
@@ -3439,7 +3439,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithError() {
 	mockService.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound(""))
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, func(err error) {}, 0,
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, func(err error) {}, 0,
 		make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
@@ -3462,7 +3462,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_DeadlineDoesNotCancelActivity() {
 	ctx, cancel := context.WithCancelCause(t.T().Context())
 	defer cancel(nil)
 	invoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancel,
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, cancel,
 		8*time.Second, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 	defer invoker.Close(t.T().Context(), false)
 	ctx, err := newActivityContext(ctx, nil, &activityEnvironment{serviceInvoker: invoker, logger: t.logger})
@@ -3484,7 +3484,7 @@ func (t *TaskHandlersTestSuite) TestHeartBeat_NilResponseWithNamespaceNotActiveE
 	cancelHandler := func(err error) { called = true }
 
 	temporalInvoker := newServiceInvoker(
-		nil, "Test_Temporal_Invoker", mockService, metrics.NopHandler, metrics.NopHandler, cancelHandler,
+		nil, "Test_Temporal_Invoker", mockService, mockService, metrics.NopHandler, metrics.NopHandler, cancelHandler,
 		0, make(chan struct{}), t.namespace, &atomic.Bool{}, nil, nil, nil, 0)
 
 	ctx, err := newActivityContext(context.Background(), nil, &activityEnvironment{serviceInvoker: temporalInvoker, logger: t.logger})
@@ -3639,97 +3639,48 @@ func (t *TaskHandlersTestSuite) TestActivityExecutionWorkerStop() {
 	t.NotNil(r)
 }
 
-type failingExtractPropagator struct {
-	ContextPropagator
-	err error
-}
+// The worker's own service enforces the namespace's payload error limits; a client the activity gets
+// from its invoker must send through the client's service instead, which only warns.
+func (t *TaskHandlersTestSuite) TestActivityInvokerClientUsesClientService() {
+	activityName := "activityInvokerClientUsesClientService"
+	t.registry.RegisterActivityWithOptions(
+		func(ctx context.Context) error {
+			env := getActivityEnv(ctx)
+			return env.serviceInvoker.GetClient(ClientOptions{Namespace: env.namespace}).
+				SignalWorkflow(ctx, "wID", "rID", "signal", nil)
+		},
+		RegisterActivityOptions{Name: activityName, DisableAlreadyRegisteredCheck: true},
+	)
 
-func (p failingExtractPropagator) Extract(context.Context, HeaderReader) (context.Context, error) {
-	return nil, p.err
-}
-
-type failingInitInterceptor struct {
-	WorkerInterceptorBase
-	err error
-}
-
-func (i *failingInitInterceptor) InterceptActivity(
-	_ context.Context, next ActivityInboundInterceptor,
-) ActivityInboundInterceptor {
-	return &failingInitActivityInbound{
-		ActivityInboundInterceptorBase: ActivityInboundInterceptorBase{Next: next}, err: i.err,
+	mockCtrl := gomock.NewController(t.T())
+	clientService := workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	clientService.EXPECT().GetSystemInfo(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.GetSystemInfoResponse{}, nil).AnyTimes()
+	clientService.EXPECT().SignalWorkflowExecution(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&workflowservice.SignalWorkflowExecutionResponse{}, nil)
+	client := WorkflowClient{workflowService: clientService}
+	wep := t.getTestWorkerExecutionParams()
+	wep.workflowService = workflowservicemock.NewMockWorkflowServiceClient(mockCtrl)
+	activityHandler := newActivityTaskHandler(&client, wep, t.registry)
+	now := time.Now()
+	pats := &workflowservice.PollActivityTaskQueueResponse{
+		Attempt:                1,
+		TaskToken:              []byte("token"),
+		WorkflowExecution:      &commonpb.WorkflowExecution{WorkflowId: "wID", RunId: "rID"},
+		ActivityType:           &commonpb.ActivityType{Name: activityName},
+		ActivityId:             uuid.NewString(),
+		ScheduledTime:          timestamppb.New(now),
+		ScheduleToCloseTimeout: durationpb.New(time.Second),
+		StartedTime:            timestamppb.New(now),
+		StartToCloseTimeout:    durationpb.New(time.Second),
+		WorkflowType:           &commonpb.WorkflowType{Name: "wType"},
+		WorkflowNamespace:      wep.Namespace,
 	}
-}
 
-type failingInitActivityInbound struct {
-	ActivityInboundInterceptorBase
-	err error
-}
+	res, err := activityHandler.Execute(taskqueue, pats)
 
-func (i *failingInitActivityInbound) Init(ActivityOutboundInterceptor) error { return i.err }
-
-func (t *TaskHandlersTestSuite) TestActivitySetupErrorIsReported() {
-	for _, tc := range []struct {
-		name         string
-		propagators  []ContextPropagator
-		interceptors []WorkerInterceptor
-		message      string
-		nonRetryable bool
-	}{
-		{
-			name:        "context propagator",
-			propagators: []ContextPropagator{failingExtractPropagator{err: errors.New("bad header")}},
-			message:     "failed propagating header: bad header",
-		},
-		{
-			name:         "interceptor init",
-			interceptors: []WorkerInterceptor{&failingInitInterceptor{err: errors.New("bad init")}},
-			message:      "bad init",
-		},
-		{
-			name: "non-retryable interceptor init",
-			interceptors: []WorkerInterceptor{&failingInitInterceptor{
-				err: NewApplicationError("bad config", "", true, nil),
-			}},
-			message:      "bad config",
-			nonRetryable: true,
-		},
-	} {
-		t.Run(tc.name, func() {
-			registry := newRegistryWithOptions(registryOptions{})
-			registry.interceptors = tc.interceptors
-			ran := false
-			registry.RegisterActivityWithOptions(
-				func(context.Context) error { ran = true; return nil },
-				RegisterActivityOptions{Name: "setupError"},
-			)
-			wep := t.getTestWorkerExecutionParams()
-			wep.ContextPropagators = tc.propagators
-			client := WorkflowClient{
-				workflowService: workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t.T())),
-			}
-			now := time.Now()
-			res, err := newActivityTaskHandler(&client, wep, registry).Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
-				Attempt:             1,
-				TaskToken:           []byte("token"),
-				WorkflowExecution:   &commonpb.WorkflowExecution{WorkflowId: "wID", RunId: "rID"},
-				ActivityType:        &commonpb.ActivityType{Name: "setupError"},
-				ActivityId:          uuid.NewString(),
-				ScheduledTime:       timestamppb.New(now),
-				StartedTime:         timestamppb.New(now),
-				StartToCloseTimeout: durationpb.New(time.Minute),
-				WorkflowType:        &commonpb.WorkflowType{Name: "wType"},
-				WorkflowNamespace:   "namespace",
-			})
-			t.NoError(err)
-			t.False(ran)
-			t.Require().IsType(&workflowservice.RespondActivityTaskFailedRequest{}, res.response)
-			req := res.response.(*workflowservice.RespondActivityTaskFailedRequest)
-			t.Equal([]byte("token"), req.TaskToken)
-			t.Equal(tc.message, req.Failure.GetMessage())
-			t.Equal(tc.nonRetryable, req.Failure.GetApplicationFailureInfo().GetNonRetryable())
-		})
-	}
+	t.NoError(err)
+	t.IsType(&workflowservice.RespondActivityTaskCompletedRequest{}, res.response)
 }
 
 func (t *TaskHandlersTestSuite) TestActivityInputRetrievedAfterWorkerShutdown() {
@@ -4580,5 +4531,98 @@ func (t *TaskHandlersTestSuite) TestWorkflowTask_CodecWorkflowTaskFailureError_L
 		request, err := t.processLocalActivityEncodeFailure("CodecHandleLocalActivityResult_Workflow", policy,
 			&matchDecodeFailCodec{match: "local-activity-result", decodeErr: converter.NewWorkflowTaskFailureError(cause)})
 		t.assertCodecWorkflowTaskFailure(request, err, cause, "policy %v", policy)
+	}
+}
+
+type failingExtractPropagator struct {
+	ContextPropagator
+	err error
+}
+
+func (p failingExtractPropagator) Extract(context.Context, HeaderReader) (context.Context, error) {
+	return nil, p.err
+}
+
+type failingInitInterceptor struct {
+	WorkerInterceptorBase
+	err error
+}
+
+func (i *failingInitInterceptor) InterceptActivity(
+	_ context.Context, next ActivityInboundInterceptor,
+) ActivityInboundInterceptor {
+	return &failingInitActivityInbound{
+		ActivityInboundInterceptorBase: ActivityInboundInterceptorBase{Next: next}, err: i.err,
+	}
+}
+
+type failingInitActivityInbound struct {
+	ActivityInboundInterceptorBase
+	err error
+}
+
+func (i *failingInitActivityInbound) Init(ActivityOutboundInterceptor) error { return i.err }
+
+func (t *TaskHandlersTestSuite) TestActivitySetupErrorIsReported() {
+	for _, tc := range []struct {
+		name         string
+		propagators  []ContextPropagator
+		interceptors []WorkerInterceptor
+		message      string
+		nonRetryable bool
+	}{
+		{
+			name:        "context propagator",
+			propagators: []ContextPropagator{failingExtractPropagator{err: errors.New("bad header")}},
+			message:     "failed propagating header: bad header",
+		},
+		{
+			name:         "interceptor init",
+			interceptors: []WorkerInterceptor{&failingInitInterceptor{err: errors.New("bad init")}},
+			message:      "bad init",
+		},
+		{
+			name: "non-retryable interceptor init",
+			interceptors: []WorkerInterceptor{&failingInitInterceptor{
+				err: NewApplicationError("bad config", "", true, nil),
+			}},
+			message:      "bad config",
+			nonRetryable: true,
+		},
+	} {
+		t.Run(tc.name, func() {
+			registry := newRegistryWithOptions(registryOptions{})
+			registry.interceptors = tc.interceptors
+			ran := false
+			registry.RegisterActivityWithOptions(
+				func(context.Context) error { ran = true; return nil },
+				RegisterActivityOptions{Name: "setupError"},
+			)
+			wep := t.getTestWorkerExecutionParams()
+			wep.ContextPropagators = tc.propagators
+			client := WorkflowClient{
+				workflowService: workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(t.T())),
+			}
+			now := time.Now()
+			res, err := newActivityTaskHandler(&client, wep, registry).Execute(taskqueue, &workflowservice.PollActivityTaskQueueResponse{
+				Attempt:             1,
+				TaskToken:           []byte("token"),
+				WorkflowExecution:   &commonpb.WorkflowExecution{WorkflowId: "wID", RunId: "rID"},
+				ActivityType:        &commonpb.ActivityType{Name: "setupError"},
+				ActivityId:          uuid.NewString(),
+				ScheduledTime:       timestamppb.New(now),
+				StartedTime:         timestamppb.New(now),
+				StartToCloseTimeout: durationpb.New(time.Minute),
+				WorkflowType:        &commonpb.WorkflowType{Name: "wType"},
+				WorkflowNamespace:   "namespace",
+			})
+			t.NoError(err)
+			t.False(ran)
+			t.Require().IsType(&workflowservice.RespondActivityTaskFailedRequest{}, res.response)
+			req := res.response.(*workflowservice.RespondActivityTaskFailedRequest)
+			t.Equal([]byte("token"), req.TaskToken)
+			t.Equal(tc.message, req.Failure.GetMessage())
+			t.Equal(tc.nonRetryable, req.Failure.GetApplicationFailureInfo().GetNonRetryable())
+		})
 	}
 }

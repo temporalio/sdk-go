@@ -78,6 +78,18 @@ func TestValidateUnderLimit(t *testing.T) {
 	require.NoError(t, Validate(req, workerLimits(100_000, 100_000), nil))
 }
 
+func TestValidateAtExactlyTheLimitIsNotAViolation(t *testing.T) {
+	req := &workflowservice.StartWorkflowExecutionRequest{Input: payloads(100)}
+	size := int64(proto.Size(req.GetInput()))
+	logger := ilog.NewMemoryLogger()
+
+	require.NoError(t, Validate(req, Limits{BlobWarn: size, BlobError: size}, logger))
+	require.Empty(t, logger.Lines())
+
+	v := requireViolation(t, Validate(req, Limits{BlobWarn: size - 1, BlobError: size - 1}, logger))
+	require.Equal(t, size, v.Size)
+}
+
 func TestValidateIgnoresRequestWithoutPayloadFields(t *testing.T) {
 	require.NoError(t, Validate(&workflowservice.DescribeWorkflowExecutionRequest{}, workerLimits(1, 1), nil))
 }
@@ -149,20 +161,18 @@ func TestValidateLogsWarningsWhenNoErrors(t *testing.T) {
 	lines := logger.Lines()
 	require.Len(t, lines, 2)
 	require.Contains(t, lines[0], "WARN  [TMPRL1103] Attempted to upload payloads with size that exceeded the warning limit.")
-	require.Contains(t, lines[0], "PayloadSizeLimit 10 PayloadPath input")
+	require.Contains(t, lines[0], "PayloadSizeLimit 10")
 	require.Contains(t, lines[1], "WARN  [TMPRL1103] Attempted to upload memo with size that exceeded the warning limit.")
-	require.Contains(t, lines[1], "MemoSizeLimit 10 PayloadPath memo")
+	require.Contains(t, lines[1], "MemoSizeLimit 10")
 }
 
-func TestValidateErrorsSuppressWarnings(t *testing.T) {
+func TestValidateReturnsErrorsWithoutLogging(t *testing.T) {
 	logger := ilog.NewMemoryLogger()
 	// input exceeds its error limit; memo exceeds only its warning limit.
 	req := &workflowservice.StartWorkflowExecutionRequest{Input: payloads(500), Memo: memoWith("k", 50)}
 	v := requireViolation(t, Validate(req, workerLimits(100, 1_000_000), logger))
 	require.Equal(t, "input", v.Path)
-	lines := logger.Lines()
-	require.Len(t, lines, 1)
-	require.Contains(t, lines[0], "ERROR [TMPRL1103] Attempted to upload payloads with size that exceeded the error limit.")
+	require.Empty(t, logger.Lines())
 }
 
 func TestCollectingSinkClassifiesErrorVsWarning(t *testing.T) {
@@ -305,14 +315,21 @@ func TestRecordMarkerVisitsOnlyDetails(t *testing.T) {
 
 func TestRequestsWithOnlyNotValidatedFieldsProduceNoChecks(t *testing.T) {
 	require.Empty(t, visited(&workflowservice.TerminateWorkflowExecutionRequest{Details: payloads(5000)}))
-	// Update args are enforced on delivery, through the protocol Message body on the worker's
-	// completion.
 	require.Empty(t, visited(&workflowservice.UpdateWorkflowExecutionRequest{
 		Request: &updatepb.Request{Input: &updatepb.Input{
-			Args:   payloads(5000),
 			Header: &commonpb.Header{Fields: map[string]*commonpb.Payload{"h": payload(1)}},
 		}},
 	}))
+}
+
+func TestUpdateArgsOnlyWarn(t *testing.T) {
+	sink := &CollectingSink{Limits: workerLimits(100, 100)}
+	dispatch(sink, &workflowservice.UpdateWorkflowExecutionRequest{
+		Request: &updatepb.Request{Input: &updatepb.Input{Args: payloads(5000)}},
+	})
+	require.Empty(t, sink.Errors)
+	require.Len(t, sink.Warnings, 1)
+	require.Equal(t, "request.input.args", sink.Warnings[0].Path)
 }
 
 func TestMapKeyedFieldsRenderTheKeyInThePath(t *testing.T) {

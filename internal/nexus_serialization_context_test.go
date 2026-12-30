@@ -642,6 +642,7 @@ func TestNexusBackedActivityWorkerSerializationContext(t *testing.T) {
 				})
 			ath := &activityTaskHandlerImpl{
 				client:           NewServiceClient(service, nil, ClientOptions{}),
+				service:          service,
 				namespace:        "namespace",
 				logger:           ilog.NewNopLogger(),
 				metricsHandler:   metrics.NopHandler,

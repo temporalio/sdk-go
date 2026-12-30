@@ -1,0 +1,1 @@
+**Experimental**: Payload and memo size warnings now follow the server's per-field limits. They now cover fields the server checks, such as standalone Nexus operation input, and no longer fire for fields it doesn't, such as termination details or schedule memos.
