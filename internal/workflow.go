@@ -808,8 +808,12 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 		timerCtx, cancelTimer = WithCancel(ctx)
 	}
 	timer := NewTimerWithOptions(timerCtx, options.Timeout, options.TimerOptions)
+	checkBeforeYield := !cancelTimerOnCondition && wc.env.TryUse(SDKFlagAwaitWithOptionsCheckBeforeYield)
 
 	for {
+		if checkBeforeYield && condition() {
+			break
+		}
 		doneCh := ctx.Done()
 		// TODO: Consider always returning a channel
 		if doneCh != nil {
@@ -821,7 +825,7 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 			return false, nil
 		}
 		state.yield(functionName)
-		if condition() {
+		if !checkBeforeYield && condition() {
 			break
 		}
 	}
@@ -833,7 +837,12 @@ func (wc *workflowEnvironmentInterceptor) awaitWithOptions(ctx Context, options 
 }
 
 // AwaitWithTimeout blocks the calling thread until condition() returns true
-// Returns ok equals to false if timed out and err equals to CanceledError if the ctx is canceled.
+// or blocking time exceeds the passed timeout value.
+// Returns ok=false if timed out, and err CanceledError if the ctx is canceled.
+// If condition() is already true when called, returns ok=true and err=nil
+// without waiting, even if ctx is already canceled or the timeout is zero.
+// SDK releases v1.40.0 through v1.54.x checked cancellation and the timeout
+// first; workflow tasks they completed keep that behavior on replay.
 //
 // Exposed as: [go.temporal.io/sdk/workflow.AwaitWithTimeout]
 func AwaitWithTimeout(ctx Context, timeout time.Duration, condition func() bool) (ok bool, err error) {
@@ -848,7 +857,12 @@ func (wc *workflowEnvironmentInterceptor) AwaitWithTimeout(ctx Context, timeout 
 }
 
 // AwaitWithOptions blocks the calling thread until condition() returns true
-// Returns ok equals to false if timed out and err equals to CanceledError if the ctx is canceled.
+// or blocking time exceeds the passed timeout value.
+// Returns ok=false if timed out, and err CanceledError if the ctx is canceled.
+// If condition() is already true when called, returns ok=true and err=nil
+// without waiting, even if ctx is already canceled or the timeout is zero.
+// SDK releases v1.40.0 through v1.54.x checked cancellation and the timeout
+// first; workflow tasks they completed keep that behavior on replay.
 //
 // Exposed as: [go.temporal.io/sdk/workflow.AwaitWithOptions]
 func AwaitWithOptions(ctx Context, options AwaitOptions, condition func() bool) (ok bool, err error) {

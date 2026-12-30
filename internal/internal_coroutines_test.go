@@ -261,6 +261,31 @@ func TestBufferedChannelReceiveWithTimeout(t *testing.T) {
 	assert.NoError(t, env.GetWorkflowError())
 }
 
+func TestBufferedChannelReceiveWithTimeoutAlreadyCanceled(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.impl.sdkFlags = newSDKFlagSet(&metadataDisabled)
+	env.impl.sdkFlags.set(SDKFlagAwaitWithOptionsCheckBeforeYield)
+	type result struct {
+		Value int
+		OK    bool
+		More  bool
+	}
+	env.ExecuteWorkflow(func(ctx Context) (result, error) {
+		c := NewBufferedChannel(ctx, 1)
+		c.Send(ctx, 10)
+		ctx, cancel := WithCancel(ctx)
+		cancel()
+		var got result
+		got.OK, got.More = c.ReceiveWithTimeout(ctx, time.Minute, &got.Value)
+		return got, nil
+	})
+	require.NoError(t, env.GetWorkflowError())
+	var got result
+	require.NoError(t, env.GetWorkflowResult(&got))
+	require.Equal(t, result{Value: 10, OK: true, More: true}, got)
+}
+
 func TestUnbufferedChannelReceiveWithTimeout(t *testing.T) {
 	var suite WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()

@@ -4771,6 +4771,71 @@ func (s *WorkflowTestSuiteUnitTest) Test_AwaitWithTimeoutConditionMet_WithoutFla
 	s.True(timerExists, "Timer should NOT be cancelled (still in map) when SDKFlagCancelAwaitTimerOnCondition is disabled")
 }
 
+func (s *WorkflowTestSuiteUnitTest) Test_AwaitWithTimeoutCancelTimerPreservesYield() {
+	env := s.NewTestWorkflowEnvironment()
+	env.impl.sdkFlags.set(SDKFlagCancelAwaitTimerOnCondition, SDKFlagAwaitWithOptionsCheckBeforeYield)
+
+	ready := false
+	env.SetOnTimerScheduledListener(func(string, time.Duration) {
+		ready = true
+	})
+	env.ExecuteWorkflow(func(ctx Context) (bool, error) {
+		childRan := false
+		Go(ctx, func(Context) { childRan = true })
+		ok, err := AwaitWithTimeout(ctx, time.Minute, func() bool { return ready })
+		return ok && childRan, err
+	})
+	s.NoError(env.GetWorkflowError())
+	var yielded bool
+	s.NoError(env.GetWorkflowResult(&yielded))
+	s.True(yielded)
+}
+
+func (s *WorkflowTestSuiteUnitTest) Test_AwaitWithTimeoutAlreadyTruePrecedence() {
+	tests := []struct {
+		name             string
+		timeout          time.Duration
+		cancelContext    bool
+		checkBeforeYield bool
+		wantOK           bool
+		wantCanceled     bool
+	}{
+		{name: "CheckFirstCanceled", timeout: time.Minute, cancelContext: true, checkBeforeYield: true, wantOK: true},
+		{name: "CheckFirstZeroTimeout", checkBeforeYield: true, wantOK: true},
+		{name: "YieldFirstCanceled", timeout: time.Minute, cancelContext: true, wantCanceled: true},
+		{name: "YieldFirstZeroTimeout"},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			env := s.NewTestWorkflowEnvironment()
+			env.impl.sdkFlags = newSDKFlagSet(&workflowservice.GetSystemInfoResponse_Capabilities{})
+			if tt.checkBeforeYield {
+				env.impl.sdkFlags.set(SDKFlagAwaitWithOptionsCheckBeforeYield)
+			}
+			type result struct {
+				OK       bool
+				Canceled bool
+			}
+			env.ExecuteWorkflow(func(ctx Context) (result, error) {
+				if tt.cancelContext {
+					var cancel CancelFunc
+					ctx, cancel = WithCancel(ctx)
+					cancel()
+				}
+				ok, err := AwaitWithTimeout(ctx, tt.timeout, func() bool { return true })
+				if IsCanceledError(err) {
+					return result{OK: ok, Canceled: true}, nil
+				}
+				return result{OK: ok}, err
+			})
+			s.Require().NoError(env.GetWorkflowError())
+			var got result
+			s.Require().NoError(env.GetWorkflowResult(&got))
+			s.Equal(result{OK: tt.wantOK, Canceled: tt.wantCanceled}, got)
+		})
+	}
+}
+
 func (s *WorkflowTestSuiteUnitTest) Test_NoDetachedChildWait() {
 	// One cron+abandon and one request-cancel
 	childOptionSet := []ChildWorkflowOptions{

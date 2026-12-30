@@ -79,6 +79,112 @@ func TestSDKFlagAdoptionTarget(t *testing.T) {
 	}
 }
 
+func TestParseSDKVersion(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    [3]uint64
+		ok      bool
+	}{
+		{version: "1.40.0", want: [3]uint64{1, 40, 0}, ok: true},
+		{version: "12.345.678-rc.1+build", want: [3]uint64{12, 345, 678}, ok: true},
+		{version: "1.40.1+build", want: [3]uint64{1, 40, 1}, ok: true},
+		{version: ""},
+		{version: "1.40"},
+		{version: "1.40.x"},
+		{version: "1.40.0extra"},
+		{version: "1.40.0.1"},
+		{version: "18446744073709551616.40.0"},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			major, minor, patch, ok := parseSDKVersion(tc.version)
+			require.Equal(t, tc.ok, ok)
+			if ok {
+				require.Equal(t, tc.want, [3]uint64{major, minor, patch})
+			}
+		})
+	}
+}
+
+func TestSDKFlagVersionBefore(t *testing.T) {
+	for _, tc := range []struct {
+		sdkName, version string
+		before           bool
+	}{
+		{sdkName: SDKName, version: "1.39.9", before: true},
+		{sdkName: SDKName, version: "1.40.0"},
+		{sdkName: SDKName, version: "1.40.1"},
+		{sdkName: SDKName, version: "1.46.0"},
+		{sdkName: SDKName, version: "2.0.0"},
+		{sdkName: SDKName, version: "1.40.0-rc.1"},
+		{sdkName: SDKName, version: "1.39.9-rc.1", before: true},
+		{sdkName: SDKName, version: ""},
+		{sdkName: SDKName, version: "malformed"},
+		{sdkName: "", version: "1.39.9", before: true},
+		{sdkName: "temporal-typescript", version: "1.39.9"},
+		{sdkName: "temporal-typescript", version: ""},
+	} {
+		t.Run(tc.sdkName+"/"+tc.version, func(t *testing.T) {
+			ctx := sdkFlagReplayContext{sdkName: tc.sdkName, sdkVersion: tc.version}
+			require.Equal(t, tc.before, sdkVersionBefore(1, 40, 0)(ctx))
+		})
+	}
+}
+
+func TestSDKFlagAwaitWithOptionsReplayPolicy(t *testing.T) {
+	policy := sdkFlagReplayConditions[SDKFlagAwaitWithOptionsCheckBeforeYield]
+	for _, tc := range []struct {
+		sdkName, version string
+		checkBeforeYield bool
+	}{
+		{checkBeforeYield: true},
+		{sdkName: SDKName, checkBeforeYield: true},
+		{sdkName: SDKName, version: "custom-build"},
+		{sdkName: SDKName, version: "1.39.x"},
+		{sdkName: "temporal-typescript"},
+	} {
+		t.Run(tc.sdkName+"/"+tc.version, func(t *testing.T) {
+			require.Equal(t, tc.checkBeforeYield, policy(sdkFlagReplayContext{sdkName: tc.sdkName, sdkVersion: tc.version}))
+		})
+	}
+}
+
+func TestSDKFlagAwaitWithOptionsAdoption(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	for _, version := range []string{"1.53.0", "1.54.0", "1.54.99"} {
+		defaults := sdkFlagDefaults(version, sdkFlagPolicies)
+		require.Contains(t, defaults, flag)
+		require.False(t, defaults[flag], "adoption in %s", version)
+	}
+	require.True(t, sdkFlagDefaults("1.55.0", sdkFlagPolicies)[flag])
+}
+
+func TestTryUseReplayCondition(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	flags := newSDKFlagSet(&metadataDisabled)
+	require.True(t, flags.tryUse(flag, false), "fall back to pre-1.40 behavior without SDK metadata")
+	flags.setReplayContext(SDKName, "1.39.9")
+	require.True(t, flags.tryUse(flag, false))
+	require.Empty(t, flags.currentFlags)
+	require.Empty(t, flags.gatherNewSDKFlags())
+
+	flags.setReplayContext(SDKName, "1.40.0")
+	require.False(t, flags.tryUse(flag, false), "evaluate the condition using the current task's SDK version")
+	flags.set(flag)
+	require.True(t, flags.tryUse(flag, false), "recorded flags take precedence over replay conditions")
+}
+
+func TestTryUseWithoutSDKMetadata(t *testing.T) {
+	const flag = SDKFlagAwaitWithOptionsCheckBeforeYield
+	flags := newSDKFlagSet(&metadataDisabled)
+	require.False(t, flags.tryUse(flag, true), "live execution cannot adopt the correction without SDK metadata support")
+	require.False(t, flags.tryUse(SDKFlagCancelAwaitTimerOnCondition, true))
+	require.Empty(t, flags.currentFlags)
+	require.Empty(t, flags.gatherNewSDKFlags())
+
+	coldReplay := newSDKFlagSet(&metadataDisabled)
+	require.True(t, coldReplay.tryUse(flag, false))
+}
+
 func TestLoadFlagOverridesFromEnv(t *testing.T) {
 	tests := []struct {
 		name    string
