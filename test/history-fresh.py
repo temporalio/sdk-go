@@ -4,7 +4,6 @@
 import argparse
 from collections import Counter
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -132,6 +131,13 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
 
+def declaration_selection(declarations):
+    require(declarations, "No committed export declarations")
+    suites = sorted({d["runner"] for d in declarations})
+    methods = sorted({d["method"] for d in declarations})
+    return "^(" + "|".join(suites) + ")$/^(" + "|".join(methods) + ")$"
+
+
 def run_phase(output, phase, arguments, env):
     started = time.monotonic()
     with (output / f"{phase}.log").open("w") as log:
@@ -159,11 +165,7 @@ def run(output):
     declarations = json.loads(subprocess.check_output(
         ["go", "run", "./internal/cmd/history-inventory", "-declarations", "-revision", "HEAD"],
         cwd=ROOT, env=env, text=True))
-    require(declarations, "No committed export declarations")
-    spec = importlib.util.spec_from_file_location("history_corpus", ROOT / "test/history-corpus.py")
-    corpus = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(corpus)
-    selection = corpus.declaration_selection(declarations)
+    selection = declaration_selection(declarations)
     version = re.search(r'SDKVersion\s*=\s*"([^"]+)"', (ROOT / "internal/version.go").read_text())
     require(version is not None, "Cannot identify checkout SDK version")
     record = {"source_revision": git("rev-parse", "HEAD"), "sdk_version": version.group(1),

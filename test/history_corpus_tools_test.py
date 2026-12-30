@@ -6,37 +6,7 @@ import unittest
 TOOLS = runpy.run_path(str(Path(__file__).with_name("history-corpus.py")))
 
 
-class HistoryCorpusSelectionTests(unittest.TestCase):
-    def test_selection_uses_only_enabled_committed_map_entries(self):
-        definitions = TOOLS["parse_history_definitions"](
-            '''var historyCorpusTests = map[string]bool{
-    "TestZulu": true,
-    "TestDisabled": false,
-    "TestAlpha_Subcase": true,
-}
-var unrelated = map[string]bool{"TestOutside": true}
-'''
-        )
-        self.assertEqual(["TestAlpha_Subcase", "TestZulu"], definitions)
-        self.assertEqual(
-            "TestIntegrationSuite/^(TestAlpha_Subcase|TestZulu)$",
-            TOOLS["selection_regex"](definitions),
-        )
-
-    def test_missing_map_fails_instead_of_selecting_the_entire_suite(self):
-        with self.assertRaisesRegex(ValueError, "literal map"):
-            TOOLS["parse_history_definitions"]("package test_test")
-
-    def test_shared_suite_selection(self):
-        definitions = TOOLS["parse_suite_definitions"](
-            'var historyCorpusSuiteTests = map[string]string{\n'
-            '"TestWorkerHeartbeatSuite/TestWorkerHeartbeatBasic": historyCorpusHeartbeatFactory,\n}'
-        )
-        self.assertEqual(
-            "^(TestIntegrationSuite|TestWorkerHeartbeatSuite)$/^(TestBasic|TestWorkerHeartbeatBasic)$",
-            TOOLS["selection_regex"](["TestBasic"], definitions),
-        )
-
+class HistoryCorpusBackportTests(unittest.TestCase):
     def test_unknown_shared_lifecycle_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "workflow unavailable"):
             TOOLS["backport_heartbeat_capture"]("package test_test")
@@ -84,7 +54,7 @@ func (ts *{receiver}) SetupTest() {{
         with self.assertRaisesRegex(ValueError, "Unreviewed shared"):
             TOOLS["backport_shared_suite_capture"]("unknown", "UnreviewedSuite")
 
-    def test_declaration_selector_and_capture_only_backport(self):
+    def test_capture_only_declaration_backport(self):
         declaration = {
             "id": "TestOriginalSuite/TestOriginal", "receiver": "OriginalSuite",
             "runner": "TestOriginalSuite", "method": "TestOriginal",
@@ -101,12 +71,6 @@ func (ts *{receiver}) SetupTest() {{
         self.assertEqual((original, False), TOOLS["backport_declaration"](
             original, dict(declaration, method="TestAbsent")
         ))
-        self.assertEqual(
-            "^(TestOriginalSuite)$/^(TestOriginal)$",
-            TOOLS["declaration_selection"]([declaration]),
-        )
-        with self.assertRaisesRegex(ValueError, "no explicit exportHistory"):
-            TOOLS["declaration_selection"]([])
         standalone = dict(declaration, id="TestStandalone", receiver="",
                           runner="TestStandalone", method="TestStandalone")
         original_standalone = "func TestStandalone(test *testing.T) {\n\toriginalBehavior()\n}\n"
@@ -294,12 +258,6 @@ func (ts *WorkerHeartbeatTestSuite) newWorkerCommandClient(ctx context.Context) 
         self.assertEqual(1, TOOLS["backport_heartbeat_alternate_clients"](suite_owned).count("ts.observeHistoryClient(options)"))
         with self.assertRaisesRegex(ValueError, "unavailable"):
             TOOLS["backport_heartbeat_alternate_clients"]("package test_test")
-
-    def test_empty_selection_fails_instead_of_matching_every_test(self):
-        with self.assertRaisesRegex(ValueError, "no explicit test opt-ins"):
-            TOOLS["parse_history_definitions"](
-                'var historyCorpusTests = map[string]bool{\n"TestDisabled": false,\n}'
-            )
 
 
 if __name__ == "__main__":

@@ -9,6 +9,21 @@ FRESH = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FRESH)
 
 
+class FreshSelectionTests(unittest.TestCase):
+    def test_selection_uses_declared_runners_and_methods(self):
+        declarations = [
+            {"runner": "TestSuite", "method": "TestZulu"},
+            {"runner": "TestStandalone", "method": "TestStandalone"},
+            {"runner": "TestSuite", "method": "TestAlpha"},
+        ]
+        self.assertEqual("^(TestStandalone|TestSuite)$/^(TestAlpha|TestStandalone|TestZulu)$",
+                         FRESH.declaration_selection(declarations))
+
+    def test_empty_selection_fails_instead_of_matching_every_test(self):
+        with self.assertRaisesRegex(ValueError, "No committed export declarations"):
+            FRESH.declaration_selection([])
+
+
 class FreshAccountingTests(unittest.TestCase):
     def setUp(self):
         self.definitions = ["Suite/TestProducer", "Suite/TestNoStarts", "Suite/TestSkipped"]
