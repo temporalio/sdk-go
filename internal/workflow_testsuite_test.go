@@ -311,6 +311,76 @@ func TestWorkflowIDUpdateWorkflowByID(t *testing.T) {
 	require.Equal(t, "input", str)
 }
 
+func TestUpdateWorkflowByIDWithoutUpdateID(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	var results []any
+	env.RegisterDelayedCallback(func() {
+		for _, input := range []string{"first", "second"} {
+			err := env.UpdateWorkflowByID("my-workflow-id", "update", "", &TestUpdateCallback{
+				OnReject:   func(err error) { require.Fail(t, "update should not be rejected", err) },
+				OnAccept:   func() {},
+				OnComplete: func(result any, _ error) { results = append(results, result) },
+			}, input)
+			require.NoError(t, err)
+		}
+	}, time.Second)
+
+	env.SetStartWorkflowOptions(StartWorkflowOptions{ID: "my-workflow-id"})
+	env.ExecuteWorkflow(func(ctx Context) error {
+		var handled int
+		err := SetUpdateHandler(ctx, "update", func(ctx Context, input string) (string, error) {
+			handled++
+			return input, nil
+		}, UpdateHandlerOptions{})
+		if err != nil {
+			return err
+		}
+		return Await(ctx, func() bool { return handled == 2 })
+	})
+	require.NoError(t, env.GetWorkflowError())
+	require.Equal(t, []any{"first", "second"}, results)
+}
+
+func TestUpdateWorkflowByIDSameUpdateIDOnDifferentWorkflows(t *testing.T) {
+	var suite WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	results := map[string]any{}
+	env.RegisterDelayedCallback(func() {
+		for _, workflowID := range []string{"child-a", "child-b"} {
+			err := env.UpdateWorkflowByID(workflowID, "update", "same-update-id", &TestUpdateCallback{
+				OnReject:   func(err error) { require.Fail(t, "update should not be rejected", err) },
+				OnAccept:   func() {},
+				OnComplete: func(result any, _ error) { results[workflowID] = result },
+			})
+			require.NoError(t, err)
+		}
+	}, time.Second)
+
+	child := func(ctx Context) error {
+		var handled bool
+		err := SetUpdateHandler(ctx, "update", func(ctx Context) (string, error) {
+			handled = true
+			return GetWorkflowInfo(ctx).WorkflowExecution.ID, nil
+		}, UpdateHandlerOptions{})
+		if err != nil {
+			return err
+		}
+		return Await(ctx, func() bool { return handled })
+	}
+	env.RegisterWorkflowWithOptions(child, RegisterWorkflowOptions{Name: "child"})
+	env.ExecuteWorkflow(func(ctx Context) error {
+		a := ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{WorkflowID: "child-a"}), child)
+		b := ExecuteChildWorkflow(WithChildWorkflowOptions(ctx, ChildWorkflowOptions{WorkflowID: "child-b"}), child)
+		if err := a.Get(ctx, nil); err != nil {
+			return err
+		}
+		return b.Get(ctx, nil)
+	})
+	require.NoError(t, env.GetWorkflowError())
+	require.Equal(t, map[string]any{"child-a": "child-a", "child-b": "child-b"}, results)
+}
+
 func TestChildWorkflowUpdate(t *testing.T) {
 	var suite WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
