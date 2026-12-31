@@ -279,6 +279,8 @@ type (
 		activityEnvOnly             bool
 		executeActivitiesInWorkflow bool
 
+		// True once workflowDef.Execute has been called, only accessed from the main loop.
+		workflowDefExecuted       bool
 		workflowFunctionExecuting bool
 		bufferedUpdateRequests    map[string][]func()
 
@@ -550,7 +552,13 @@ func (env *testWorkflowEnvironmentImpl) newTestWorkflowEnvironmentForChild(
 				startedHandler(workflowHandler.env.workflowInfo.WorkflowExecution, nil)
 				return nil, nil
 			}
-			return nil, alreadyStartedErr
+			//lint:ignore SA1019 child workflows have no conflict policy, so this is their only way to replace a running workflow
+			if params.WorkflowIDReusePolicy != enumspb.WORKFLOW_ID_REUSE_POLICY_TERMINATE_IF_RUNNING ||
+				!env.canTerminateRunningChild(workflowHandler.env) {
+				return nil, alreadyStartedErr
+			}
+			// Marks workflowHandler as handled; its entry in runningWorkflows is replaced below.
+			workflowHandler.env.terminateReplacedChild()
 		}
 		if params.WorkflowIDReusePolicy == enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE {
 			return nil, alreadyStartedErr
@@ -563,6 +571,36 @@ func (env *testWorkflowEnvironmentImpl) newTestWorkflowEnvironmentForChild(
 	env.runningWorkflows[params.WorkflowID] = &testWorkflowHandle{env: childEnv, callback: callback, params: params}
 
 	return childEnv, nil
+}
+
+// canTerminateRunningChild reports whether a child started by env with TERMINATE_IF_RUNNING may replace the
+// running workflow that currently holds the requested workflow ID.
+func (env *testWorkflowEnvironmentImpl) canTerminateRunningChild(running *testWorkflowEnvironmentImpl) bool {
+	// For child workflows, the SDK itself rejects a second child with the same ID from the same parent, so the
+	// server never sees the reuse policy. See https://github.com/temporalio/sdk-go/issues/1536. Workflows started by
+	// Nexus operations of the same caller also share a parentEnv and keep the existing already started error.
+	if running.parentEnv == env {
+		return false
+	}
+	// Terminating env itself or one of its ancestors could complete env while its code is running. Compare IDs, as
+	// handleParentClosePolicy does, because an ancestor may have continued as new since it started its child.
+	for ancestor := env; ancestor != nil; ancestor = ancestor.parentEnv {
+		if ancestor.workflowInfo.WorkflowExecution.ID == running.workflowInfo.WorkflowExecution.ID {
+			return false
+		}
+	}
+	return true
+}
+
+// terminateReplacedChild terminates a child whose workflow ID is taken over by a new child.
+func (env *testWorkflowEnvironmentImpl) terminateReplacedChild() {
+	if !env.workflowFunctionExecuting && env.startedHandler != nil {
+		// The server reports a child as started before its first workflow task, so its parent must not miss that.
+		env.parentEnv.postCallback(func() {
+			env.startedHandler(env.workflowInfo.WorkflowExecution, nil)
+		}, true)
+	}
+	env.Complete(nil, newTerminatedError())
 }
 
 func (env *testWorkflowEnvironmentImpl) setWorkerOptions(options WorkerOptions) {
@@ -812,6 +850,12 @@ func (env *testWorkflowEnvironmentImpl) executeWorkflowInternal(delayStart time.
 	// In case of child workflow, this executeWorkflowInternal() is run in separate goroutinue, so use postCallback
 	// to make sure workflowDef.Execute() is run in main loop.
 	env.postCallback(func() {
+		if env.isWorkflowCompleted {
+			// Terminated before it could start. Balance ExecuteChildWorkflow's increment.
+			env.runningCount--
+			return
+		}
+		env.workflowDefExecuted = true
 		env.workflowDef.Execute(env, env.header, input)
 		// kick off first workflow task to start the workflow
 		if delayStart == 0 {
@@ -820,6 +864,9 @@ func (env *testWorkflowEnvironmentImpl) executeWorkflowInternal(delayStart time.
 			// we need to delayStart start workflow, decrease runningCount so mockClock could auto forward
 			env.runningCount--
 			env.registerDelayedCallback(func() {
+				if env.isWorkflowCompleted {
+					return
+				}
 				env.runningCount++
 				env.startWorkflowTask()
 			}, delayStart)
@@ -1306,7 +1353,9 @@ func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err 
 		env.logger.Debug("Workflow already completed.")
 		return
 	}
-	env.workflowDef.Close()
+	if env.workflowDefExecuted {
+		env.workflowDef.Close()
+	}
 
 	dc := env.GetDataConverter()
 	env.isWorkflowCompleted = true
@@ -1347,8 +1396,11 @@ func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err 
 			// It is possible that child workflow could complete after cancellation. In that case, childWorkflowHandle
 			// would have already been removed from the runningWorkflows map by RequestCancelWorkflow().
 			childWorkflowHandle.handled = true
+			// Termination ends the whole execution chain, including cron schedules. Check err because a custom failure
+			// converter may have changed the type of env.testError.
+			_, terminated := err.(*TerminatedError)
 			// check if a retry is needed
-			if childWorkflowHandle.rerunAsChild() {
+			if !terminated && childWorkflowHandle.rerunAsChild() {
 				// rerun requested, so we don't want to post the error to parent workflow, return here.
 				return
 			}
@@ -2349,6 +2401,11 @@ func (w *workflowExecutorWrapper) Execute(ctx Context, input *commonpb.Payloads)
 		// the returned mockRet by calling executeMock() later in the main thread after it is send over via mockReadyChannel.
 		mockRet := m.getWorkflowMockReturn(ctxCopy, input)
 		env.postCallback(func() {
+			if env.isWorkflowCompleted {
+				// The workflow will not resume to reduce runningCount below.
+				env.runningCount--
+				return
+			}
 			mockReadyChannel.SendAsync(mockRet)
 		}, true /* true to trigger the dispatcher for this workflow so it resume from mockReadyChannel block*/)
 	}()
