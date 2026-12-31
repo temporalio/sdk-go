@@ -117,6 +117,12 @@ func TestBenignErrorSpanStatus(t *testing.T) {
 			expectStatus: codes.Unset,
 		},
 		{
+			name:         "continue as new should not set error status",
+			err:          &workflow.ContinueAsNewError{},
+			expectError:  false,
+			expectStatus: codes.Unset,
+		},
+		{
 			name:         "regular application error should set error status",
 			err:          temporal.NewApplicationError("regular error", "TestType"),
 			expectError:  true,
@@ -149,6 +155,9 @@ func TestBenignErrorSpanStatus(t *testing.T) {
 
 			recordedSpan := spans[0]
 			assert.Equal(t, tt.expectStatus, recordedSpan.Status().Code)
+			if workflow.IsContinueAsNewError(tt.err) {
+				assert.Empty(t, recordedSpan.Events())
+			}
 
 			if tt.expectError {
 				assert.NotEmpty(t, recordedSpan.Status().Description)
