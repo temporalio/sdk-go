@@ -1998,16 +1998,8 @@ func (ts *IntegrationTestSuite) TestCancelChildWorkflowAndParentWorkflow() {
 		ts.workflows.ChildWorkflowAndParentCancel)
 	ts.NoError(err)
 
-	const childReadyTimeout = 5 * time.Second
-	queryCtx, cancelQuery := context.WithTimeout(ctx, childReadyTimeout)
-	defer cancelQuery()
-	var childWorkflowID string
-	ts.EventuallyWithT(func(t *assert.CollectT) {
-		v, err := ts.client.QueryWorkflow(queryCtx, run.GetID(), run.GetRunID(), "child-and-parent-cancel-child-workflow-id")
-		if assert.NoError(t, err) && assert.NoError(t, v.Get(&childWorkflowID)) {
-			assert.NotEmpty(t, childWorkflowID)
-		}
-	}, childReadyTimeout, 200*time.Millisecond)
+	childWorkflowID := wfid + "_child"
+	ts.waitForHistoryEvent(run.GetID(), run.GetRunID(), enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED, 10*time.Second)
 
 	err = ts.client.CancelWorkflow(ctx, childWorkflowID, "")
 	ts.NoError(err)

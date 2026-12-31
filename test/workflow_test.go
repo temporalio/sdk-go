@@ -1038,25 +1038,16 @@ func (w *Workflows) childWorkflowWaitOnContextCancel(ctx workflow.Context) error
 }
 
 func (w *Workflows) ChildWorkflowAndParentCancel(ctx workflow.Context) error {
-	var childWorkflowID string
-	err := workflow.SetQueryHandler(ctx, "child-and-parent-cancel-child-workflow-id", func(input []byte) (string, error) {
-		return childWorkflowID, nil
+	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		WorkflowID: workflow.GetInfo(ctx).WorkflowExecution.ID + "_child",
 	})
-	if err != nil {
+	childWorkflowFuture := workflow.ExecuteChildWorkflow(childCtx, w.childWorkflowWaitOnContextCancel)
+	if err := childWorkflowFuture.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
 		return err
 	}
-
-	childWorkflowFuture := workflow.ExecuteChildWorkflow(ctx, w.childWorkflowWaitOnContextCancel)
-
-	var childWorkflowExecution workflow.Execution
-	err = childWorkflowFuture.GetChildWorkflowExecution().Get(ctx, &childWorkflowExecution)
-	if err != nil {
-		return err
-	}
-	childWorkflowID = childWorkflowExecution.ID
 
 	// Wait for the workflow to be cancelled
-	ctx.Done().Receive(ctx, &err)
+	ctx.Done().Receive(ctx, nil)
 	return nil
 }
 
