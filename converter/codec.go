@@ -14,6 +14,8 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	commonconverter "go.temporal.io/sdk/internal/common/converter"
 	"go.temporal.io/sdk/internal/common/workflowcontext"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -529,7 +531,32 @@ func (pc *remotePayloadCodec) encodeOrDecode(endpoint string, payloads []*common
 	}
 
 	message, _ := io.ReadAll(response.Body)
+	if code, ok := httpClientErrorToGRPCCode(response.StatusCode); ok {
+		return payloads, status.Errorf(code, "%s: %s", http.StatusText(response.StatusCode), message)
+	}
 	return payloads, fmt.Errorf("%s: %s", http.StatusText(response.StatusCode), message)
+}
+
+func httpClientErrorToGRPCCode(statusCode int) (codes.Code, bool) {
+	if statusCode < 400 || statusCode >= 500 {
+		return codes.Unknown, false
+	}
+	switch statusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return codes.Unknown, false
+	case http.StatusUnauthorized:
+		return codes.Unauthenticated, true
+	case http.StatusForbidden:
+		return codes.PermissionDenied, true
+	case http.StatusNotFound:
+		return codes.NotFound, true
+	case http.StatusConflict:
+		return codes.AlreadyExists, true
+	case http.StatusPreconditionFailed:
+		return codes.FailedPrecondition, true
+	default:
+		return codes.InvalidArgument, true
+	}
 }
 
 // Fields Endpoint, ModifyRequest, Client of RemotePayloadCodecOptions are also

@@ -167,7 +167,11 @@ func NewRetryOptionsInterceptor(excludeInternal *atomic.Bool) grpc.UnaryClientIn
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return status.FromContextError(ctx.Err()).Err()
+				ctxStatus := status.FromContextError(ctx.Err())
+				if err != nil {
+					return status.Errorf(ctxStatus.Code(), "%s (last error: %v)", ctxStatus.Message(), err)
+				}
+				return ctxStatus.Err()
 			case <-timer.C:
 			}
 		}
