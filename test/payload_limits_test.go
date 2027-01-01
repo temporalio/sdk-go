@@ -6,17 +6,20 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
 	ilog "go.temporal.io/sdk/internal/log"
 	"go.temporal.io/sdk/temporal"
@@ -24,6 +27,7 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 )
 
 type PayloadLimitsTestSuite struct {
@@ -67,6 +71,7 @@ func (ts *PayloadLimitsTestSuite) SetupSuite() {
 			"--http-port", httpPort,
 			"--dynamic-config-value", fmt.Sprintf("limit.blobSize.error=%d", payloadSizeErrorLimit),
 			"--dynamic-config-value", fmt.Sprintf("limit.blobSize.warn=%d", payloadSizeWarningLimit),
+			"--dynamic-config-value", "history.enableWorkflowTaskCompletionPagination=true",
 		},
 	})
 	ts.NoError(err)
@@ -164,6 +169,143 @@ func (ts *PayloadLimitsTestSuite) assertLogContains(logger *ilog.MemoryLogger, m
 	ts.True(slices.ContainsFunc(logger.Lines(), func(line string) bool {
 		return strings.Contains(line, message)
 	}))
+}
+
+// paddingCodec makes every payload larger by a fixed amount.
+type paddingCodec struct{ padding int }
+
+func (c paddingCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	result := make([]*commonpb.Payload, len(payloads))
+	for i, p := range payloads {
+		result[i] = proto.Clone(p).(*commonpb.Payload)
+		result[i].Data = append(result[i].Data, make([]byte, c.padding)...)
+	}
+	return result, nil
+}
+
+func (c paddingCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	result := make([]*commonpb.Payload, len(payloads))
+	for i, p := range payloads {
+		result[i] = proto.Clone(p).(*commonpb.Payload)
+		result[i].Data = result[i].Data[:len(result[i].Data)-c.padding]
+	}
+	return result, nil
+}
+
+// withCodecInterceptors encodes failures and payloads in gRPC interceptors instead of in the data converter.
+func (ts *PayloadLimitsTestSuite) withCodecInterceptors(opts *client.Options, codec converter.PayloadCodec) {
+	failures, err := converter.NewFailureGRPCClientInterceptor(converter.NewFailureGRPCClientInterceptorOptions{
+		EncodeCommonAttributes: true,
+	})
+	ts.NoError(err)
+	payloads, err := converter.NewPayloadCodecGRPCClientInterceptor(converter.PayloadCodecGRPCClientInterceptorOptions{
+		Codecs: []converter.PayloadCodec{codec},
+	})
+	ts.NoError(err)
+	opts.ConnectionOptions.DialOptions = append(
+		opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(failures, payloads))
+}
+
+func (ts *PayloadLimitsTestSuite) TestValuesCompressedByInterceptorUnderErrorLimit() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	wftFailedCh := make(chan enumspb.WorkflowTaskFailedCause, 10)
+	ts.ResetClientAndWorker(func(opts *client.Options) {
+		ts.withCodecInterceptors(opts, converter.NewZlibCodec(converter.ZlibCodecOptions{AlwaysEncode: true}))
+		addWFTFailedCapture(opts, wftFailedCh)
+	}, nil)
+
+	large := strings.Repeat("x", 5*payloadSizeErrorLimit)
+	ts.worker.RegisterActivityWithOptions(
+		func(ctx context.Context, input string) (string, error) { return input, nil },
+		activity.RegisterOptions{Name: "echo"},
+	)
+	ts.worker.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+		if err := workflow.SetQueryHandler(ctx, "large", func() (string, error) { return large, nil }); err != nil {
+			return "", err
+		}
+		ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: 5 * time.Second})
+		var result string
+		err := workflow.ExecuteActivity(ctx, "echo", large).Get(ctx, &result)
+		return result, err
+	}, workflow.RegisterOptions{Name: "compressed-values"})
+	ts.worker.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
+		return temporal.NewApplicationError(large, "large-failure")
+	}, workflow.RegisterOptions{Name: "compressed-failure"})
+
+	run, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(ts.T().Name()), "compressed-values")
+	ts.NoError(err)
+	var result string
+	ts.NoError(run.Get(ctx, &result))
+	ts.Equal(large, result)
+
+	answer, err := ts.client.QueryWorkflow(ctx, run.GetID(), run.GetRunID(), "large")
+	ts.NoError(err)
+	ts.NoError(answer.Get(&result))
+	ts.Equal(large, result)
+
+	run, err = ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(ts.T().Name()+"-failure"), "compressed-failure")
+	ts.NoError(err)
+	var appErr *temporal.ApplicationError
+	ts.ErrorAs(run.Get(ctx, nil), &appErr)
+	ts.Equal("large-failure", appErr.Type())
+	ts.Equal(large, appErr.Message())
+
+	ts.Empty(wftFailedCh)
+}
+
+func (ts *PayloadLimitsTestSuite) TestValueExpandedByInterceptorOverErrorLimit() {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	wftFailedCh := make(chan enumspb.WorkflowTaskFailedCause, 10)
+	ts.ResetClientAndWorker(func(opts *client.Options) {
+		ts.withCodecInterceptors(opts, paddingCodec{padding: 6 * 1024})
+		addWFTFailedCapture(opts, wftFailedCh)
+	}, nil)
+	ts.worker.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+		return strings.Repeat("x", 6*1024), nil
+	}, workflow.RegisterOptions{Name: "expanded-result"})
+
+	run, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(ts.T().Name()), "expanded-result")
+	ts.NoError(err)
+
+	ts.assertPayloadLimitWFTFailed(ctx, wftFailedCh)
+	ts.NoError(ts.client.CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
+}
+
+func (ts *PayloadLimitsTestSuite) TestPaginatedCompletionWithLaterPageOverErrorLimit() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	wftFailedCh := make(chan enumspb.WorkflowTaskFailedCause, 10)
+	var intermediatePages atomic.Int32
+	ts.ResetClientAndWorker(func(opts *client.Options) {
+		addWFTFailedCapture(opts, wftFailedCh)
+		opts.ConnectionOptions.DialOptions = append(opts.ConnectionOptions.DialOptions, grpc.WithChainUnaryInterceptor(
+			func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+				if r, ok := req.(*workflowservice.RespondWorkflowTaskCompletedRequest); ok && r.GetIntermediatePage() {
+					intermediatePages.Add(1)
+				}
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}))
+	}, nil)
+	ts.worker.RegisterWorkflowWithOptions(func(ctx workflow.Context) (string, error) {
+		// Fill more than one page with values that are each under the limit.
+		small := strings.Repeat("x", 9*1024)
+		for range 450 {
+			workflow.SideEffect(ctx, func(workflow.Context) any { return small })
+		}
+		return strings.Repeat("x", 2*payloadSizeErrorLimit), nil
+	}, workflow.RegisterOptions{Name: "paginated-completion"})
+
+	run, err := ts.client.ExecuteWorkflow(ctx, ts.startWorkflowOptions(ts.T().Name()), "paginated-completion")
+	ts.NoError(err)
+
+	ts.assertPayloadLimitWFTFailed(ctx, wftFailedCh)
+	ts.NoError(ts.client.CancelWorkflow(ctx, run.GetID(), run.GetRunID()))
+	ts.Positive(intermediatePages.Load())
 }
 
 func (ts *PayloadLimitsTestSuite) TestPayloadSizeErrorWorkflowResult() {

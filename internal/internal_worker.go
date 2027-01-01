@@ -282,8 +282,6 @@ type (
 		// limits on everything the worker sends, which a client's calls never do.
 		workflowService workflowservice.WorkflowServiceClient
 
-		payloadErrorLimits *atomic.Pointer[payloadlimits.Limits]
-
 		setErrorLimits func(*payloadlimits.Limits)
 	}
 
@@ -2626,7 +2624,6 @@ func NewAggregatedWorker(client *WorkflowClient, taskQueue string, options Worke
 		outboundPayloadVisitor:           newOutboundStorageVisitor(client.dataConverter, workerStorageParams),
 		storageParams:                    workerStorageParams,
 		workflowService:                  workerService,
-		payloadErrorLimits:               payloadErrorLimits,
 		setErrorLimits: func(limits *payloadlimits.Limits) {
 			if !options.DisablePayloadErrorLimit {
 				payloadErrorLimits.Store(limits)

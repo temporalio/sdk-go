@@ -1151,6 +1151,8 @@ type (
 		// grpc.WithChainUnaryInterceptor can be added as an option here. To add a single outer interceptor, a
 		// grpc.WithUnaryInterceptor option can be added since grpc.WithUnaryInterceptor is prepended to chains set with
 		// grpc.WithChainUnaryInterceptor.
+		//
+		// Payload size limits are checked after all of these interceptors, against the request that is sent.
 		DialOptions []grpc.DialOption
 
 		// Hidden for use by client overloads.

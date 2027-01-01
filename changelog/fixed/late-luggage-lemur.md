@@ -1,0 +1,1 @@
+**Experimental**: Payload size limits are now checked after the gRPC interceptors in `ConnectionOptions.DialOptions`. Previously, a value that a payload codec interceptor compresses to fit was rejected, and one that it makes too large was sent.

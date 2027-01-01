@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/internal/common/retry"
+	"go.temporal.io/sdk/internal/payloadlimits"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/codes"
@@ -137,6 +138,9 @@ func dial(params dialParameters) (*grpc.ClientConn, error) {
 
 	// Append any user-supplied options
 	opts = append(opts, params.UserConnectionOptions.DialOptions...)
+
+	// User-supplied interceptors can change the size of a request, so this goes after them.
+	opts = append(opts, grpc.WithChainUnaryInterceptor(payloadlimits.Interceptor))
 
 	return grpc.NewClient(params.HostPort, opts...)
 }
