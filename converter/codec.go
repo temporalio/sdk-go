@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -359,11 +360,11 @@ func (e *CodecDataConverter) WithSerializationContext(ctx SerializationContext) 
 		parent = p.WithSerializationContext(ctx)
 	}
 	codecs := make([]PayloadCodec, len(e.codecs))
-	changed := parent != e.parent
+	changed := !comparableValuesEqual(parent, e.parent)
 	for i, c := range e.codecs {
 		if cc, ok := c.(PayloadCodecWithSerializationContext); ok {
 			codecs[i] = cc.WithSerializationContext(ctx)
-			changed = changed || codecs[i] != c
+			changed = changed || !comparableValuesEqual(codecs[i], c)
 		} else {
 			codecs[i] = c
 		}
@@ -372,6 +373,11 @@ func (e *CodecDataConverter) WithSerializationContext(ctx SerializationContext) 
 		return e
 	}
 	return &CodecDataConverter{parent, codecs}
+}
+
+func comparableValuesEqual(a, b any) bool {
+	return (a == nil || reflect.ValueOf(a).Comparable()) &&
+		(b == nil || reflect.ValueOf(b).Comparable()) && a == b
 }
 
 const remotePayloadCodecEncodePath = "/encode"
