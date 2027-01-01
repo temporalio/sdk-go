@@ -162,6 +162,9 @@ func TestCodecDataConverter_NeitherImplements(t *testing.T) {
 	wrapped := WithDataConverterSerializationContext(cdc, ctx)
 
 	require.Same(cdc, wrapped)
+
+	contextual := NewCodecDataConverter(parentDC, &signingCodec{})
+	require.Same(contextual, WithDataConverterSerializationContext(contextual, nil))
 }
 
 func TestCodecDataConverter_SigningMismatchFailsDecode_WorkflowContext(t *testing.T) {
@@ -278,6 +281,8 @@ func TestWithSerializationContext_NilReturnPanics(t *testing.T) {
 	require.PanicsWithValue(t, "DataConverterWithSerializationContext.WithSerializationContext must not return nil", func() {
 		WithDataConverterSerializationContext(dc, ctx)
 	})
+	wrapped := NewCodecDataConverter(dc).(*CodecDataConverter).WithSerializationContext(ctx).(*CodecDataConverter)
+	require.Nil(t, wrapped.parent)
 }
 
 // nilReturningFC implements FailureConverterWithSerializationContext but returns nil.
@@ -312,4 +317,39 @@ func TestWithSerializationContextHelper_Wraps(t *testing.T) {
 	captured := dc.getCapturedContexts()
 	require.Len(t, captured, 1)
 	require.Equal(t, ctx, captured[0])
+}
+
+type nonComparableContextDC struct {
+	DataConverter
+	values any
+}
+
+func (dc nonComparableContextDC) WithSerializationContext(SerializationContext) DataConverter {
+	return dc
+}
+
+func TestCodecDataConverter_NonComparableContextValues(t *testing.T) {
+	ctx := WorkflowSerializationContext{WorkflowID: "wf-chain"}
+	t.Run("codec chain", func(t *testing.T) {
+		chain := NewCodecDataConverter(GetDefaultDataConverter(), &signingCodec{}, NewZlibCodec(ZlibCodecOptions{AlwaysEncode: true})).(PayloadCodecProvider).Codec()
+		dc := NewCodecDataConverter(GetDefaultDataConverter(), chain)
+		bound := WithDataConverterSerializationContext(dc, ctx)
+		payload, err := bound.ToPayload("hello")
+		require.NoError(t, err)
+		require.Equal(t, "wf-chain", string(payload.Metadata["ctx-signature"]))
+		var value string
+		require.NoError(t, bound.FromPayload(payload, &value))
+		require.Equal(t, "hello", value)
+		other := WithDataConverterSerializationContext(dc, WorkflowSerializationContext{WorkflowID: "other"})
+		require.Error(t, other.FromPayload(payload, &value))
+		require.NoError(t, bound.FromPayload(payload, &value))
+	})
+	t.Run("parent", func(t *testing.T) {
+		parent := nonComparableContextDC{DataConverter: GetDefaultDataConverter(), values: []int{1}}
+		dc := NewCodecDataConverter(parent, &signingCodec{})
+		bound := WithDataConverterSerializationContext(dc, ctx)
+		payload, err := bound.ToPayload("hello")
+		require.NoError(t, err)
+		require.Equal(t, "wf-chain", string(payload.Metadata["ctx-signature"]))
+	})
 }
