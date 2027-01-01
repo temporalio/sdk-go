@@ -296,12 +296,11 @@ func (dc *transferAwareDataConverter) ToPayloads(values ...any) (*commonpb.Paylo
 }
 
 func (dc *transferAwareDataConverter) encodeAsTransferTypeOrReturn(value any) (any, bool, error) {
-	v := reflect.ValueOf(value)
-	if v.Kind() == reflect.Pointer && v.IsNil() {
-		return value, false, nil
-	}
 	convertible, ok := value.(ValueWithTransferTypeConverter)
 	if !ok {
+		return value, false, nil
+	}
+	if v := reflect.ValueOf(value); v.Kind() == reflect.Pointer && v.IsNil() {
 		return value, false, nil
 	}
 	tc, err := dc.transferTypeConverter(convertible)

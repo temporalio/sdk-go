@@ -36,7 +36,7 @@ func (c *NilPayloadConverter) FromPayload(_ *commonpb.Payload, valuePtr any) err
 		return fmt.Errorf("type: %T: %w", valuePtr, ErrUnableToSetValue)
 	}
 
-	originalValue.Set(reflect.Zero(originalValue.Type()))
+	originalValue.SetZero()
 	return nil
 }
 

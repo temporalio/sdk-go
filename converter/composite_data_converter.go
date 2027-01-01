@@ -7,10 +7,15 @@ import (
 )
 
 type (
+	converterEntry struct {
+		encoding  string
+		converter PayloadConverter
+	}
+
 	// CompositeDataConverter applies PayloadConverters in specified order.
 	CompositeDataConverter struct {
 		payloadConverters map[string]PayloadConverter
-		orderedEncodings  []string
+		orderedConverters []converterEntry
 	}
 )
 
@@ -21,12 +26,18 @@ type (
 func NewCompositeDataConverter(payloadConverters ...PayloadConverter) DataConverter {
 	dc := &CompositeDataConverter{
 		payloadConverters: make(map[string]PayloadConverter, len(payloadConverters)),
-		orderedEncodings:  make([]string, len(payloadConverters)),
+		orderedConverters: make([]converterEntry, len(payloadConverters)),
 	}
 
-	for i, payloadConverter := range payloadConverters {
+	for _, payloadConverter := range payloadConverters {
 		dc.payloadConverters[payloadConverter.Encoding()] = payloadConverter
-		dc.orderedEncodings[i] = payloadConverter.Encoding()
+	}
+	for i, payloadConverter := range payloadConverters {
+		enc := payloadConverter.Encoding()
+		dc.orderedConverters[i] = converterEntry{
+			encoding:  enc,
+			converter: dc.payloadConverters[enc],
+		}
 	}
 
 	return dc
@@ -87,9 +98,8 @@ func (dc *CompositeDataConverter) ToPayload(value any) (*commonpb.Payload, error
 		return rawValue.Payload(), nil
 	}
 
-	for _, enc := range dc.orderedEncodings {
-		payloadConverter := dc.payloadConverters[enc]
-		payload, err := payloadConverter.ToPayload(value)
+	for i := range dc.orderedConverters {
+		payload, err := dc.orderedConverters[i].converter.ToPayload(value)
 		if err != nil {
 			return nil, err
 		}
@@ -113,14 +123,9 @@ func (dc *CompositeDataConverter) FromPayload(payload *commonpb.Payload, valuePt
 		return nil
 	}
 
-	enc, err := encoding(payload)
+	payloadConverter, err := dc.payloadConverter(payload)
 	if err != nil {
 		return err
-	}
-
-	payloadConverter, ok := dc.payloadConverters[enc]
-	if !ok {
-		return fmt.Errorf("encoding %s: %w", enc, ErrEncodingIsNotSupported)
 	}
 
 	return payloadConverter.FromPayload(payload, valuePtr)
@@ -132,14 +137,9 @@ func (dc *CompositeDataConverter) ToString(payload *commonpb.Payload) string {
 		return ""
 	}
 
-	enc, err := encoding(payload)
+	payloadConverter, err := dc.payloadConverter(payload)
 	if err != nil {
 		return err.Error()
-	}
-
-	payloadConverter, ok := dc.payloadConverters[enc]
-	if !ok {
-		return fmt.Errorf("encoding %s: %w", enc, ErrEncodingIsNotSupported).Error()
 	}
 
 	return payloadConverter.ToString(payload)
@@ -151,23 +151,43 @@ func (dc *CompositeDataConverter) ToStrings(payloads *commonpb.Payloads) []strin
 		return nil
 	}
 
-	var result []string
-	for _, payload := range payloads.GetPayloads() {
-		result = append(result, dc.ToString(payload))
+	ps := payloads.GetPayloads()
+	if len(ps) == 0 {
+		return nil
+	}
+
+	result := make([]string, len(ps))
+	for i, payload := range ps {
+		result[i] = dc.ToString(payload)
 	}
 
 	return result
 }
 
-func encoding(payload *commonpb.Payload) (string, error) {
+func (dc *CompositeDataConverter) payloadConverter(payload *commonpb.Payload) (PayloadConverter, error) {
 	metadata := payload.GetMetadata()
 	if metadata == nil {
-		return "", ErrMetadataIsNotSet
+		return nil, ErrMetadataIsNotSet
 	}
 
-	if e, ok := metadata[MetadataEncoding]; ok {
-		return string(e), nil
+	e, ok := metadata[MetadataEncoding]
+	if !ok {
+		return nil, ErrEncodingIsNotSet
 	}
 
-	return "", ErrEncodingIsNotSet
+	if len(dc.orderedConverters) <= 8 {
+		for i := range dc.orderedConverters {
+			if string(e) == dc.orderedConverters[i].encoding {
+				return dc.orderedConverters[i].converter, nil
+			}
+		}
+		return nil, fmt.Errorf("encoding %s: %w", e, ErrEncodingIsNotSupported)
+	}
+
+	payloadConverter, ok := dc.payloadConverters[string(e)]
+	if !ok {
+		return nil, fmt.Errorf("encoding %s: %w", e, ErrEncodingIsNotSupported)
+	}
+
+	return payloadConverter, nil
 }

@@ -11,7 +11,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/temporalproto"
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 )
 
 // ProtoJSONPayloadConverter converts proto objects to/from JSON.
@@ -101,32 +100,24 @@ func (c *ProtoJSONPayloadConverter) ToPayload(value any) (*commonpb.Payload, err
 	// Case 4 implements gogoproto.Message.
 	// It is important to check for proto.Message first because cases 2 and 3 also implement gogoproto.Message.
 
-	if isInterfaceNil(value) {
+	valueProto, valueGogoProto, isNil := asProtoMessage(value, true)
+	if isNil {
 		return newPayload(jsonNil, c), nil
 	}
-
-	builtPointer := false
-	for {
-		if valueProto, ok := value.(proto.Message); ok {
-			byteSlice, err := c.protoMarshalOptions.Marshal(valueProto)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
-			}
-			return newProtoPayload(byteSlice, c, string(valueProto.ProtoReflect().Descriptor().FullName())), nil
+	if valueProto != nil {
+		byteSlice, err := c.protoMarshalOptions.Marshal(valueProto)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
 		}
-		if valueGogoProto, ok := value.(gogoproto.Message); ok {
-			var buf bytes.Buffer
-			err := c.gogoMarshaler.Marshal(&buf, valueGogoProto)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
-			}
-			return newProtoPayload(buf.Bytes(), c, gogoproto.MessageName(valueGogoProto)), nil
+		return newProtoPayload(byteSlice, c, string(valueProto.ProtoReflect().Descriptor().FullName())), nil
+	}
+	if valueGogoProto != nil {
+		var buf bytes.Buffer
+		err := c.gogoMarshaler.Marshal(&buf, valueGogoProto)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnableToEncode, err)
 		}
-		if builtPointer {
-			break
-		}
-		value = pointerTo(value).Interface()
-		builtPointer = true
+		return newProtoPayload(buf.Bytes(), c, gogoproto.MessageName(valueGogoProto)), nil
 	}
 
 	return nil, nil
@@ -134,64 +125,34 @@ func (c *ProtoJSONPayloadConverter) ToPayload(value any) (*commonpb.Payload, err
 
 // FromPayload converts single proto value from payload.
 func (c *ProtoJSONPayloadConverter) FromPayload(payload *commonpb.Payload, valuePtr any) error {
-	originalValue := reflect.ValueOf(valuePtr)
-	if originalValue.Kind() != reflect.Pointer {
-		return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
-	}
-
-	originalValue = originalValue.Elem()
-	if !originalValue.CanSet() {
-		return fmt.Errorf("type: %T: %w", valuePtr, ErrUnableToSetValue)
-	}
-
-	if bytes.Equal(payload.GetData(), jsonNil) {
-		originalValue.Set(reflect.Zero(originalValue.Type()))
+	data := payload.GetData()
+	if bytes.Equal(data, jsonNil) {
+		originalValue := reflect.ValueOf(valuePtr)
+		if originalValue.Kind() != reflect.Pointer {
+			return fmt.Errorf("type: %T: %w", valuePtr, ErrValuePtrIsNotPointer)
+		}
+		originalValue = originalValue.Elem()
+		if !originalValue.CanSet() {
+			return fmt.Errorf("type: %T: %w", valuePtr, ErrUnableToSetValue)
+		}
+		originalValue.SetZero()
 		return nil
 	}
 
-	if originalValue.Kind() == reflect.Interface {
-		return fmt.Errorf("value type: %s: %w", originalValue.Type().String(), ErrValuePtrMustConcreteType)
+	protoMessage, gogoProtoMessage, err := resolveProtoTarget(valuePtr)
+	if err != nil {
+		return err
 	}
 
-	value := originalValue
-	// If original value is of value type (i.e. commonpb.WorkflowType), create a pointer to it.
-	if originalValue.Kind() != reflect.Pointer {
-		value = pointerTo(originalValue.Interface())
-	}
-
-	protoValue := value.Interface() // protoValue is for sure of pointer type (i.e. *commonpb.WorkflowType).
-	gogoProtoMessage, isGogoProtoMessage := protoValue.(gogoproto.Message)
-	protoMessage, isProtoMessage := protoValue.(proto.Message)
-	if !isGogoProtoMessage && !isProtoMessage {
-		return fmt.Errorf("type: %T: %w", protoValue, ErrTypeNotImplementProtoMessage)
-	}
-
-	// If original value is nil, create new instance.
-	if originalValue.Kind() == reflect.Pointer && originalValue.IsNil() {
-		value = newOfSameType(originalValue)
-		protoValue = value.Interface()
-		if isProtoMessage {
-			protoMessage = protoValue.(proto.Message) // type assertion must always succeed
-		} else if isGogoProtoMessage {
-			gogoProtoMessage = protoValue.(gogoproto.Message) // type assertion must always succeed
-		}
-	}
-
-	var err error
-	if isProtoMessage {
+	if protoMessage != nil {
 		if c.options.LegacyTemporalProtoCompat {
-			err = c.temporalProtoUnmarshalOptions.Unmarshal(payload.GetData(), protoMessage)
+			err = c.temporalProtoUnmarshalOptions.Unmarshal(data, protoMessage)
 		} else {
-			err = c.protoUnmarshalOptions.Unmarshal(payload.GetData(), protoMessage)
+			err = c.protoUnmarshalOptions.Unmarshal(data, protoMessage)
 		}
-	} else if isGogoProtoMessage {
-		err = c.gogoUnmarshaler.Unmarshal(bytes.NewReader(payload.GetData()), gogoProtoMessage)
+	} else {
+		err = c.gogoUnmarshaler.Unmarshal(bytes.NewReader(data), gogoProtoMessage)
 	}
-	// If original value wasn't a pointer then set value back to where valuePtr points to.
-	if originalValue.Kind() != reflect.Pointer {
-		originalValue.Set(value.Elem())
-	}
-
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrUnableToDecode, err)
 	}
