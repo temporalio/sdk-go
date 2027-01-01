@@ -51,8 +51,8 @@ func (t *workflowTracer) Start(ctx workflow.Context, name string, opts ...trace.
 		opts = append([]trace.SpanStartOption{trace.WithTimestamp(workflow.Now(ctx))}, opts...)
 	}
 
-	otelCtx := context.WithValue(context.Background(), otelRandomKey{}, applicationReader(ctx, t.name))
-	otelCtx = t.contextBridge.ContextWithSpan(otelCtx, ctx.Value(spanContextKey{}))
+	otelCtx := t.contextBridge.fromWorkflow(ctx)
+	otelCtx = context.WithValue(otelCtx, otelRandomKey{}, applicationReader(ctx, t.name))
 
 	_, span := t.tracer.Start(otelCtx, name, opts...)
 

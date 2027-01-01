@@ -1,0 +1,3 @@
+**Experimental**: Replaced `PluginOptions.MetricsHandlerOptions` with `PluginOptions.Meter`, and removed `MetricsHandler`, `MetricsHandlerOptions`, `NewMetricsHandler` and `ExtractMetricsHandler`. Set attributes shared by all metrics on the meter's resource or instrumentation scope instead of `InitialAttributes`, and use `Meter` for replay-safe metrics in workflow code.
+**Experimental**: SDK counters are now monotonic `Int64Counter`s, and instrument errors go to `otel.Handle` instead of panicking.
+**Experimental**: Removed `PluginOptions.DisableBaggage`. Baggage crosses Temporal boundaries only when `PluginOptions.TextMapPropagator` includes a baggage propagator.

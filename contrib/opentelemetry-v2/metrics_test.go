@@ -1,4 +1,4 @@
-package opentelemetry_test
+package opentelemetry
 
 import (
 	"context"
@@ -6,23 +6,18 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata/metricdatatest"
-
-	"go.temporal.io/sdk/contrib/opentelemetry-v2"
 )
 
 func TestTags(t *testing.T) {
 	ctx := context.Background()
 	metricReader := metric.NewManualReader()
 	meterProvider := metric.NewMeterProvider(metric.WithReader(metricReader))
-	handler := opentelemetry.NewMetricsHandler(
-		opentelemetry.MetricsHandlerOptions{
-			Meter: meterProvider.Meter("test"),
-		},
-	)
+	handler := metricsHandler{Meter: meterProvider.Meter("test")}
 	handlerWithTag := handler.WithTags(map[string]string{"tag1": "value1"})
 	// Emit some values with multiple tags
 	handlerWithTag.WithTags(map[string]string{"tag2": "value2"}).Counter("testCounter").Inc(1)
@@ -37,7 +32,7 @@ func TestTags(t *testing.T) {
 		Name: "testCounter",
 		Data: metricdata.Sum[int64]{
 			Temporality: metricdata.CumulativeTemporality,
-			IsMonotonic: false,
+			IsMonotonic: true,
 			DataPoints: []metricdata.DataPoint[int64]{
 				{
 					Attributes: attribute.NewSet(attribute.String("tag1", "value1")),
@@ -55,16 +50,11 @@ func TestCounterHandler(t *testing.T) {
 	ctx := context.Background()
 	metricReader := metric.NewManualReader()
 	meterProvider := metric.NewMeterProvider(metric.WithReader(metricReader))
-	handler := opentelemetry.NewMetricsHandler(
-		opentelemetry.MetricsHandlerOptions{
-			Meter: meterProvider.Meter("test"),
-		},
-	)
+	handler := metricsHandler{Meter: meterProvider.Meter("test")}
 	// Emit some values
 	testCounter := handler.WithTags(map[string]string{"tag1": "value1"}).Counter("testCounter")
 	testCounter.Inc(1)
-	testCounter.Inc(1)
-	testCounter.Inc(-1)
+	testCounter.Inc(0)
 	// Emit some values with different tags
 	testCounter2 := handler.WithTags(map[string]string{"tag1": "value2"}).Counter("testCounter")
 	testCounter2.Inc(5)
@@ -78,7 +68,7 @@ func TestCounterHandler(t *testing.T) {
 		Name: "testCounter",
 		Data: metricdata.Sum[int64]{
 			Temporality: metricdata.CumulativeTemporality,
-			IsMonotonic: false,
+			IsMonotonic: true,
 			DataPoints: []metricdata.DataPoint[int64]{
 				{
 					Value:      1,
@@ -94,48 +84,11 @@ func TestCounterHandler(t *testing.T) {
 	metricdatatest.AssertEqual(t, want, metrics[0], metricdatatest.IgnoreTimestamp())
 }
 
-func TestCounterHandlerWithMonotonicCounters(t *testing.T) {
-	ctx := context.Background()
-	metricReader := metric.NewManualReader()
-	meterProvider := metric.NewMeterProvider(metric.WithReader(metricReader))
-	handler := opentelemetry.NewMetricsHandler(opentelemetry.MetricsHandlerOptions{
-		Meter:                meterProvider.Meter("test"),
-		UseMonotonicCounters: true,
-	})
-	taggedHandler := handler.WithTags(map[string]string{"tag1": "value1"})
-	taggedHandler.Counter("testCounter").Inc(2)
-	taggedHandler.Counter("testCounter").Inc(3)
-
-	var rm metricdata.ResourceMetrics
-	assert.NoError(t, metricReader.Collect(ctx, &rm))
-	assert.Len(t, rm.ScopeMetrics, 1)
-	metrics := rm.ScopeMetrics[0].Metrics
-	assert.Len(t, metrics, 1)
-	want := metricdata.Metrics{
-		Name: "testCounter",
-		Data: metricdata.Sum[int64]{
-			Temporality: metricdata.CumulativeTemporality,
-			IsMonotonic: true,
-			DataPoints: []metricdata.DataPoint[int64]{
-				{
-					Value:      5,
-					Attributes: attribute.NewSet(attribute.String("tag1", "value1")),
-				},
-			},
-		},
-	}
-	metricdatatest.AssertEqual(t, want, metrics[0], metricdatatest.IgnoreTimestamp())
-}
-
 func TestGaugeHandler(t *testing.T) {
 	ctx := context.Background()
 	metricReader := metric.NewManualReader()
 	meterProvider := metric.NewMeterProvider(metric.WithReader(metricReader))
-	handler := opentelemetry.NewMetricsHandler(
-		opentelemetry.MetricsHandlerOptions{
-			Meter: meterProvider.Meter("test"),
-		},
-	)
+	handler := metricsHandler{Meter: meterProvider.Meter("test")}
 
 	// Emit some values
 	testGauge := handler.WithTags(map[string]string{"tag1": "value1"}).Gauge("testGauge")
@@ -176,11 +129,7 @@ func TestTimerHandler(t *testing.T) {
 	ctx := context.Background()
 	metricReader := metric.NewManualReader()
 	meterProvider := metric.NewMeterProvider(metric.WithReader(metricReader))
-	handler := opentelemetry.NewMetricsHandler(
-		opentelemetry.MetricsHandlerOptions{
-			Meter: meterProvider.Meter("test"),
-		},
-	)
+	handler := metricsHandler{Meter: meterProvider.Meter("test")}
 	testTimer := handler.WithTags(map[string]string{"tag1": "value1"}).Timer("testTimer")
 	testTimer.Record(time.Millisecond)
 	testTimer.Record(time.Second)
@@ -222,4 +171,19 @@ func TestTimerHandler(t *testing.T) {
 		},
 	}
 	metricdatatest.AssertEqual(t, want, metrics[0], metricdatatest.IgnoreTimestamp())
+}
+
+func TestInstrumentErrorsGoToOTelHandler(t *testing.T) {
+	var handled []error
+	previous := otel.GetErrorHandler()
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) { handled = append(handled, err) }))
+	t.Cleanup(func() { otel.SetErrorHandler(previous) })
+
+	handler := metricsHandler{Meter: metric.NewMeterProvider().Meter("test")}
+	assert.NotPanics(t, func() {
+		handler.Counter("not a valid name!").Inc(1)
+		handler.Gauge("not a valid name!").Update(1)
+		handler.Timer("not a valid name!").Record(time.Second)
+	})
+	assert.Len(t, handled, 3)
 }
