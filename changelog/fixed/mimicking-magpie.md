@@ -1,0 +1,1 @@
+`WorkflowReplayer` can now replay workflows that run local activities given as method expressions, such as `ExecuteLocalActivity(ctx, (*Activities).Foo)`. Previously the replay failed with an argument count error.
