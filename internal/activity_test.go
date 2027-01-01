@@ -252,6 +252,58 @@ func (s *activityTestSuite) TestActivityHeartbeat_WorkerStop() {
 	<-waitC2
 }
 
+func (s *activityTestSuite) TestActivityHeartbeat_NoRPCsAfterClose() {
+	// Case 1: Heartbeat and double-Close after Close with no active batch timer.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	invoker := newServiceInvoker([]byte("task-token"), "identity", s.service, metrics.NopHandler, metrics.NopHandler, cancel,
+		10*time.Millisecond, make(chan struct{}), s.namespace, &atomic.Bool{}, nil, nil, nil, 0)
+	ctx, _ = newActivityContext(ctx, nil, &activityEnvironment{
+		serviceInvoker: invoker,
+		logger:         getLogger(),
+	})
+
+	var closed atomic.Bool
+	s.service.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, request *workflowservice.RecordActivityTaskHeartbeatRequest, opts ...grpc.CallOption) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
+			require.False(s.T(), closed.Load(), "RecordActivityTaskHeartbeat called after invoker.Close")
+			return &workflowservice.RecordActivityTaskHeartbeatResponse{}, nil
+		}).Times(0)
+
+	invoker.Close(ctx, false)
+	closed.Store(true)
+
+	RecordActivityHeartbeat(ctx, "after-close")
+	invoker.Close(ctx, false)
+
+	// Case 2: Concurrent batch timer firing and Close must not send RPCs after Close returns.
+	for range 50 {
+		svc := workflowservicemock.NewMockWorkflowServiceClient(s.mockCtrl)
+		iterCtx, iterCancel := context.WithCancelCause(context.Background())
+		iterInvoker := newServiceInvoker([]byte("task-token"), "identity", svc, metrics.NopHandler, metrics.NopHandler, iterCancel,
+			100*time.Microsecond, make(chan struct{}), s.namespace, &atomic.Bool{}, nil, nil, nil, 0)
+		iterCtx, _ = newActivityContext(iterCtx, nil, &activityEnvironment{
+			serviceInvoker: iterInvoker,
+			logger:         getLogger(),
+		})
+
+		var iterClosed atomic.Bool
+		svc.EXPECT().RecordActivityTaskHeartbeat(gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, request *workflowservice.RecordActivityTaskHeartbeatRequest, opts ...grpc.CallOption) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
+				require.False(s.T(), iterClosed.Load(), "RecordActivityTaskHeartbeat called after invoker.Close")
+				return &workflowservice.RecordActivityTaskHeartbeatResponse{}, nil
+			}).MinTimes(1).MaxTimes(2)
+
+		RecordActivityHeartbeat(iterCtx, "initial")
+		RecordActivityHeartbeat(iterCtx, "buffered")
+		time.Sleep(100 * time.Microsecond)
+		iterInvoker.Close(iterCtx, false)
+		iterClosed.Store(true)
+
+		// Give any racing batch goroutine a chance to execute if not guarded.
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func (s *activityTestSuite) TestGetWorkerStopChannel() {
 	ch := make(chan struct{}, 1)
 	ctx, _ := newActivityContext(context.Background(), nil, &activityEnvironment{workerStopChannel: ch})
