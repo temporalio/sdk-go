@@ -67,6 +67,45 @@ func (c *appendCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload,
 }
 
 // ---------------------------------------------------------------------------
+// packingCodec — encodes all of the payloads in a batch into one payload, so
+// decoding returns more payloads than it gets.
+// ---------------------------------------------------------------------------
+
+const packedEncoding = "binary/packed"
+
+type packingCodec struct{}
+
+func (packingCodec) Encode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	if len(payloads) == 0 {
+		return payloads, nil
+	}
+	data, err := proto.Marshal(&commonpb.Payloads{Payloads: payloads})
+	if err != nil {
+		return nil, err
+	}
+	return []*commonpb.Payload{{
+		Metadata: map[string][]byte{converter.MetadataEncoding: []byte(packedEncoding)},
+		Data:     data,
+	}}, nil
+}
+
+func (packingCodec) Decode(payloads []*commonpb.Payload) ([]*commonpb.Payload, error) {
+	var result []*commonpb.Payload
+	for _, p := range payloads {
+		if encoding(p) != packedEncoding {
+			result = append(result, p)
+			continue
+		}
+		var packed commonpb.Payloads
+		if err := proto.Unmarshal(p.GetData(), &packed); err != nil {
+			return nil, err
+		}
+		result = append(result, packed.Payloads...)
+	}
+	return result, nil
+}
+
+// ---------------------------------------------------------------------------
 // memDriver — in-memory StorageDriver.
 // ---------------------------------------------------------------------------
 
@@ -255,6 +294,25 @@ func TestDecode_AppliesCodecs(t *testing.T) {
 	require.True(t, proto.Equal(p, result[0]))
 }
 
+func TestDecode_CodecChangesPayloadCount(t *testing.T) {
+	h, err := converter.NewPayloadHTTPHandler(converter.PayloadHTTPHandlerOptions{
+		Codecs: []converter.PayloadCodec{packingCodec{}},
+	})
+	require.NoError(t, err)
+
+	originals := []*commonpb.Payload{makePayload(t, "first"), makePayload(t, "second"), makePayload(t, "third")}
+	packed, err := packingCodec{}.Encode(originals)
+	require.NoError(t, err)
+
+	for _, path := range []string{"/decode", "/decode?preserveStorageRefs=true"} {
+		result := getPayloads(t, servePost(t, h, path, createRequest(t, packed...)))
+		require.Len(t, result, len(originals), path)
+		for i, orig := range originals {
+			require.True(t, proto.Equal(orig, result[i]), "%s: payload %d", path, i)
+		}
+	}
+}
+
 func TestDecode_NoDrivers_StorageRefFails(t *testing.T) {
 	h, err := converter.NewPayloadHTTPHandler(converter.PayloadHTTPHandlerOptions{})
 	require.NoError(t, err)
@@ -351,6 +409,21 @@ func TestDecode_PreserveStorageRefs_MixedBatch(t *testing.T) {
 	require.True(t, proto.Equal(regular1, result[1]))
 	require.True(t, extstore.IsStorageReference(result[2]))
 	require.True(t, proto.Equal(regular2, result[3]))
+}
+
+func TestDecode_PreserveStorageRefs_MixedBatch_CodecChangesPayloadCountFails(t *testing.T) {
+	h, err := converter.NewPayloadHTTPHandler(converter.PayloadHTTPHandlerOptions{
+		Codecs: []converter.PayloadCodec{packingCodec{}},
+	})
+	require.NoError(t, err)
+
+	ref := makeEncodedStorageRef(t, packingCodec{}, "drv", "k1")
+	packed, err := packingCodec{}.Encode([]*commonpb.Payload{makePayload(t, "first"), makePayload(t, "second")})
+	require.NoError(t, err)
+
+	rr := servePost(t, h, "/decode?preserveStorageRefs=true", createRequest(t, ref, packed[0]))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Contains(t, rr.Body.String(), "returned 2 payloads for 1 payloads that are not storage references")
 }
 
 func TestDecode_PreserveStorageRefs_CaseInsensitive(t *testing.T) {
@@ -652,5 +725,31 @@ func TestEncode_DecodeRoundTrip(t *testing.T) {
 	require.Len(t, decoded, len(originals))
 	for i, orig := range originals {
 		require.True(t, proto.Equal(orig, decoded[i]), "payload %d: encode→decode should be identity", i)
+	}
+}
+
+func TestEncode_DecodeRoundTrip_CodecChangesPayloadCount(t *testing.T) {
+	driver := newMemDriver("drv")
+	h, err := converter.NewPayloadHTTPHandler(converter.PayloadHTTPHandlerOptions{
+		Codecs: []converter.PayloadCodec{packingCodec{}},
+		ExternalStorage: converter.ExternalStorage{
+			Drivers:              []converter.StorageDriver{driver},
+			PayloadSizeThreshold: 1,
+		},
+	})
+	require.NoError(t, err)
+
+	originals := []*commonpb.Payload{makePayload(t, "first"), makePayload(t, "second"), makePayload(t, "third")}
+
+	encoded := getPayloads(t, servePost(t, h, "/encode", createRequest(t, originals...)))
+	require.Len(t, encoded, 1)
+	require.True(t, extstore.HasReferenceMarker(encoded[0]))
+
+	for _, path := range []string{"/decode", "/download"} {
+		result := getPayloads(t, servePost(t, h, path, createRequest(t, encoded...)))
+		require.Len(t, result, len(originals), path)
+		for i, orig := range originals {
+			require.True(t, proto.Equal(orig, result[i]), "%s: payload %d", path, i)
+		}
 	}
 }
