@@ -13,7 +13,6 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/proxy"
-	"go.temporal.io/api/workflowservice/v1"
 	"google.golang.org/protobuf/proto"
 
 	"go.temporal.io/sdk/converter"
@@ -205,8 +204,8 @@ func (v *workflowTaskInboundVisitor) ContextHook(ctx context.Context, msg proto.
 			sc = laContext
 		}
 		ctx = withReferenceSerializationContext(ctx, sc)
-	} else if req, ok := msg.(*workflowservice.SignalWithStartWorkflowExecutionRequest); ok {
-		ctx = withReferenceSerializationContext(ctx, SignalWithStartWorkflowSerializationContext(signalWithStartProtoRequest{req}))
+	} else if sc, ok := systemNexusProtoSerializationContext(msg); ok {
+		ctx = withReferenceSerializationContext(ctx, sc)
 	} else if _, ok := ctx.Value(referenceSerializationContextKey{}).(converter.SerializationContext); !ok {
 		// Payloads outside history events, such as queries and update requests,
 		// are decoded with the workflow context.
@@ -277,21 +276,6 @@ func markerHasReference(ctx context.Context, attrs *historypb.MarkerRecordedEven
 	return found, err
 }
 
-// signalWithStartProtoRequest lets SignalWithStartWorkflowSerializationContext, which the
-// system Nexus registry uses for the request's payloads, read the protobuf request that
-// payload visitors see. The registry's own entries only accept the SDK's request model.
-type signalWithStartProtoRequest struct {
-	*workflowservice.SignalWithStartWorkflowExecutionRequest
-}
-
-func (r signalWithStartProtoRequest) GetID() string {
-	return r.GetWorkflowId()
-}
-
-func (r signalWithStartProtoRequest) GetWorkflow() string {
-	return r.GetWorkflowType().GetName()
-}
-
 // workflowTaskOutboundReferenceContexts gives each reference in a workflow task
 // completion the serialization context that its reader decodes it with, mirroring
 // workflowReferenceContexts.eventContext for the events the commands become.
@@ -341,9 +325,6 @@ func (c *workflowTaskOutboundReferenceContexts) contextHook(ctx context.Context,
 			Service:   attrs.GetService(),
 			Operation: attrs.GetOperation(),
 		})
-	case *workflowservice.SignalWithStartWorkflowExecutionRequest:
-		// The input of a system Nexus operation
-		return withReferenceSerializationContext(ctx, SignalWithStartWorkflowSerializationContext(signalWithStartProtoRequest{attrs}))
 	case *commandpb.StartChildWorkflowExecutionCommandAttributes:
 		//lint:ignore SA1019 the payloads are encoded with this namespace when it is set
 		return withReferenceSerializationContext(ctx, c.otherWorkflowContext(attrs.GetNamespace(), attrs.GetWorkflowId()))
@@ -366,6 +347,9 @@ func (c *workflowTaskOutboundReferenceContexts) contextHook(ctx context.Context,
 		if sc, ok := c.updateContexts[attrs.GetProtocolInstanceId()]; ok {
 			return withReferenceSerializationContext(ctx, sc)
 		}
+	}
+	if sc, ok := systemNexusProtoSerializationContext(msg); ok {
+		return withReferenceSerializationContext(ctx, sc)
 	}
 	return ctx
 }
