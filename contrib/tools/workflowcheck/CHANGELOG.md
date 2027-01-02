@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `workflowcheck -V=full` now includes the `workflowcheck` module version, such as `v0.7.0`, instead of the fixed `comments-go-here` placeholder. The output keeps the `devel ... buildID=` format, so `go vet -vettool` still caches results by the executable's content hash.
+
 ## [0.7.0] - 2026-12-08
 
 ### Added
