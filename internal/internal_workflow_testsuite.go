@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/facebookgo/clock"
@@ -193,7 +195,10 @@ type (
 		activityTimeoutGracePeriod time.Duration // grace period for activities to react to context deadline
 		header                     *commonpb.Header
 
-		counterID              int64
+		counterID int64
+		// mapsLock guards activities and runningWorkflows. A workflow goroutine that the deadlock
+		// detector gave up on keeps running, and can reach them while the event loop does.
+		mapsLock               sync.Mutex
 		activities             map[testActivityToken]*testActivityHandle
 		localActivities        map[string]*localActivityTask
 		timers                 map[string]*testTimerHandle
@@ -202,7 +207,7 @@ type (
 		nexusAsyncOpHandle     map[string]*testNexusAsyncOperationHandle
 		nexusOperationRefs     map[string]map[string]testNexusOperationReference
 
-		runningCount int
+		runningCount atomic.Int64
 
 		expectedWorkflowMockCalls map[string]struct{}
 		expectedActivityMockCalls map[string]struct{}
@@ -374,7 +379,7 @@ func newTestWorkflowEnvironmentImpl(s *WorkflowTestSuite, parentRegistry *regist
 	env.setStartTime(time.Now())
 
 	// put current workflow as a running workflow so child can send signal to parent
-	env.runningWorkflows[env.workflowInfo.WorkflowExecution.ID] = &testWorkflowHandle{env: env, callback: func(result *commonpb.Payloads, err error) {}}
+	env.setRunningWorkflow(env.workflowInfo.WorkflowExecution.ID, &testWorkflowHandle{env: env, callback: func(result *commonpb.Payloads, err error) {}})
 
 	if env.logger == nil {
 		env.logger = ilog.NewDefaultLogger()
@@ -495,7 +500,6 @@ func (env *testWorkflowEnvironmentImpl) newTestWorkflowEnvironmentForChild(
 	childEnv.rootDataConverter = env.GetRootDataConverter()
 	childEnv.rootFailureConverter = env.GetRootFailureConverter()
 	childEnv.registry = env.registry
-	childEnv.detachedChildWaitDisabled = env.detachedChildWaitDisabled
 
 	if params.TaskQueueName == "" {
 		return nil, serviceerror.NewWorkflowExecutionAlreadyStarted("Empty task queue name", "", "")
@@ -535,7 +539,7 @@ func (env *testWorkflowEnvironmentImpl) newTestWorkflowEnvironmentForChild(
 	childEnv.workflowInfo.SearchAttributes = searchAttrs
 
 	childEnv.runTimeout = params.WorkflowRunTimeout
-	if workflowHandler, ok := env.runningWorkflows[params.WorkflowID]; ok {
+	if workflowHandler, ok := env.getRunningWorkflow(params.WorkflowID); ok {
 		alreadyStartedErr := serviceerror.NewWorkflowExecutionAlreadyStarted(
 			"Workflow execution already started",
 			"",
@@ -560,7 +564,7 @@ func (env *testWorkflowEnvironmentImpl) newTestWorkflowEnvironmentForChild(
 		}
 	}
 
-	env.runningWorkflows[params.WorkflowID] = &testWorkflowHandle{env: childEnv, callback: callback, params: params}
+	env.setRunningWorkflow(params.WorkflowID, &testWorkflowHandle{env: childEnv, callback: callback, params: params})
 
 	return childEnv, nil
 }
@@ -818,9 +822,9 @@ func (env *testWorkflowEnvironmentImpl) executeWorkflowInternal(delayStart time.
 			env.startWorkflowTask()
 		} else {
 			// we need to delayStart start workflow, decrease runningCount so mockClock could auto forward
-			env.runningCount--
+			env.runningCount.Add(-1)
 			env.registerDelayedCallback(func() {
-				env.runningCount++
+				env.runningCount.Add(1)
 				env.startWorkflowTask()
 			}, delayStart)
 		}
@@ -874,7 +878,7 @@ func (w *testWorkflowDefinitionWrapper) OnWorkflowTaskStarted(timeout time.Durat
 
 		if w.env.isChildWorkflow() {
 			// Balance ExecuteChildWorkflow's increment, including delayed starts.
-			w.env.runningCount--
+			w.env.runningCount.Add(-1)
 
 			if handler := w.env.startedHandler; handler != nil {
 				execution := w.env.workflowInfo.WorkflowExecution
@@ -1145,7 +1149,7 @@ func (env *testWorkflowEnvironmentImpl) startMainLoop() {
 func (env *testWorkflowEnvironmentImpl) shouldStopEventLoop() bool {
 	// Check if any detached children are still running if not disabled.
 	if !env.detachedChildWaitDisabled {
-		for _, handle := range env.runningWorkflows {
+		for _, handle := range env.runningWorkflowHandles() {
 			if env.workflowInfo.WorkflowExecution.ID == handle.env.workflowInfo.WorkflowExecution.ID {
 				// ignore root workflow
 				continue
@@ -1217,7 +1221,7 @@ func (env *testWorkflowEnvironmentImpl) autoFireNextTimer() bool {
 	}
 
 	// fire timer if there is no running activity
-	if env.runningCount == 0 {
+	if env.runningCount.Load() == 0 {
 		if nextTimer.wallTimer != nil {
 			nextTimer.wallTimer.Stop()
 			nextTimer.wallTimer = nil
@@ -1343,7 +1347,7 @@ func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err 
 	if env.isChildWorkflow() {
 		// this is completion of child workflow
 		childWorkflowID := env.workflowInfo.WorkflowExecution.ID
-		if childWorkflowHandle, ok := env.runningWorkflows[childWorkflowID]; ok && !childWorkflowHandle.handled {
+		if childWorkflowHandle, ok := env.getRunningWorkflow(childWorkflowID); ok && !childWorkflowHandle.handled {
 			// It is possible that child workflow could complete after cancellation. In that case, childWorkflowHandle
 			// would have already been removed from the runningWorkflows map by RequestCancelWorkflow().
 			childWorkflowHandle.handled = true
@@ -1382,7 +1386,7 @@ func (env *testWorkflowEnvironmentImpl) Complete(result *commonpb.Payloads, err 
 }
 
 func (env *testWorkflowEnvironmentImpl) handleParentClosePolicy() {
-	for _, handle := range env.runningWorkflows {
+	for _, handle := range env.runningWorkflowHandles() {
 		if handle.env.parentEnv != nil &&
 			env.workflowInfo.WorkflowExecution.ID == handle.env.parentEnv.workflowInfo.WorkflowExecution.ID {
 
@@ -1416,7 +1420,7 @@ func (h *testWorkflowHandle) rerunAsChild() bool {
 		params.WorkflowTaskTimeout = continueAsNewErr.WorkflowTaskTimeout
 		// remove the current child workflow from the pending child workflow map because
 		// the childWorkflowID will be the same for retry run.
-		delete(env.runningWorkflows, env.workflowInfo.WorkflowExecution.ID)
+		env.deleteRunningWorkflow(env.workflowInfo.WorkflowExecution.ID)
 		env.parentEnv.ExecuteChildWorkflow(*params, h.callback, nil /* child workflow already started */)
 		return true
 	}
@@ -1440,7 +1444,7 @@ func (h *testWorkflowHandle) rerunAsChild() bool {
 		if backoff > 0 {
 			// remove the current child workflow from the pending child workflow map because
 			// the childWorkflowID will be the same for retry run.
-			delete(env.runningWorkflows, env.workflowInfo.WorkflowExecution.ID)
+			env.deleteRunningWorkflow(env.workflowInfo.WorkflowExecution.ID)
 			params.attempt++
 			env.parentEnv.executeChildWorkflowWithDelay(backoff, *params, h.callback, nil /* child workflow already started */)
 
@@ -1457,7 +1461,7 @@ func (h *testWorkflowHandle) rerunAsChild() bool {
 		workflowNow := env.Now().In(time.UTC)
 		backoff := schedule.Next(workflowNow).Sub(workflowNow)
 		if backoff > 0 {
-			delete(env.runningWorkflows, env.workflowInfo.WorkflowExecution.ID)
+			env.deleteRunningWorkflow(env.workflowInfo.WorkflowExecution.ID)
 			params.attempt = 1
 			params.scheduledTime = env.Now()
 			env.parentEnv.executeChildWorkflowWithDelay(backoff, *params, h.callback, nil /* child workflow already started */)
@@ -1574,7 +1578,7 @@ func (env *testWorkflowEnvironmentImpl) ExecuteActivity(parameters ExecuteActivi
 
 	taskHandler := env.newTestActivityTaskHandler(parameters.TaskQueueName, parameters.DataConverter)
 	activityHandle := env.addNewActivityHandle(task, callback, parameters.DataConverter, parameters.FailureConverter)
-	env.runningCount++
+	env.runningCount.Add(1)
 	activityToken := activityHandle.token
 
 	// Start timeout monitoring if any timeout is configured
@@ -1697,7 +1701,7 @@ func (env *testWorkflowEnvironmentImpl) ExecuteActivity(parameters ExecuteActivi
 			// post activity result to workflow dispatcher
 			env.postCallback(func() {
 				env.handleActivityResult(activityHandle, result, parameters.DataConverter)
-				env.runningCount--
+				env.runningCount.Add(-1)
 			}, false /* do not auto schedule workflow task, because activity might be still pending */)
 		}()
 		result = env.executeActivityWithRetryForTest(taskHandler, parameters, task)
@@ -1880,17 +1884,50 @@ func (env *testWorkflowEnvironmentImpl) addNewActivityHandle(task *workflowservi
 		lastHeartbeatTime: now,
 	}
 
+	env.mapsLock.Lock()
 	env.activities[token] = handle
+	env.mapsLock.Unlock()
 	return handle
 }
 
 func (env *testWorkflowEnvironmentImpl) getActivityHandle(token testActivityToken) (*testActivityHandle, bool) {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
 	handle, ok := env.activities[token]
 	return handle, ok
 }
 
 func (env *testWorkflowEnvironmentImpl) deleteHandle(token testActivityToken) {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
 	delete(env.activities, token)
+}
+
+func (env *testWorkflowEnvironmentImpl) getRunningWorkflow(workflowID string) (*testWorkflowHandle, bool) {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
+	handle, ok := env.runningWorkflows[workflowID]
+	return handle, ok
+}
+
+func (env *testWorkflowEnvironmentImpl) setRunningWorkflow(workflowID string, handle *testWorkflowHandle) {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
+	env.runningWorkflows[workflowID] = handle
+}
+
+func (env *testWorkflowEnvironmentImpl) deleteRunningWorkflow(workflowID string) {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
+	delete(env.runningWorkflows, workflowID)
+}
+
+// runningWorkflowHandles returns a snapshot, so callers can call into the handles without
+// holding mapsLock.
+func (env *testWorkflowEnvironmentImpl) runningWorkflowHandles() []*testWorkflowHandle {
+	env.mapsLock.Lock()
+	defer env.mapsLock.Unlock()
+	return slices.Collect(maps.Values(env.runningWorkflows))
 }
 
 func (t *testActivityToken) toBytes() []byte {
@@ -1949,7 +1986,7 @@ func (env *testWorkflowEnvironmentImpl) executeActivityWithRetryForTest(
 				// register the delayed call back first, otherwise other timers may be fired before the retry timer
 				// is enqueued.
 				env.registerDelayedCallback(func() {
-					env.runningCount++
+					env.runningCount.Add(1)
 					task.Attempt = task.GetAttempt() + 1
 					if token, ok := activityTokenFromBytes(task.TaskToken); ok {
 						if ah, ok := env.getActivityHandle(token); ok {
@@ -1958,7 +1995,7 @@ func (env *testWorkflowEnvironmentImpl) executeActivityWithRetryForTest(
 					}
 					close(waitCh)
 				}, backoff)
-				env.postCallback(func() { env.runningCount-- }, false)
+				env.postCallback(func() { env.runningCount.Add(-1) }, false)
 
 				<-waitCh
 				continue
@@ -2041,13 +2078,13 @@ func (env *testWorkflowEnvironmentImpl) ExecuteLocalActivity(params ExecuteLocal
 	}
 
 	env.localActivities[activityID] = task
-	env.runningCount++
+	env.runningCount.Add(1)
 
 	go func() {
 		result := taskHandler.executeLocalActivityTask(task)
 		env.postCallback(func() {
 			env.handleLocalActivityResult(result)
-			env.runningCount--
+			env.runningCount.Add(-1)
 		}, false)
 	}()
 
@@ -2240,13 +2277,13 @@ func (env *testWorkflowEnvironmentImpl) runBeforeMockCallReturns(call *MockCallW
 		// we want this mock call to block until the wait duration is elapsed (on workflow clock).
 		waitCh := make(chan time.Time)
 		env.registerDelayedCallback(func() {
-			env.runningCount++  // increase runningCount as the mock call is ready to resume.
-			waitCh <- env.Now() // this will unblock mock call
+			env.runningCount.Add(1) // increase runningCount as the mock call is ready to resume.
+			waitCh <- env.Now()     // this will unblock mock call
 		}, waitDuration)
 
 		// make sure decrease runningCount after delayed callback is posted
 		env.postCallback(func() {
-			env.runningCount-- // reduce runningCount, since this mock call is about to be blocked.
+			env.runningCount.Add(-1) // reduce runningCount, since this mock call is about to be blocked.
 		}, false)
 		<-waitCh // this will block until mock clock move forward by waitDuration
 	}
@@ -2325,7 +2362,7 @@ func (w *workflowExecutorWrapper) Execute(ctx Context, input *commonpb.Payloads)
 		// This is to prevent auto-forwarding mock clock before main workflow starts. For child workflow, we increase
 		// the counter in env.ExecuteChildWorkflow(). We cannot do it here for child workflow, because we need to make
 		// sure the counter is increased before returning from ExecuteChildWorkflow().
-		env.runningCount++
+		env.runningCount.Add(1)
 	}
 
 	m := &mockWrapper{env: env, name: w.workflowType, fn: w.fn, isWorkflow: true, dataConverter: env.GetDataConverter()}
@@ -2360,7 +2397,7 @@ func (w *workflowExecutorWrapper) Execute(ctx Context, input *commonpb.Payloads)
 
 	// reduce runningCount to allow auto-forwarding mock clock after current workflow dispatcher run is blocked (aka
 	// ExecuteUntilAllBlocked() returns).
-	env.runningCount--
+	env.runningCount.Add(-1)
 	w.env.workflowFunctionExecuting = true
 
 	childWE := env.workflowInfo.WorkflowExecution
@@ -2786,7 +2823,7 @@ func (env *testWorkflowEnvironmentImpl) RegisterQueryHandler(
 }
 
 func (env *testWorkflowEnvironmentImpl) RequestCancelChildWorkflow(_, workflowID, reason string) {
-	if childHandle, ok := env.runningWorkflows[workflowID]; ok && !childHandle.handled {
+	if childHandle, ok := env.getRunningWorkflow(workflowID); ok && !childHandle.handled {
 		// current workflow is a parent workflow, and we are canceling a child workflow
 		childEnv := childHandle.env
 		childEnv.cancelWorkflowByIDWithReason(workflowID, "", reason, func(result *commonpb.Payloads, err error) {})
@@ -2822,7 +2859,7 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace,
 			cancelFunc()
 		}
 		return
-	} else if childHandle, ok := env.runningWorkflows[workflowID]; ok && !childHandle.handled {
+	} else if childHandle, ok := env.getRunningWorkflow(workflowID); ok && !childHandle.handled {
 		// current workflow is a parent workflow, and we are canceling a child workflow
 		if !childHandle.params.WaitForCancellation {
 			childHandle.env.Complete(nil, ErrCanceled)
@@ -2838,7 +2875,7 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace,
 	// target workflow is not child workflow, we need the mock. The mock needs to be called in a separate goroutinue
 	// so it can block and wait on the requested delay time (if configured). If we run it in main thread, and the mock
 	// configured to delay, it will block the main loop which stops the world.
-	env.runningCount++
+	env.runningCount.Add(1)
 	go func() {
 		args := []any{namespace, workflowID, runID}
 		mockFn := any(mockFnRequestCancelExternalWorkflow)
@@ -2864,7 +2901,7 @@ func (env *testWorkflowEnvironmentImpl) RequestCancelExternalWorkflow(namespace,
 		}
 		env.postCallback(func() {
 			callback(nil, err)
-			env.runningCount--
+			env.runningCount.Add(-1)
 		}, true)
 	}()
 }
@@ -2888,7 +2925,7 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	callback ResultHandler,
 ) {
 	// check if target workflow is a known workflow
-	if childHandle, ok := env.runningWorkflows[workflowID]; ok {
+	if childHandle, ok := env.getRunningWorkflow(workflowID); ok {
 		// target workflow is a child
 		childEnv := childHandle.env
 		if childEnv.isWorkflowCompleted {
@@ -2914,7 +2951,7 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 	// so it can block and wait on the requested delay time (if configured). If we run it in main thread, and the mock
 	// configured to delay, it will block the main loop which stops the world.
 	sent := decodeSignalArg(argConverter, input, argType, signalName)
-	env.runningCount++
+	env.runningCount.Add(1)
 	go func() {
 		args := []any{namespace, workflowID, runID, signalName, sent}
 		// below call will panic if mock is not properly setup.
@@ -2928,7 +2965,7 @@ func (env *testWorkflowEnvironmentImpl) SignalExternalWorkflow(
 		}
 		env.postCallback(func() {
 			callback(nil, err)
-			env.runningCount--
+			env.runningCount.Add(-1)
 		}, true)
 	}()
 }
@@ -2968,7 +3005,7 @@ func (env *testWorkflowEnvironmentImpl) executeChildWorkflowWithDelay(delayStart
 	// workflow. This is only possible in the test environment for running Nexus handler workflow.
 	if childEnv != nil {
 		env.logger.Info("ExecuteChildWorkflow", tagWorkflowType, params.WorkflowType.Name)
-		env.runningCount++
+		env.runningCount.Add(1)
 
 		// run child workflow in separate goroutinue
 		go childEnv.executeWorkflowInternal(delayStart, params.WorkflowType.Name, params.Input)
@@ -3091,7 +3128,7 @@ func (env *testWorkflowEnvironmentImpl) ExecuteNexusOperation(
 	}
 
 	task := handle.newStartTask()
-	env.runningCount++
+	env.runningCount.Add(1)
 	go func() {
 		response, failure, err := taskHandler.Execute(task)
 		if err != nil {
@@ -3662,7 +3699,7 @@ func (env *testWorkflowEnvironmentImpl) signalWorkflowByID(workflowID, signalNam
 		panic(err)
 	}
 
-	if workflowHandle, ok := env.runningWorkflows[workflowID]; ok {
+	if workflowHandle, ok := env.getRunningWorkflow(workflowID); ok {
 		if workflowHandle.handled {
 			return serviceerror.NewNotFound(fmt.Sprintf("Workflow %v already completed", workflowID))
 		}
@@ -3726,7 +3763,7 @@ func (env *testWorkflowEnvironmentImpl) updateWorkflow(name string, id string, u
 }
 
 func (env *testWorkflowEnvironmentImpl) updateWorkflowByID(workflowID, name, id string, uc UpdateCallbacks, args ...any) error {
-	if workflowHandle, ok := env.runningWorkflows[workflowID]; ok {
+	if workflowHandle, ok := env.getRunningWorkflow(workflowID); ok {
 		if workflowHandle.handled {
 			return serviceerror.NewNotFound(fmt.Sprintf("Workflow %v already completed", workflowID))
 		}
@@ -3766,7 +3803,7 @@ func (env *testWorkflowEnvironmentImpl) updateWorkflowByID(workflowID, name, id 
 }
 
 func (env *testWorkflowEnvironmentImpl) queryWorkflowByID(workflowID, queryType string, args ...any) (converter.EncodedValue, error) {
-	if workflowHandle, ok := env.runningWorkflows[workflowID]; ok {
+	if workflowHandle, ok := env.getRunningWorkflow(workflowID); ok {
 		data, err := encodeArgs(workflowHandle.env.GetDataConverter(), args)
 		if err != nil {
 			return nil, err
@@ -3851,8 +3888,10 @@ func (env *testWorkflowEnvironmentImpl) setStartWorkflowOptions(options StartWor
 	if len(options.ID) > 0 {
 		// Reassign the ID in running Workflows so SignalWorkflowByID can find the workflow
 		originalID := wf.WorkflowExecution.ID
-		env.runningWorkflows[options.ID] = env.runningWorkflows[wf.WorkflowExecution.ID]
+		env.mapsLock.Lock()
+		env.runningWorkflows[options.ID] = env.runningWorkflows[originalID]
 		delete(env.runningWorkflows, originalID)
+		env.mapsLock.Unlock()
 		wf.WorkflowExecution.ID = options.ID
 	}
 	if len(options.TaskQueue) > 0 {
@@ -4023,7 +4062,7 @@ func (h *testNexusOperationHandle) startedCallback(token string, e error) {
 	h.operationToken = token
 	h.started = true
 	h.onStarted(token, e)
-	h.env.runningCount--
+	h.env.runningCount.Add(-1)
 
 	// Start the StartToCloseTimeout timer if configured and operation started successfully
 	if e == nil && h.params.options.StartToCloseTimeout > 0 {
@@ -4067,7 +4106,7 @@ func (h *testNexusOperationHandle) cancel() {
 		panic(fmt.Errorf("incomplete operation has no operation ID: (%s, %s, %s)",
 			h.params.client.Endpoint(), h.params.client.Service(), h.params.operation))
 	}
-	h.env.runningCount++
+	h.env.runningCount.Add(1)
 	task := h.newCancelTask()
 	taskHandler := h.env.newTestNexusTaskHandler(h)
 
@@ -4086,7 +4125,7 @@ func (h *testNexusOperationHandle) cancel() {
 					h.completedCallback(nil, fmt.Errorf("operation cancelation handler failed: %v", failure.GetError().GetFailure().GetMessage()))
 				}
 			}
-			h.env.runningCount--
+			h.env.runningCount.Add(-1)
 			if h.env.onNexusOperationCanceledListener != nil {
 				h.env.onNexusOperationCanceledListener(h.params.client.Service(), h.params.operation)
 			}
