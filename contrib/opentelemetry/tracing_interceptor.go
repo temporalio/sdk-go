@@ -52,8 +52,8 @@ type TracerOptions struct {
 	// to another, while workflows/activities may be in progress.
 	AllowInvalidParentSpans bool
 
-	// TextMapPropagator is the propagator to use for serializing spans. If not
-	// set, this uses DefaultTextMapPropagator, not the OpenTelemetry global one.
+	// TextMapPropagator is the propagator to use for serializing and extracting
+	// spans. If not set, this uses DefaultTextMapPropagator, not the OpenTelemetry global one.
 	// To use the OpenTelemetry global one, set this value to the result of the
 	// global call.
 	TextMapPropagator propagation.TextMapPropagator
@@ -133,14 +133,12 @@ func (t *tracer) Options() interceptor.TracerOptions {
 }
 
 func (t *tracer) UnmarshalSpan(m map[string]string) (interceptor.TracerSpanRef, error) {
-	if _, ok := m["traceparent"]; !ok {
-		// If there is no span, return nothing, but don't error out. This is
-		// a legitimate place where a span does not exist in the headers
-		return nil, nil
-	}
 	ctx := t.options.TextMapPropagator.Extract(context.Background(), textMapCarrier(m))
 	spanCtx := trace.SpanContextFromContext(ctx)
 	if !spanCtx.IsValid() {
+		if _, ok := m["traceparent"]; !ok {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("failed extracting OpenTelemetry span from map")
 	}
 	spanRef := &tracerSpanRef{SpanContext: spanCtx}
