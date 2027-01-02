@@ -1,0 +1,1 @@
+**Experimental**: Workflow tasks and Activities that a worker fails for exceeding the payload or memo size limits now fail with an application failure of type `PayloadsTooLarge` instead of `payloadSizeError`. Update any retry policy that lists the old name in `NonRetryableErrorTypes`.

@@ -442,6 +442,83 @@ func (s *ExternalStorageTestSuite) TestUpdateAndQueryOverErrorLimit() {
 }
 
 // ---------------------------------------------------------------------------
+// TestWorkflowValuesOverErrorLimit — values the server limits by map or memo
+// size are offloaded before the payload limits are checked
+// ---------------------------------------------------------------------------
+
+func extStoreLargeValueActivity(context.Context) (string, error) {
+	return extStoreQueryAndUpdateResult, nil
+}
+
+func extStoreNoopWorkflow(workflow.Context) error { return nil }
+
+func extStoreValueOverErrorLimitWorkflow(ctx workflow.Context, kind string) (string, error) {
+	large := extStoreQueryAndUpdateResult
+	memo := map[string]any{"memo": large}
+	var result string
+	switch kind {
+	case "SideEffect":
+		err := workflow.SideEffect(ctx, func(workflow.Context) any { return large }).Get(&result)
+		return result, err
+	case "MutableSideEffect":
+		err := workflow.MutableSideEffect(ctx, "id", func(workflow.Context) any { return large },
+			func(a, b any) bool { return a == b }).Get(&result)
+		return result, err
+	case "LocalActivity":
+		ctx = workflow.WithLocalActivityOptions(ctx, workflow.LocalActivityOptions{StartToCloseTimeout: 10 * time.Second})
+		err := workflow.ExecuteLocalActivity(ctx, extStoreLargeValueActivity).Get(ctx, &result)
+		return result, err
+	case "UpsertMemo":
+		return large, workflow.UpsertMemo(ctx, memo)
+	case "ChildWorkflowMemo":
+		ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{Memo: memo})
+		return large, workflow.ExecuteChildWorkflow(ctx, extStoreNoopWorkflow).Get(ctx, nil)
+	case "ContinueAsNewMemo":
+		if workflow.GetInfo(ctx).ContinuedExecutionRunID != "" {
+			return large, nil
+		}
+		if err := workflow.UpsertMemo(ctx, memo); err != nil {
+			return "", err
+		}
+		return "", workflow.NewContinueAsNewError(ctx, extStoreValueOverErrorLimitWorkflow, kind)
+	}
+	return "", fmt.Errorf("unknown kind %q", kind)
+}
+
+func (s *ExternalStorageTestSuite) TestWorkflowValuesOverErrorLimit() {
+	s.worker = worker.New(s.client, s.taskQueueName, worker.Options{
+		WorkflowPanicPolicy: worker.FailWorkflow,
+		// JSON encoding the multi-MiB values can exceed the default window on slow runners.
+		DeadlockDetectionTimeout: 10 * time.Second,
+	})
+	s.worker.RegisterWorkflow(extStoreValueOverErrorLimitWorkflow)
+	s.worker.RegisterWorkflow(extStoreNoopWorkflow)
+	s.worker.RegisterActivity(extStoreLargeValueActivity)
+	s.NoError(s.worker.Start())
+
+	for _, kind := range []string{
+		"SideEffect", "MutableSideEffect", "LocalActivity", "UpsertMemo", "ChildWorkflowMemo", "ContinueAsNewMemo",
+	} {
+		s.Run(kind, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+			defer cancel()
+			storesBefore, _ := s.driver.getStoreCounts()
+
+			run, err := s.client.ExecuteWorkflow(ctx, s.startOpts("ext-over-limit-"+uuid.NewString()),
+				extStoreValueOverErrorLimitWorkflow, kind)
+			s.NoError(err)
+			var result string
+			s.NoError(run.Get(ctx, &result))
+			s.Equal(extStoreQueryAndUpdateResult, result)
+
+			// The workflow result accounts for one store and the value under test for the other.
+			storesAfter, _ := s.driver.getStoreCounts()
+			s.GreaterOrEqual(storesAfter-storesBefore, 2)
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // TestMixedSizes — only oversized payloads are stored; small ones are inline
 // ---------------------------------------------------------------------------
 

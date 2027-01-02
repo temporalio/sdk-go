@@ -371,7 +371,7 @@ func TestRespondTaskCompletedWithMetrics_NamespaceCompletionSizeLimit(t *testing
 			&workflowTaskStorageMetrics{},
 			nil,
 		)
-		require.NoError(t, err)
+		require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 
 		var failureReasons []string
 		for _, counter := range metricsHandler.Counters() {

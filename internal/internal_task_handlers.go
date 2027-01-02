@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/internal/common/util"
+	"go.temporal.io/sdk/internal/payloadlimits"
 	"go.temporal.io/sdk/log"
 )
 
@@ -78,6 +79,10 @@ type (
 	workflowTask struct {
 		task            *workflowservice.PollWorkflowTaskQueueResponse
 		historyIterator HistoryIterator
+		// startTime and downloadMetrics are set by begin. They are unset for tasks handled outside
+		// a worker, such as by the replayer.
+		startTime       time.Time
+		downloadMetrics *workflowTaskStorageMetrics
 		// doneCh is created by workflowTaskProcessor.processWorkflowTask and closed
 		// when that workflow task processing returns. Local activity result and retry
 		// delivery wait on it to avoid blocking forever if nobody is receiving on
@@ -164,6 +169,7 @@ type (
 		taskQueueName                    string
 		identity                         string
 		client                           *WorkflowClient
+		service                          workflowservice.WorkflowServiceClient
 		metricsHandler                   metrics.Handler
 		logger                           log.Logger
 		backgroundContext                context.Context
@@ -1024,7 +1030,12 @@ func (wth *workflowTaskHandlerImpl) ProcessWorkflowTask(
 
 processWorkflowLoop:
 	for {
-		startTime := time.Now()
+		// The server's timeout has been running since before payloads were downloaded, so the
+		// heartbeat deadline is measured from the start of the task.
+		startTime := workflowTask.startTime
+		if startTime.IsZero() {
+			startTime = time.Now()
+		}
 		response, err = workflowContext.ProcessWorkflowTask(workflowTask)
 		if err == nil && response == nil {
 		waitLocalActivityLoop:
@@ -2238,10 +2249,15 @@ func newActivityTaskHandlerWithCustomProvider(
 	if (params.DeploymentOptions.Version != WorkerDeploymentVersion{}) {
 		seriesName = params.DeploymentOptions.Version.DeploymentName
 	}
+	service := params.workflowService
+	if service == nil && client != nil {
+		service = client.workflowService
+	}
 	return &activityTaskHandlerImpl{
 		taskQueueName:                    params.TaskQueue,
 		identity:                         params.Identity,
 		client:                           client,
+		service:                          service,
 		logger:                           params.Logger,
 		metricsHandler:                   params.MetricsHandler,
 		backgroundContext:                params.BackgroundContext,
@@ -2300,7 +2316,8 @@ func (r *activityCancellationCallbacks) cancel(taskToken []byte) bool {
 	return true
 }
 
-// heartbeatVisitorError wraps an outbound payload visitor error from a heartbeat.
+// heartbeatVisitorError wraps an error that failed a heartbeat before it was sent: an outbound payload
+// visitor error, or the heartbeat exceeding the payload error limits.
 // It is used as the context cancellation cause so Execute() can detect that
 // RespondActivityTaskFailed was already sent proactively and skip sending a second response.
 type heartbeatVisitorError struct{ err error }
@@ -2310,8 +2327,11 @@ func (e heartbeatVisitorError) Unwrap() error { return e.err }
 
 type temporalInvoker struct {
 	sync.Mutex
-	identity       string
-	service        workflowservice.WorkflowServiceClient
+	identity string
+	service  workflowservice.WorkflowServiceClient
+	// clientService backs GetClient. Calls made through it are client calls, which only warn on
+	// payload limits.
+	clientService  workflowservice.WorkflowServiceClient
 	metricsHandler metrics.Handler
 	rpcTimeout     time.Duration
 	taskToken      []byte
@@ -2410,29 +2430,34 @@ func (i *temporalInvoker) internalHeartBeat(ctx context.Context, details *common
 		ResourceId: getActivityResourceIdFromCtx(ctx),
 	}
 	var err error
-	if visitErr := visitProtoPayloads(extstore.WithStorageTarget(ctx, i.storageTarget), i.outboundPayloadVisitor, request, 0); visitErr != nil {
+	failErr := visitProtoPayloads(extstore.WithStorageTarget(ctx, i.storageTarget), i.outboundPayloadVisitor, request, 0)
+	if failErr == nil {
+		err = recordActivityHeartbeat(ctx, i.service, i.metricsHandler, request, i.rpcTimeout)
+		if payloadlimits.IsError(err) {
+			failErr = err
+		}
+	}
+	if failErr != nil {
 		// Proactively fail the task so the server can retry immediately rather than
 		// waiting for the heartbeat timeout. Errors are ignored — if the RPC fails the
 		// activity will still be timed out by the server.
 		failReq := &workflowservice.RespondActivityTaskFailedRequest{
 			TaskToken:  i.taskToken,
-			Failure:    i.failureConverter.ErrorToFailure(visitErr),
-			Cause:      activityTaskFailureCause(visitErr),
+			Failure:    i.failureConverter.ErrorToFailure(failErr),
+			Cause:      activityTaskFailureCause(failErr),
 			Identity:   i.identity,
 			Namespace:  i.namespace,
 			ResourceId: getActivityResourceIdFromCtx(ctx),
 		}
 		// The poller counts failures from the task's response, which this path skips.
 		i.activityMetricsHandler.
-			WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(visitErr))).
+			WithTags(metrics.ActivityTaskFailedTags(activityTaskFailureReason(failErr))).
 			Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
 		failCtx, failCancel := context.WithTimeout(context.Background(), recordTimeout)
 		defer failCancel()
 		_, _ = i.service.RespondActivityTaskFailed(failCtx, failReq)
-		err = heartbeatVisitorError{visitErr}
+		err = heartbeatVisitorError{failErr}
 		i.cancelHandler(err)
-	} else {
-		err = recordActivityHeartbeat(ctx, i.service, i.metricsHandler, request, i.rpcTimeout)
 	}
 
 	switch err.(type) {
@@ -2488,13 +2513,14 @@ func (i *temporalInvoker) GetClient(options ClientOptions) Client {
 	if options.RPCTimeout == 0 {
 		options.RPCTimeout = i.rpcTimeout
 	}
-	return NewServiceClient(i.service, nil, options)
+	return NewServiceClient(i.clientService, nil, options)
 }
 
 func newServiceInvoker(
 	taskToken []byte,
 	identity string,
 	service workflowservice.WorkflowServiceClient,
+	clientService workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
 	activityMetricsHandler metrics.Handler,
 	cancelHandler context.CancelCauseFunc,
@@ -2511,6 +2537,7 @@ func newServiceInvoker(
 		taskToken:                 taskToken,
 		identity:                  identity,
 		service:                   service,
+		clientService:             clientService,
 		metricsHandler:            metricsHandler,
 		activityMetricsHandler:    activityMetricsHandler,
 		cancelHandler:             cancelHandler,
@@ -2600,7 +2627,7 @@ func (ath *activityTaskHandlerImpl) Execute(taskQueue string, t *workflowservice
 	storageTarget := activityTaskStorageTarget(ath.namespace, t)
 	heartbeatThrottleInterval := ath.getHeartbeatThrottleInterval(t.GetHeartbeatTimeout().AsDuration())
 	invoker := newServiceInvoker(
-		t.TaskToken, ath.identity, ath.client.workflowService, ath.metricsHandler, metricsHandler, cancel,
+		t.TaskToken, ath.identity, ath.service, ath.client.workflowService, ath.metricsHandler, metricsHandler, cancel,
 		heartbeatThrottleInterval, ath.workerStopCh, ath.namespace, ath.client.excludeInternalFromRetry,
 		newFixedReferenceContextVisitor(ath.outboundPayloadVisitor, serializationContext), storageTarget,
 		failureConverter, ath.client.rpcTimeout)
@@ -2734,13 +2761,6 @@ func (ath *activityTaskHandlerImpl) visitorErrorToActivityFailure(msgPrefix stri
 		tagRunID, t.WorkflowExecution.GetRunId(),
 		tagActivityType, t.ActivityType.Name,
 		tagAttempt, t.Attempt,
-	}
-
-	var errPayloadSize payloadSizeError
-	if errors.As(err, &errPayloadSize) {
-		keyvals = append(keyvals,
-			tagPayloadSize, errPayloadSize.size,
-			tagPayloadSizeLimit, errPayloadSize.limit)
 	}
 
 	ath.logger.Error(msgPrefix+err.Error(), keyvals...)

@@ -231,7 +231,18 @@ func checkScheduleScheduleAction(sink Sink, msg *schedulepb.ScheduleAction) {
 	}
 }
 
+func checkUpdateInput(sink Sink, msg *updatepb.Input) {
+	if v := msg.GetArgs(); v != nil {
+		sink.Check("args", LimitClassBlob, messageSize(v), false)
+	}
+}
+
 func checkUpdateRequest(sink Sink, msg *updatepb.Request) {
+	if v := msg.GetInput(); v != nil {
+		sink.Enter("input")
+		checkUpdateInput(sink, v)
+		sink.Exit()
+	}
 	for i, v := range msg.GetCompletionCallbacks() {
 		sink.EnterIndex("completion_callbacks", i)
 		checkCommonCallback(sink, v)

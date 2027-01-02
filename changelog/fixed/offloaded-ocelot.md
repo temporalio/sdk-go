@@ -1,0 +1,1 @@
+**Experimental**: Workers with external storage no longer fail a workflow task over an oversized side effect, local activity result, or memo that external storage would have offloaded ([#3044](https://github.com/temporalio/sdk-go/issues/3044)).

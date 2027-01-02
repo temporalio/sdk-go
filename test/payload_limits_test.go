@@ -737,13 +737,25 @@ func (ts *PayloadLimitsTestSuite) TestPayloadSizeWarningUpdateInput() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	logger := ilog.NewMemoryLogger()
+	payloadLimits := client.PayloadLimitOptions{
+		PayloadSizeWarning: 512,
+	}
+	workerLogger := ilog.NewMemoryLogger()
 	ts.ResetClientAndWorker(func(opts *client.Options) {
-		opts.Logger = logger
-		opts.PayloadLimits = client.PayloadLimitOptions{
-			PayloadSizeWarning: 512,
-		}
+		opts.Logger = workerLogger
+		opts.PayloadLimits = payloadLimits
 	}, nil)
+
+	// The worker warns about the args too, so the caller needs its own client and logger.
+	callerLogger := ilog.NewMemoryLogger()
+	caller, err := client.Dial(client.Options{
+		HostPort:      ts.config.ServiceAddr,
+		Namespace:     ts.config.Namespace,
+		Logger:        callerLogger,
+		PayloadLimits: payloadLimits,
+	})
+	ts.NoError(err)
+	defer caller.Close()
 
 	wfName := "payload-size-warning-update-input"
 	updateName := "large-update-input"
@@ -771,7 +783,7 @@ func (ts *PayloadLimitsTestSuite) TestPayloadSizeWarningUpdateInput() {
 
 	// Send an update with input exceeding the warning threshold
 	updatePayload := strings.Repeat("u", 1024)
-	handle, err := ts.client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+	handle, err := caller.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
 		WorkflowID:   run.GetID(),
 		RunID:        run.GetRunID(),
 		UpdateName:   updateName,
@@ -786,7 +798,8 @@ func (ts *PayloadLimitsTestSuite) TestPayloadSizeWarningUpdateInput() {
 
 	ts.NoError(ts.client.SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "finish", nil))
 
-	ts.assertLogContains(logger, payloadWarningMessage)
+	ts.assertLogContains(callerLogger, payloadWarningMessage)
+	ts.assertLogContains(workerLogger, payloadWarningMessage)
 }
 
 func (ts *PayloadLimitsTestSuite) TestPayloadSizeWarningSignalWithStartInput() {

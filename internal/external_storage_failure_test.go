@@ -118,7 +118,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 		{
 			name: "task retrieve",
 			run: func(t *testing.T, poller *workflowTaskProcessor, task *workflowservice.PollWorkflowTaskQueueResponse) {
-				poller.handleInboundVisitorError(task, externalStorageFailure(t))
+				poller.handleInboundVisitorError(&workflowTask{task: task, startTime: time.Now(), downloadMetrics: &workflowTaskStorageMetrics{}}, externalStorageFailure(t))
 			},
 		},
 		{
@@ -161,7 +161,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 						WorkflowExecution: WorkflowExecution{ID: "workflow-id", RunID: "run-id"},
 						WorkflowType:      WorkflowType{Name: "workflow-type"},
 					})
-				require.NoError(t, err)
+				require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 			},
 		},
 		{
@@ -186,7 +186,7 @@ func TestWorkflowTaskStorageFailuresAreReportedAndCounted(t *testing.T) {
 						WorkflowExecution: WorkflowExecution{ID: "workflow-id", RunID: "run-id"},
 						WorkflowType:      WorkflowType{Name: "workflow-type"},
 					})
-				require.NoError(t, err)
+				require.ErrorAs(t, err, new(*reportedWorkflowTaskFailure))
 			},
 		},
 		{
@@ -336,7 +336,7 @@ func TestHeartbeatStorageFailureIsReportedAndCounted(t *testing.T) {
 			sent = req
 			return &workflowservice.RespondActivityTaskFailedResponse{}, nil
 		})
-	invoker := newServiceInvoker([]byte("token"), "identity", client, metrics.NopHandler, metricsHandler,
+	invoker := newServiceInvoker([]byte("token"), "identity", client, client, metrics.NopHandler, metricsHandler,
 		func(error) {}, time.Second, make(chan struct{}), "test-namespace", &atomic.Bool{},
 		extstore.NewExternalStorageVisitor(unavailableStorageParams(t)), nil, GetDefaultFailureConverter(), 0)
 	defer invoker.Close(t.Context(), false)

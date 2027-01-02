@@ -34,6 +34,7 @@ import (
 	"go.temporal.io/sdk/internal/common/metrics"
 	"go.temporal.io/sdk/internal/common/serializer"
 	"go.temporal.io/sdk/internal/extstore"
+	"go.temporal.io/sdk/internal/payloadlimits"
 	"go.temporal.io/sdk/log"
 )
 
@@ -183,6 +184,7 @@ type (
 		inboundPayloadVisitor  PayloadVisitor
 		outboundPayloadVisitor PayloadVisitor
 		storageParams          extstore.StorageParameters
+		payloadErrorLimits     *atomic.Pointer[payloadlimits.Limits]
 
 		workflowTaskCompletionPagination *workflowTaskCompletionPaginationConfig
 	}
@@ -195,6 +197,7 @@ type (
 		identity            string
 		service             workflowservice.WorkflowServiceClient
 		taskHandler         ActivityTaskHandler
+		failureConverter    converter.FailureConverter
 		logger              log.Logger
 		activitiesPerSecond float64
 		numPollerMetric     *numPollerMetric
@@ -224,6 +227,8 @@ type (
 		storageParams     extstore.StorageParameters
 		dataConverter     converter.DataConverter
 		referenceContexts *workflowReferenceContexts
+		// downloadMetrics accumulates the storage retrievals of fetched pages, if set.
+		downloadMetrics *workflowTaskStorageMetrics
 	}
 
 	localActivityTaskPoller struct {
@@ -510,6 +515,7 @@ func newWorkflowTaskProcessor(
 		inboundPayloadVisitor:            params.inboundPayloadVisitor,
 		outboundPayloadVisitor:           params.outboundPayloadVisitor,
 		storageParams:                    params.storageParams,
+		payloadErrorLimits:               params.payloadErrorLimits,
 		workflowTaskCompletionPagination: params.workflowTaskCompletionPagination,
 	}
 }
@@ -589,9 +595,11 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	// close doneCh so local activity worker won't get blocked forever when trying to send back result to laResultCh.
 	defer close(doneCh)
 
-	downloadPayloadMetrics := &workflowTaskStorageMetrics{}
-	ctx := extstore.WithStorageOperationCallback(context.Background(), downloadPayloadMetrics)
+	ctx := context.Background()
 
+	// Begun before the context is acquired, because a sticky cache miss downloads the first
+	// history page there.
+	task.begin()
 	var taskErr error
 	wfctx, err := wtp.contextManager.GetOrCreateWorkflowContext(task.task, task.historyIterator)
 	if err != nil {
@@ -599,7 +607,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 		// first history page here.
 		var payloadErr *historyPayloadError
 		if errors.As(err, &payloadErr) {
-			wtp.handleInboundVisitorError(task.task, payloadErr.err)
+			wtp.handleInboundVisitorError(task, payloadErr.err)
 			return nil
 		}
 		return err
@@ -627,12 +635,15 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 	// sets taskErr so the deferred Unlock evicts the run's context, like any other task failure.
 	if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx,
 		wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
-		wtp.handleInboundVisitorError(task.task, taskErr)
+		wtp.handleInboundVisitorError(task, taskErr)
 		return nil
 	}
 
+	// heartbeatFailure is set when a heartbeat fails the task and has already reported it. The heartbeat
+	// callback returns no error then, so that the failure isn't reported twice, and this makes sure the
+	// run is still evicted.
+	var heartbeatFailure error
 	for {
-		startTime := time.Now()
 		task.doneCh = doneCh
 		task.laResultCh = laResultCh
 		task.laRetryCh = laRetryCh
@@ -647,17 +658,24 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 					nil,
 					task.task,
 					startTime,
-					downloadPayloadMetrics,
+					task.downloadMetrics,
 					wfctx.workflowInfo)
+				if errors.As(err, new(*reportedWorkflowTaskFailure)) {
+					heartbeatFailure = err
+					return nil, nil
+				}
 				if err != nil {
 					return nil, err
 				}
 				if heartbeatResponse == nil || heartbeatResponse.WorkflowTask == nil {
 					return nil, nil
 				}
-				task := wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
+				// Later responses, durations and failures belong to the task the heartbeat returned.
+				task = wtp.toWorkflowTask(heartbeatResponse.WorkflowTask)
+				task.begin()
 				if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
-					wtp.handleInboundVisitorError(task.task, err)
+					wtp.handleInboundVisitorError(task, err)
+					heartbeatFailure = err
 					return nil, nil
 				}
 				task.doneCh = doneCh
@@ -667,6 +685,7 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			},
 		)
 		if taskCompletion == nil && taskErr == nil {
+			taskErr = heartbeatFailure
 			return nil
 		}
 		if _, ok := taskErr.(workflowTaskHeartbeatError); ok {
@@ -676,12 +695,15 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 			taskCompletion,
 			taskErr,
 			task.task,
-			startTime,
-			downloadPayloadMetrics,
+			task.startTime,
+			task.downloadMetrics,
 			wfctx.workflowInfo)
 		if err != nil {
 			// If we get an error responding to the workflow task we need to evict the execution from the cache.
 			taskErr = err
+			if errors.As(err, new(*reportedWorkflowTaskFailure)) {
+				return nil
+			}
 			return err
 		}
 
@@ -695,12 +717,23 @@ func (wtp *workflowTaskProcessor) processWorkflowTask(task *workflowTask) (retEr
 
 		// we are getting new workflow task, so reset the workflowTask and continue process the new one
 		task = wtp.toWorkflowTask(response.WorkflowTask)
-		if err := resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); err != nil {
-			wtp.handleInboundVisitorError(task.task, err)
+		task.begin()
+		if taskErr = resolveWorkflowTaskPayloads(ctx, wtp.inboundPayloadVisitor, wtp.dataConverter, task, wfctx, wtp.storageParams.MaxOperationsPerMessage()); taskErr != nil {
+			wtp.handleInboundVisitorError(task, taskErr)
 			return nil
 		}
 	}
 }
+
+// reportedWorkflowTaskFailure is returned when a workflow task's completion could not be sent and the
+// task was failed in its place. The run must be evicted, since its state is ahead of its history, but
+// the failure must not be reported again.
+type reportedWorkflowTaskFailure struct {
+	cause error
+}
+
+func (e *reportedWorkflowTaskFailure) Error() string { return e.cause.Error() }
+func (e *reportedWorkflowTaskFailure) Unwrap() error { return e.cause }
 
 func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 	taskCompletion *workflowTaskCompletion,
@@ -725,6 +758,10 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		failureReason = workflowTaskFailureReason(taskErr)
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
 	}
+
+	// Only a completion leaves the run ahead of its history when it isn't sent; a query answer doesn't.
+	_, isCompletion := taskCompletion.rawRequest.(*workflowservice.RespondWorkflowTaskCompletedRequest)
+	var replacedErr error
 
 	uploadPayloadMetrics := &workflowTaskStorageMetrics{}
 	ctx := extstore.WithStorageOperationCallback(context.Background(), uploadPayloadMetrics)
@@ -763,16 +800,15 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 			tagRunID, task.WorkflowExecution.GetRunId(),
 			tagAttempt, task.Attempt,
 		}
-		var errPayloadSize payloadSizeError
-		if errors.As(taskErr, &errPayloadSize) {
-			keyvals = append(keyvals,
-				tagPayloadSize, errPayloadSize.size,
-				tagPayloadSizeLimit, errPayloadSize.limit)
-		}
 		wtp.logger.Warn("Workflow task postprocess error: "+taskErr.Error(), keyvals...)
 		emitFailMetric = true
 		failureReason = workflowTaskFailureReason(taskErr)
+		replacedErr = taskErr
 		taskCompletion = wtp.taskFailureCompletion(task, taskErr)
+	} else if wtp.payloadErrorLimits != nil {
+		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
+			payloadlimits.FailOversizedQueryResults(taskCompletion.rawRequest, errorLimits.BlobError)
+		}
 	}
 
 	// The namespace limit governs the server's recombined page buffer, so it only applies to a
@@ -800,6 +836,7 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 					tagError, taskErr)
 				emitFailMetric = true
 				failureReason = metrics.FailureReasonRequestTooLarge
+				replacedErr = taskErr
 				taskCompletion = &workflowTaskCompletion{
 					rawRequest: wtp.errorToFailWorkflowTaskWithCause(
 						task.TaskToken,
@@ -817,37 +854,20 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 
 	response, err = wtp.sendTaskCompletedRequest(taskCompletion, task)
 
-	if threshold := wftDurationWarnThreshold(); taskDuration > threshold {
-		completionEventId := task.GetStartedEventId() + 1
-		loggerDurationKeyVals := []any{
+	wtp.warnIfWorkflowTaskSlow(task, taskDuration, downloadPayloadMetrics, uploadPayloadMetrics)
+
+	if payloadlimits.IsError(err) {
+		// The completion was rejected before it was sent, so fail the task in its place.
+		wtp.logger.Warn("Workflow task postprocess error: "+err.Error(), append([]any{
 			tagWorkflowType, task.WorkflowType.GetName(),
 			tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
 			tagRunID, task.WorkflowExecution.GetRunId(),
 			tagAttempt, task.Attempt,
-			tagEventID, completionEventId,
-			tagWorkflowTaskDuration, taskDuration,
-		}
-		if downloadPayloadMetrics.payloadCount > 0 {
-			loggerDurationKeyVals = append(loggerDurationKeyVals,
-				tagPayloadDownloadCount, downloadPayloadMetrics.payloadCount,
-				tagPayloadDownloadSize, downloadPayloadMetrics.totalSize,
-				tagPayloadDownloadDuration, downloadPayloadMetrics.TotalDuration(),
-				tagPayloadDownloadDrivers, downloadPayloadMetrics.GetDriverNames(),
-			)
-		}
-		if uploadPayloadMetrics.payloadCount > 0 {
-			loggerDurationKeyVals = append(loggerDurationKeyVals,
-				tagPayloadUploadCount, uploadPayloadMetrics.payloadCount,
-				tagPayloadUploadSize, uploadPayloadMetrics.totalSize,
-				tagPayloadUploadDuration, uploadPayloadMetrics.TotalDuration(),
-				tagPayloadUploadDrivers, uploadPayloadMetrics.GetDriverNames(),
-			)
-		}
-
-		taskID := fmt.Sprintf("%s:%d:%d", task.WorkflowExecution.GetRunId(), completionEventId, task.Attempt)
-		wtp.logger.Warn(
-			fmt.Sprintf("[TMPRL1104] %s Workflow task duration exceeded %d seconds.", taskID, int64(threshold/time.Second)),
-			loggerDurationKeyVals...)
+		}, payloadlimits.LogTags(err)...)...)
+		emitFailMetric = true
+		failureReason = metrics.FailureReasonPayloadsTooLarge
+		replacedErr = err
+		response, err = wtp.sendTaskCompletedRequest(wtp.taskFailureCompletion(task, err), task)
 	}
 
 	var grpcMessageTooLargeErr *retry.GrpcMessageTooLargeError
@@ -869,6 +889,9 @@ func (wtp *workflowTaskProcessor) RespondTaskCompletedWithMetrics(
 		incrementWorkflowTaskFailureCounter(metricsHandler, failureReason)
 	}
 
+	if err == nil && isCompletion && replacedErr != nil {
+		err = &reportedWorkflowTaskFailure{cause: replacedErr}
+	}
 	return
 }
 
@@ -946,6 +969,15 @@ func (wtp *workflowTaskProcessor) respondWorkflowTaskCompleted(
 ) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
 	if wtp.workflowTaskCompletionPagination == nil || !wtp.workflowTaskCompletionPagination.enabled.Load() {
 		return wtp.service.RespondWorkflowTaskCompleted(grpcCtx, request)
+	}
+	// Pages are validated as they are sent, so validate a completion large enough to paginate as a
+	// whole first, rather than send pages of a completion that a later page would fail.
+	if wtp.payloadErrorLimits != nil && proto.Size(request) > maxWorkflowTaskCompletionPageBytes {
+		if errorLimits := wtp.payloadErrorLimits.Load(); errorLimits != nil {
+			if err := payloadlimits.ValidateErrors(request, *errorLimits); err != nil {
+				return nil, err
+			}
+		}
 	}
 	intermediatePages, finalPage := paginateWorkflowTaskCompletion(request, maxWorkflowTaskCompletionPageBytes)
 	if len(intermediatePages) == 0 {
@@ -1084,32 +1116,29 @@ func resolveWorkflowTaskPayloads(
 	wfctx.referenceContexts.deleteFinished(wfctx.previousStartedEventID)
 	useReferenceContexts(task.historyIterator, wfctx.referenceContexts)
 	visitor := newWorkflowTaskInboundVisitor(inboundPayloadVisitor, dataConverter, wfctx.referenceContexts)
-	return visitProtoPayloads(ctx, visitor, task.task, concurrencyLimit)
+	return visitProtoPayloads(withDownloadMetrics(ctx, task.downloadMetrics), visitor, task.task, concurrencyLimit)
 }
 
-func (wtp *workflowTaskProcessor) handleInboundVisitorError(task *workflowservice.PollWorkflowTaskQueueResponse, visitErr error) {
+func (wtp *workflowTaskProcessor) handleInboundVisitorError(workflowTask *workflowTask, visitErr error) {
+	task := workflowTask.task
+	taskDuration := time.Since(workflowTask.startTime)
+	metricsHandler := wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName()))
+	metricsHandler.Timer(metrics.WorkflowTaskExecutionLatency).Record(taskDuration)
 	keyvals := []any{
 		tagWorkflowType, task.WorkflowType.GetName(),
 		tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
 		tagRunID, task.WorkflowExecution.GetRunId(),
 		tagAttempt, task.Attempt,
 	}
-	var errPayloadSize payloadSizeError
-	if errors.As(visitErr, &errPayloadSize) {
-		keyvals = append(keyvals,
-			tagPayloadSize, errPayloadSize.size,
-			tagPayloadSizeLimit, errPayloadSize.limit)
-	}
 	wtp.logger.Warn("Workflow task preprocess error: "+visitErr.Error(), keyvals...)
-	incrementWorkflowTaskFailureCounter(
-		wtp.metricsHandler.WithTags(metrics.WorkflowTags(task.WorkflowType.GetName())),
-		workflowTaskFailureReason(visitErr))
+	incrementWorkflowTaskFailureCounter(metricsHandler, workflowTaskFailureReason(visitErr))
 	// Submit an explicit failure so the server records the error immediately
 	// rather than waiting for the task to time out.
 	failCompletion := wtp.taskFailureCompletion(task, visitErr)
 	if _, submitErr := wtp.sendTaskCompletedRequest(failCompletion, task); submitErr != nil {
 		wtp.logger.Warn("Failed to submit failure after inbound visitor error.", tagError, submitErr)
 	}
+	wtp.warnIfWorkflowTaskSlow(task, taskDuration, workflowTask.downloadMetrics, &workflowTaskStorageMetrics{})
 }
 
 func (wtp *workflowTaskProcessor) taskFailureCompletion(
@@ -1151,7 +1180,7 @@ func (wtp *workflowTaskProcessor) errorToFailWorkflowTask(
 // for legacy query failure responses. Unlike workflowTaskFailureCause it keeps
 // UNSPECIFIED when no cause maps cleanly.
 func workflowQueryFailureCause(err error) enumspb.WorkflowTaskFailedCause {
-	if errors.As(err, new(payloadSizeError)) {
+	if payloadlimits.IsError(err) {
 		return enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
 	}
 	if errors.As(err, new(*extstore.ExternalStorageError)) {
@@ -1184,7 +1213,7 @@ func workflowTaskFailureCause(err error) enumspb.WorkflowTaskFailedCause {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
 	} else if _, unknown := err.(unknownSdkFlagError); unknown {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_NON_DETERMINISTIC_ERROR
-	} else if errors.As(err, new(payloadSizeError)) {
+	} else if payloadlimits.IsError(err) {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
 	} else if errors.As(err, new(*extstore.ExternalStorageError)) {
 		cause = enumspb.WORKFLOW_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
@@ -1207,6 +1236,9 @@ func workflowTaskFailureReason(err error) string {
 }
 
 func activityTaskFailureCause(err error) enumspb.ActivityTaskFailedCause {
+	if payloadlimits.IsError(err) {
+		return enumspb.ACTIVITY_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE
+	}
 	if errors.As(err, new(*extstore.ExternalStorageError)) {
 		return enumspb.ACTIVITY_TASK_FAILED_CAUSE_EXTERNAL_STORAGE_FAILURE
 	}
@@ -1215,7 +1247,7 @@ func activityTaskFailureCause(err error) enumspb.ActivityTaskFailedCause {
 
 // activityTaskFailureReason is the failure_reason a failed activity task is counted with.
 func activityTaskFailureReason(err error) string {
-	if errors.As(err, new(payloadSizeError)) {
+	if payloadlimits.IsError(err) {
 		return metrics.FailureReasonPayloadsTooLarge
 	}
 	if errors.As(err, new(*extstore.ExternalStorageError)) {
@@ -1273,6 +1305,62 @@ func parseWFTDurationWarnThreshold(value string) time.Duration {
 		return defaultWFTDurationWarnThreshold
 	}
 	return time.Duration(seconds) * time.Second
+}
+
+func (wtp *workflowTaskProcessor) warnIfWorkflowTaskSlow(
+	task *workflowservice.PollWorkflowTaskQueueResponse,
+	taskDuration time.Duration,
+	downloadPayloadMetrics *workflowTaskStorageMetrics,
+	uploadPayloadMetrics *workflowTaskStorageMetrics,
+) {
+	if threshold := wftDurationWarnThreshold(); taskDuration > threshold {
+		completionEventId := task.GetStartedEventId() + 1
+		loggerDurationKeyVals := []any{
+			tagWorkflowType, task.WorkflowType.GetName(),
+			tagWorkflowID, task.WorkflowExecution.GetWorkflowId(),
+			tagRunID, task.WorkflowExecution.GetRunId(),
+			tagAttempt, task.Attempt,
+			tagEventID, completionEventId,
+			tagWorkflowTaskDuration, taskDuration,
+		}
+		if downloadPayloadMetrics.payloadCount > 0 {
+			loggerDurationKeyVals = append(loggerDurationKeyVals,
+				tagPayloadDownloadCount, downloadPayloadMetrics.payloadCount,
+				tagPayloadDownloadSize, downloadPayloadMetrics.totalSize,
+				tagPayloadDownloadDuration, downloadPayloadMetrics.TotalDuration(),
+				tagPayloadDownloadDrivers, downloadPayloadMetrics.GetDriverNames(),
+			)
+		}
+		if uploadPayloadMetrics.payloadCount > 0 {
+			loggerDurationKeyVals = append(loggerDurationKeyVals,
+				tagPayloadUploadCount, uploadPayloadMetrics.payloadCount,
+				tagPayloadUploadSize, uploadPayloadMetrics.totalSize,
+				tagPayloadUploadDuration, uploadPayloadMetrics.TotalDuration(),
+				tagPayloadUploadDrivers, uploadPayloadMetrics.GetDriverNames(),
+			)
+		}
+
+		taskID := fmt.Sprintf("%s:%d:%d", task.WorkflowExecution.GetRunId(), completionEventId, task.Attempt)
+		wtp.logger.Warn(
+			fmt.Sprintf("[TMPRL1104] %s Workflow task duration exceeded %d seconds.", taskID, int64(threshold/time.Second)),
+			loggerDurationKeyVals...)
+	}
+}
+
+// begin starts timing the task and collecting the storage retrievals made for it.
+func (t *workflowTask) begin() {
+	t.startTime = time.Now()
+	t.downloadMetrics = &workflowTaskStorageMetrics{}
+	if r, ok := t.historyIterator.(*retrievingHistoryIterator); ok {
+		r.downloadMetrics = t.downloadMetrics
+	}
+}
+
+func withDownloadMetrics(ctx context.Context, downloadMetrics *workflowTaskStorageMetrics) context.Context {
+	if downloadMetrics == nil {
+		return ctx
+	}
+	return extstore.WithStorageOperationCallback(ctx, downloadMetrics)
 }
 
 // workflowTaskStorageMetrics implements extstore.StorageOperationCallback for a single workflow
@@ -1824,7 +1912,7 @@ func (r *retrievingHistoryIterator) GetNextPage() (*historypb.History, error) {
 	if r.referenceContexts != nil {
 		visitor = newWorkflowTaskInboundVisitor(r.inboundVisitor, r.dataConverter, r.referenceContexts)
 	}
-	if err := visitProtoPayloads(context.Background(), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
+	if err := visitProtoPayloads(withDownloadMetrics(context.Background(), r.downloadMetrics), visitor, history, r.storageParams.MaxOperationsPerMessage()); err != nil {
 		return nil, &historyPayloadError{err: err}
 	}
 	return history, nil
@@ -1933,6 +2021,7 @@ func newActivityTaskPoller(
 			workerPollCompleteOnShutdown: params.workerPollCompleteOnShutdown,
 		},
 		taskHandler:         taskHandler,
+		failureConverter:    params.FailureConverter,
 		service:             service,
 		namespace:           params.Namespace,
 		taskQueueName:       params.TaskQueue,
@@ -2073,6 +2162,20 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 
 	rpcMetricsHandler := atp.metricsHandler.WithTags(metrics.RPCTags(workflowType, activityType, metrics.NoneTagValue))
 	reportErr := reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler, atp.rpcTimeout)
+	if failed := activityFailureForPayloadLimit(request, reportErr, atp.failureConverter); failed != nil {
+		// The completion or cancellation was rejected before it was sent, so fail the activity in its place.
+		atp.logger.Error("Activity task postprocess error: "+reportErr.Error(), append([]any{
+			tagWorkflowID, activityTask.task.WorkflowExecution.GetWorkflowId(),
+			tagRunID, activityTask.task.WorkflowExecution.GetRunId(),
+			tagActivityType, activityType,
+			tagAttempt, activityTask.task.Attempt,
+		}, payloadlimits.LogTags(reportErr)...)...)
+		activityMetricsHandler.
+			WithTags(metrics.ActivityTaskFailedTags(metrics.FailureReasonPayloadsTooLarge)).
+			Counter(metrics.ActivityExecutionFailedCounter).Inc(1)
+		request = failed
+		reportErr = reportActivityComplete(context.Background(), atp.service, request, rpcMetricsHandler, atp.rpcTimeout)
+	}
 	if reportErr != nil {
 		traceLog(func() {
 			atp.logger.Debug("reportActivityComplete failed", tagError, reportErr)
@@ -2084,6 +2187,46 @@ func (atp *activityTaskPoller) ProcessTask(task any) error {
 		activityMetricsHandler.
 			Timer(metrics.ActivitySucceedEndToEndLatency).
 			Record(time.Since(activityTask.task.GetScheduledTime().AsTime()))
+	}
+	return nil
+}
+
+// activityFailureForPayloadLimit returns the failure that replaces an activity completion or
+// cancellation rejected for exceeding the payload error limits, or nil if err is not such a rejection.
+func activityFailureForPayloadLimit(request any, err error, failureConverter converter.FailureConverter) *workflowservice.RespondActivityTaskFailedRequest {
+	if !payloadlimits.IsError(err) {
+		return nil
+	}
+	failure := failureConverter.ErrorToFailure(err)
+	switch r := request.(type) {
+	case *workflowservice.RespondActivityTaskCompletedRequest:
+		return &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: r.TaskToken,
+			Failure:   failure,
+			Cause:     enumspb.ACTIVITY_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE,
+			Identity:  r.Identity,
+			Namespace: r.Namespace,
+			//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
+			WorkerVersion: r.WorkerVersion,
+			//lint:ignore SA1019 support legacy worker deployment APIs
+			Deployment:        r.Deployment,
+			DeploymentOptions: r.DeploymentOptions,
+			ResourceId:        r.ResourceId,
+		}
+	case *workflowservice.RespondActivityTaskCanceledRequest:
+		return &workflowservice.RespondActivityTaskFailedRequest{
+			TaskToken: r.TaskToken,
+			Failure:   failure,
+			Cause:     enumspb.ACTIVITY_TASK_FAILED_CAUSE_PAYLOADS_TOO_LARGE,
+			Identity:  r.Identity,
+			Namespace: r.Namespace,
+			//lint:ignore SA1019 preserve deprecated build-ID versioning behavior
+			WorkerVersion: r.WorkerVersion,
+			//lint:ignore SA1019 support legacy worker deployment APIs
+			Deployment:        r.Deployment,
+			DeploymentOptions: r.DeploymentOptions,
+			ResourceId:        r.ResourceId,
+		}
 	}
 	return nil
 }
@@ -2401,7 +2544,17 @@ type commandAwarePayloadVisitor struct {
 	nexusStorageTargets map[*commandpb.ScheduleNexusOperationCommandAttributes]converter.StorageDriverWorkflowInfo
 }
 
-var _ PayloadVisitorWithContextHook = (*commandAwarePayloadVisitor)(nil)
+var (
+	_ PayloadVisitorWithContextHook  = (*commandAwarePayloadVisitor)(nil)
+	_ PayloadVisitorWithMessageLimit = (*commandAwarePayloadVisitor)(nil)
+)
+
+func (v *commandAwarePayloadVisitor) WithMessageLimit(ctx context.Context) context.Context {
+	if limited, ok := v.innerVisitor.(PayloadVisitorWithMessageLimit); ok {
+		return limited.WithMessageLimit(ctx)
+	}
+	return ctx
+}
 
 func (v *commandAwarePayloadVisitor) Visit(ctx *proxy.VisitPayloadsContext, payload []*commonpb.Payload) ([]*commonpb.Payload, error) {
 	if v.innerVisitor == nil {
