@@ -178,18 +178,11 @@ func (sf *sdkFlags) tryUse(flag sdkFlag, record bool) bool {
 func (sf *sdkFlags) set(flags ...sdkFlag) {
 	for _, flag := range flags {
 		sf.currentFlags[flag] = true
+		delete(sf.newFlags, flag)
 	}
 }
 
-// markSDKFlagsSent marks all sdk flags as sent to the server.
-func (sf *sdkFlags) markSDKFlagsSent() {
-	for flag := range sf.newFlags {
-		sf.currentFlags[flag] = true
-	}
-	sf.newFlags = make(map[sdkFlag]bool)
-}
-
-// gatherNewSDKFlags returns all sdkFlagsAllowed set since the last call to markSDKFlagsSent.
+// gatherNewSDKFlags returns all sdkFlagsAllowed set that have not yet been observed in history.
 func (sf *sdkFlags) gatherNewSDKFlags() []sdkFlag {
 	flags := make([]sdkFlag, 0, len(sf.newFlags))
 	for flag := range sf.newFlags {

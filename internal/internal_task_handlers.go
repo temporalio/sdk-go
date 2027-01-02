@@ -302,6 +302,25 @@ func (eh *history) isBeyondQueryReplayBoundary(eventID int64) bool {
 	return eh.workflowTask.task.Query != nil && eventID > eh.workflowTask.task.GetPreviousStartedEventId()
 }
 
+func extractSDKFlags(completedAttrs *historypb.WorkflowTaskCompletedEventAttributes) ([]sdkFlag, error) {
+	rawFlags := completedAttrs.GetSdkMetadata().GetLangUsedFlags()
+	if len(rawFlags) == 0 {
+		return nil, nil
+	}
+	flags := make([]sdkFlag, 0, len(rawFlags))
+	for _, flag := range rawFlags {
+		f := sdkFlagFromUint(flag)
+		if !f.isValid() {
+			// If a flag is not recognized (value is too high or not defined), it must fail the workflow task
+			return nil, unknownSdkFlagError{
+				message: fmt.Sprintf("unknown SDK flag: %d", flag),
+			}
+		}
+		flags = append(flags, f)
+	}
+	return flags, nil
+}
+
 // isNextWorkflowTaskFailed checks if the workflow task failed or completed. If it did complete returns some information
 // on the completed workflow task.
 func (eh *history) isNextWorkflowTaskFailed() (task finishedTask, err error) {
@@ -325,15 +344,10 @@ func (eh *history) isNextWorkflowTaskFailed() (task finishedTask, err error) {
 			completedAttrs := nextEvent.GetWorkflowTaskCompletedEventAttributes()
 			//lint:ignore SA1019 ignore deprecated versioning APIs
 			binaryChecksum = completedAttrs.BinaryChecksum
-			for _, flag := range completedAttrs.GetSdkMetadata().GetLangUsedFlags() {
-				f := sdkFlagFromUint(flag)
-				if !f.isValid() {
-					// If a flag is not recognized (value is too high or not defined), it must fail the workflow task
-					return finishedTask{}, unknownSdkFlagError{
-						message: fmt.Sprintf("unknown SDK flag: %d", flag),
-					}
-				}
-				flags = append(flags, f)
+			var err error
+			flags, err = extractSDKFlags(completedAttrs)
+			if err != nil {
+				return finishedTask{}, err
 			}
 		}
 		return finishedTask{
@@ -541,7 +555,13 @@ OrderEvents:
 			// Skip
 		default:
 			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
-				bidStr := event.GetWorkflowTaskCompletedEventAttributes().
+				completedAttrs := event.GetWorkflowTaskCompletedEventAttributes()
+				flags, err := extractSDKFlags(completedAttrs)
+				if err != nil {
+					return nil, err
+				}
+				taskEvents.flags = append(taskEvents.flags, flags...)
+				bidStr := completedAttrs.
 					GetDeploymentVersion().GetBuildId()
 				if bidStr == "" {
 					//lint:ignore SA1019 ignore deprecated versioning APIs
@@ -1144,7 +1164,6 @@ func (w *workflowExecutionContextImpl) ProcessWorkflowTask(workflowTask *workflo
 	metricsTimer := metricsHandler.Timer(metrics.WorkflowTaskReplayLatency)
 
 	eventHandler.ResetLAWFTAttemptCounts()
-	eventHandler.sdkFlags.markSDKFlagsSent()
 
 	w.workflowInfo.currentTaskBuildID = w.wth.workerBuildID
 	// Cache-hit queries already have state; reconstructed queries must reach the advertised completed task.

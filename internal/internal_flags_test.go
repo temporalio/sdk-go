@@ -119,6 +119,16 @@ func TestSet(t *testing.T) {
 		require.True(t, flags.currentFlags[SDKFlagChildWorkflowErrorExecution])
 		require.Empty(t, flags.gatherNewSDKFlags(), "set() flags are not 'new'")
 	})
+
+	t.Run("clears pending newFlags when observed in history", func(t *testing.T) {
+		flags := newSDKFlagSet(&metadataEnabled)
+		require.True(t, flags.tryUse(SDKFlagChildWorkflowErrorExecution, true))
+		require.Equal(t, []sdkFlag{SDKFlagChildWorkflowErrorExecution}, flags.gatherNewSDKFlags())
+
+		flags.set(SDKFlagChildWorkflowErrorExecution)
+		require.True(t, flags.currentFlags[SDKFlagChildWorkflowErrorExecution])
+		require.Empty(t, flags.gatherNewSDKFlags())
+	})
 }
 
 func TestTryUse(t *testing.T) {
