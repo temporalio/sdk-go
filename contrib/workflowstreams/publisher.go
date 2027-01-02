@@ -53,10 +53,10 @@ type publisher struct {
 	closed       bool
 	err          error
 
-	flushMu sync.Mutex // serializes doFlush
-	trigger chan struct{}
-	stop    chan struct{}
-	done    chan struct{}
+	flushLock chan struct{} // serializes doFlush
+	trigger   chan struct{}
+	stop      chan struct{}
+	done      chan struct{}
 }
 
 func newPublisher(signal func(context.Context, PublishInput) error, dc converter.DataConverter, opts Options) *publisher {
@@ -67,6 +67,7 @@ func newPublisher(signal func(context.Context, PublishInput) error, dc converter
 		batchInterval: opts.BatchInterval,
 		maxBatchSize:  opts.MaxBatchSize,
 		maxRetryDur:   opts.MaxRetryDuration,
+		flushLock:     make(chan struct{}, 1),
 		trigger:       make(chan struct{}, 1),
 		stop:          make(chan struct{}),
 		done:          make(chan struct{}),
@@ -144,8 +145,15 @@ func (p *publisher) run() {
 // doFlush sends the pending batch (retry) or encodes and sends the buffer (new
 // batch). It is serialized so concurrent callers send sequentially.
 func (p *publisher) doFlush(ctx context.Context) error {
-	p.flushMu.Lock()
-	defer p.flushMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case p.flushLock <- struct{}{}:
+		defer func() { <-p.flushLock }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	var batch []PublishEntry
 	var seq int64
@@ -262,17 +270,21 @@ func (p *publisher) flush(ctx context.Context) error {
 // surfacing a deferred FlushTimeoutError from a prior background failure.
 func (p *publisher) close(ctx context.Context) error {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return nil
+	if !p.closed {
+		p.closed = true
+		if p.started {
+			close(p.stop)
+		}
 	}
-	p.closed = true
 	started := p.started
 	p.mu.Unlock()
 
 	if started {
-		close(p.stop)
-		<-p.done
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	// Final drain: a single doFlush processes either pending OR the buffer.

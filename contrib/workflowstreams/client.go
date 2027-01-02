@@ -122,8 +122,10 @@ func (c *Client) Topic(name string) *TopicHandle {
 func (c *Client) Flush(ctx context.Context) error { return c.pub.flush(ctx) }
 
 // Close stops the background publisher and drains any remaining items. Call it
-// (e.g. via defer) to guarantee a final flush. It surfaces any deferred
-// FlushTimeoutError from a prior background flush failure.
+// (e.g. via defer) to flush remaining items. It surfaces any deferred
+// FlushTimeoutError from a prior background flush failure. If ctx expires while
+// waiting for an existing signal call, Close returns without canceling that call.
+// Call Close again to wait for it and retry draining any remaining items.
 func (c *Client) Close(ctx context.Context) error { return c.pub.close(ctx) }
 
 // GetOffset queries the current global offset of the stream.
